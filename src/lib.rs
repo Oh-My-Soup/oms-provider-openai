@@ -1,0 +1,46 @@
+//! `oms-provider-openai` — OpenAI Responses API Provider for OMS v2 (Slot 1,
+//! RFC-0001 v5 §§4.4 Slot 1, 7 Phase 1D, R9–R11, R19, B4, B5, Scenarios 2 & 12).
+//!
+//! # Key Guarantees
+//! - `#![forbid(unsafe_code)]`
+//! - **Brokered HTTP & Credential Isolation (`R19`, `B5`)**: Uses exclusively
+//!   [`oms_sdk::HttpCredentialBroker`] + opaque [`oms_contracts::SecretHandleId`]
+//!   with explicit [`oms_contracts::RedirectPolicy::DenyAll`] (or `SameOriginOnly`).
+//!   Never holds or logs raw API keys or bearer tokens.
+//! - **Strict Correlation Separation & B4 Enforcement (Scenario 2)**: Separates
+//!   checked monotonic `LogicalCallId`, native `ProviderCallId`, native
+//!   `ProviderItemId`, and `ExecutionOwner`; rejects batches with duplicate or
+//!   missing/empty native `call_id`s before execution without fabricating synthetic IDs.
+//! - **Valid Continuation & Clean Full-History Fallback (Scenario 12)**: Uses
+//!   `previous_response_id` + delta items when continuation is unexpired and matches
+//!   the prefix projection digest; cleanly drops `previous_response_id` and falls back
+//!   to full canonical replay with zero duplication and zero plaintext downgrade of
+//!   encrypted/signed payloads when expired or invalidated.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod encode;
+pub mod error;
+pub mod parse;
+pub mod provider;
+
+pub use config::{
+    AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
+    OpenAiResponsesConfig, StaticEpochProvider, SystemClock, DEFAULT_CODEX_RESPONSES_ENDPOINT,
+    DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, DEFAULT_TIMEOUT_MS, OPENAI_RESPONSES_API_FAMILY,
+    PROVIDER_MODULE_ID, PROVIDER_VERSION,
+};
+pub use encode::{
+    compute_projection_digest, effective_model, encode_responses_request,
+    encode_responses_request_with_options, encode_tool_descriptor, encode_tool_outcome,
+    ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
+    InMemoryContributionResolver, RequestReplayStrategy,
+};
+pub use error::{MalformedCorrelationKind, OpenAiError};
+pub use parse::{
+    build_replay_attachments, is_sse_response, parse_responses_body, parse_responses_stream,
+    OpenAiCallCorrelation, OpenAiReplayPayload, ParseContext,
+};
+pub use provider::OpenAiResponsesProvider;

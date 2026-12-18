@@ -1,0 +1,45 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-openai"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "OpenAI Responses API provider (Slot 1, brokered HTTP and credential isolation)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_sse",
+    "json_fallback",
+    "parallel_tool_calls",
+    "continuation_fallback",
+    "replay_attachments",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.openai.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://chatgpt.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "openai-api-key"
+destination_origin = "https://api.openai.com"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "openai-codex-oauth"
+destination_origin = "https://chatgpt.com"
+operation = "http_bearer_auth"
