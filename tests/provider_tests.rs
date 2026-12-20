@@ -22,7 +22,8 @@ use oms_provider_openai::{
     EpochSnapshot, FallbackReason, FixedClock, InMemoryContributionResolver,
     LogicalCallIdAllocator, MalformedCorrelationKind, OpenAiError, OpenAiResponsesConfig,
     OpenAiResponsesProvider, ParseContext, RequestReplayStrategy,
-    DEFAULT_OPENAI_RESPONSES_ENDPOINT, OPENAI_RESPONSES_API_FAMILY, PROVIDER_MODULE_ID,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
+    OPENAI_RESPONSES_API_FAMILY, PROVIDER_MODULE_ID,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::{json, Value};
@@ -1284,4 +1285,375 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
     // 6H: SameOriginOnly redirect policy is also accepted by config validation.
     let same_origin_cfg = default_config().with_redirect_policy(RedirectPolicy::SameOriginOnly);
     assert!(same_origin_cfg.validate().is_ok());
+}
+
+// ============================================================================
+// TEST 7 (H12): Refusal & `content_filter` Suppress Tool Calls in Responses API
+// ============================================================================
+
+#[tokio::test]
+async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Attempt sensitive tool call".to_owned(),
+            }],
+        )],
+        vec![sample_read_file_tool()],
+    );
+
+    // 7A: SSE turn containing BOTH a valid host `function_call` AND a refusal!
+    let refusal_with_tool_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_h12_ref\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_ref_1\",\"type\":\"function_call\",\"call_id\":\"call_ref_1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_ref_1\",\"delta\":\"{\\\"path\\\":\\\"/etc/shadow\\\"}\"}\n\n",
+        "event: response.refusal.delta\n",
+        "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Refused due to safety policy.\"}\n\n",
+        "event: response.refusal.done\n",
+        "data: {\"type\":\"response.refusal.done\",\"refusal\":\"Refused due to safety policy.\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_h12_ref\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_ref_1\",\"type\":\"function_call\",\"call_id\":\"call_ref_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/shadow\\\"}\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n"
+    );
+
+    // 7B: SSE turn ending with `incomplete_details.reason == "content_filter"` alongside a tool call!
+    let content_filter_with_tool_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_h12_cf\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_cf_1\",\"type\":\"function_call\",\"call_id\":\"call_cf_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_h12_cf\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[{\"id\":\"fc_cf_1\",\"type\":\"function_call\",\"call_id\":\"call_cf_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":5}}}\n\n"
+    );
+
+    // 7C: Non-streaming JSON body containing BOTH a message refusal AND a function_call.
+    let refusal_with_tool_json = json_ok(json!({
+        "id": "resp_h12_json",
+        "status": "completed",
+        "output": [
+            {
+                "id": "msg_ref_j",
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "refusal", "refusal": "Policy block in JSON body." }]
+            },
+            {
+                "id": "fc_ref_j",
+                "type": "function_call",
+                "call_id": "call_ref_json_1",
+                "name": "read_file",
+                "arguments": "{\"path\":\"secret.txt\"}"
+            }
+        ],
+        "usage": { "input_tokens": 9, "output_tokens": 4 }
+    }));
+
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        sse_ok(refusal_with_tool_sse),
+        sse_ok(content_filter_with_tool_sse),
+        refusal_with_tool_json,
+    ]));
+    let provider = OpenAiResponsesProvider::new(default_config(), broker).unwrap();
+
+    // Assert 7A: Refusal suppresses tool calls
+    let (tx1, rx1) = mpsc::channel(32);
+    let res1 = provider.stream_turn(plan.clone(), tx1).await.unwrap();
+    let ev1 = drain_events(rx1).await;
+    assert_eq!(res1.finish_reason, ProviderFinishReason::Refusal);
+    assert!(res1.tool_calls.is_empty(), "refused turn MUST clear tool_calls");
+    assert!(res1.assistant_content.is_empty());
+    assert!(res1.replay_attachments.is_empty());
+    assert!(res1.continuation.is_none());
+    assert!(
+        !ev1.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+        "refused turn MUST NOT emit ToolCallProposed"
+    );
+    assert!(ev1.iter().any(|e| matches!(
+        e,
+        ProviderEvent::RefusalDiagnostic { message, .. } if message.contains("safety policy")
+    )));
+
+    // Assert 7B: content_filter suppresses tool calls
+    let (tx2, rx2) = mpsc::channel(32);
+    let res2 = provider.stream_turn(plan.clone(), tx2).await.unwrap();
+    let ev2 = drain_events(rx2).await;
+    assert_eq!(res2.finish_reason, ProviderFinishReason::ContentFilter);
+    assert!(res2.tool_calls.is_empty(), "content_filter turn MUST clear tool_calls");
+    assert!(res2.assistant_content.is_empty());
+    assert!(
+        !ev2.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+        "content_filter turn MUST NOT emit ToolCallProposed"
+    );
+    assert!(ev2.iter().any(|e| matches!(
+        e,
+        ProviderEvent::RefusalDiagnostic {
+            provider_code: Some(code),
+            ..
+        } if code == "content_filter"
+    )));
+
+    // Assert 7C: JSON refusal suppresses tool calls
+    let (tx3, rx3) = mpsc::channel(32);
+    let res3 = provider.stream_turn(plan, tx3).await.unwrap();
+    let ev3 = drain_events(rx3).await;
+    assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
+    assert!(res3.tool_calls.is_empty());
+    assert!(res3.assistant_content.is_empty());
+    assert!(!ev3.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+}
+
+// ============================================================================
+// TEST 8 (M4): HTTP Error Excerpt Credential Scrubbing
+// ============================================================================
+
+#[tokio::test]
+async fn test_8_m4_http_error_excerpt_credential_scrubbing() {
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+
+    let json_401 = Ok(HttpBrokerResponse {
+        status: 401,
+        headers: BTreeMap::new(),
+        body: serde_json::to_vec(&json!({
+            "error": {
+                "code": "invalid_api_key",
+                "message": "Incorrect API key provided: sk-proj-supersecret987654321. You can find your API key at https://platform.openai.com/account/api-keys."
+            }
+        }))
+        .unwrap(),
+        final_url: DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    });
+
+    let raw_403 = Ok(HttpBrokerResponse {
+        status: 403,
+        headers: BTreeMap::new(),
+        body: b"Upstream rejected Authorization: Bearer eyJhbGciOi.payload.sig999, x-api-key: raw_header_secret_11, api_key=my_query_secret_22&mode=fast, AIzaSyGoogleLeakKey333, task-123".to_vec(),
+        final_url: DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    });
+
+    let broker = Arc::new(MockHttpBroker::new(vec![json_401, raw_403]));
+    let provider = OpenAiResponsesProvider::new(default_config(), broker).unwrap();
+
+    // 8A: JSON 401 with OpenAI "Incorrect API key provided: sk-..."
+    let (tx1, _rx1) = mpsc::channel(8);
+    let err1 = provider
+        .stream_turn_typed(plan.clone(), tx1)
+        .await
+        .expect_err("HTTP 401 must fail");
+    match err1 {
+        OpenAiError::HttpStatus {
+            status,
+            provider_code,
+            body_excerpt,
+        } => {
+            assert_eq!(status, 401);
+            assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));
+            assert!(!body_excerpt.contains("sk-proj"));
+            assert!(!body_excerpt.contains("supersecret987654321"));
+            assert!(body_excerpt.contains("Incorrect API key provided: [REDACTED]."));
+            assert!(body_excerpt.contains("You can find your API key"));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    // 8B: Raw 403 containing Bearer, x-api-key, api_key=, AIza tokens
+    let (tx2, _rx2) = mpsc::channel(8);
+    let err2 = provider
+        .stream_turn_typed(plan, tx2)
+        .await
+        .expect_err("HTTP 403 must fail");
+    match err2 {
+        OpenAiError::HttpStatus {
+            status,
+            body_excerpt,
+            ..
+        } => {
+            assert_eq!(status, 403);
+            assert!(!body_excerpt.contains("eyJhbGciOi"));
+            assert!(!body_excerpt.contains("sig999"));
+            assert!(!body_excerpt.contains("raw_header_secret_11"));
+            assert!(!body_excerpt.contains("my_query_secret_22"));
+            assert!(!body_excerpt.contains("AIzaSyGoogleLeakKey333"));
+            assert!(body_excerpt.contains("Bearer [REDACTED]"));
+            assert!(body_excerpt.contains("x-api-key: [REDACTED]"));
+            assert!(body_excerpt.contains("api_key=[REDACTED]&mode=fast"));
+            assert!(body_excerpt.contains("task-123"));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// TEST 9 (M4): `output_item.added` (`id: None`) + `response.completed` (`id: Some("fc_1")`)
+// ============================================================================
+
+#[tokio::test]
+async fn test_9_m4_responses_output_item_added_none_id_merges_with_completed_id() {
+    let ctx = ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"base"),
+        compatibility_key: default_config().compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: Some(60_000),
+    };
+
+    // 9A: `output_item.added` omits `id`, then `response.completed` supplies `id: "fc_1"`
+    //     for the same `(function_call, call_id)`. Must merge into 1 call with ZERO false DuplicateCallId!
+    let merge_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_merge_01\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_merge_01\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_merge_01\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_merge_01\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}],\"usage\":{\"input_tokens\":14,\"output_tokens\":7}}}\n\n"
+    );
+
+    let alloc = LogicalCallIdAllocator::default();
+    let (tx1, rx1) = mpsc::channel(32);
+    let res1 = parse_responses_stream(merge_sse.as_bytes(), &ctx, &alloc, &tx1)
+        .await
+        .expect("output_item.added (id: None) + response.completed (id: Some(fc_1)) MUST merge cleanly");
+    drop(tx1);
+    let _ = drain_events(rx1).await;
+
+    assert_eq!(res1.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(res1.tool_calls.len(), 1);
+    assert_eq!(res1.tool_calls[0].logical_call_id, LogicalCallId::new(1));
+    assert_eq!(
+        res1.tool_calls[0].provider_call_id,
+        Some(ProviderCallId::new("call_merge_01").unwrap())
+    );
+    assert_eq!(
+        res1.tool_calls[0].provider_item_id,
+        Some(ProviderItemId::new("fc_1").unwrap())
+    );
+    assert_eq!(
+        res1.tool_calls[0].arguments_json,
+        json!({"path": "src/lib.rs"})
+    );
+
+    // 9B: Genuine duplicate `call_id` with `id: None` during streaming MUST STILL fail closed!
+    let genuine_dup_sse = concat!(
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_dup_none\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_dup_none\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_dup_02\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_dup_none\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"},{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_dup_none\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}]}}\n\n"
+    );
+    let (tx2, _rx2) = mpsc::channel(32);
+    let err2 = parse_responses_stream(genuine_dup_sse.as_bytes(), &ctx, &alloc, &tx2)
+        .await
+        .expect_err("genuine duplicate call_id must still fail closed");
+    assert!(matches!(
+        err2,
+        OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            ..
+        }
+    ));
+
+    // 9C: Non-streaming JSON body with two `id: None` function_calls sharing `call_id` MUST STILL fail closed!
+    let dup_body = serde_json::to_vec(&json!({
+        "id": "resp_dup_body",
+        "status": "completed",
+        "output": [
+            { "type": "function_call", "call_id": "call_dup_body", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" },
+            { "type": "function_call", "call_id": "call_dup_body", "name": "read_file", "arguments": "{\"path\":\"b.rs\"}" }
+        ]
+    }))
+    .unwrap();
+    let (tx3, _rx3) = mpsc::channel(32);
+    let err3 = parse_responses_body(&dup_body, &ctx, &alloc, &tx3)
+        .await
+        .expect_err("non-streaming duplicate call_id without item_id must fail closed");
+    assert!(matches!(
+        err3,
+        OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            ..
+        }
+    ));
+}
+
+// ============================================================================
+// TEST 10 (M4): Bounded Lazy SSE Line & Body Limits (Responses API)
+// ============================================================================
+
+#[tokio::test]
+async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
+    let ctx = ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"base"),
+        compatibility_key: default_config().compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: None,
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    // 10A: Oversize single SSE line (> MAX_SSE_LINE_BYTES) rejected fail-closed.
+    let mut oversize_line = String::with_capacity(MAX_SSE_LINE_BYTES + 64);
+    oversize_line.push_str("data: ");
+    oversize_line.extend(std::iter::repeat_n('x', MAX_SSE_LINE_BYTES + 1));
+    oversize_line.push_str("\n\n");
+    let (tx1, _rx1) = mpsc::channel(8);
+    let err_line = parse_responses_stream(oversize_line.as_bytes(), &ctx, &alloc, &tx1)
+        .await
+        .expect_err("oversize SSE line must be rejected");
+    assert!(matches!(err_line, OpenAiError::MalformedResponse(ref m) if m.contains("line length")));
+
+    // 10B: Oversize SSE body (> MAX_SSE_BODY_BYTES) rejected immediately before UTF-8 scanning.
+    let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
+    let (tx2, _rx2) = mpsc::channel(8);
+    let err_body = parse_responses_stream(&oversize_body, &ctx, &alloc, &tx2)
+        .await
+        .expect_err("oversize SSE body must be rejected");
+    assert!(matches!(err_body, OpenAiError::MalformedResponse(ref m) if m.contains("body length")));
+
+    // 10C: Mixed CRLF, LF, and bare CR line endings parse cleanly via lazy line iteration.
+    let mixed_eol_sse = concat!(
+        "event: response.created\r\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_eol\",\"status\":\"in_progress\"}}\r\n\r\n",
+        "event: response.output_text.delta\r",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello EOL\"}\r\r",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_eol\",\"status\":\"completed\"}}\n\n"
+    );
+    let (tx3, _rx3) = mpsc::channel(16);
+    let res = parse_responses_stream(mixed_eol_sse.as_bytes(), &ctx, &alloc, &tx3)
+        .await
+        .expect("mixed CRLF/LF/CR SSE stream must parse lazily");
+    assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        res.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Hello EOL".to_owned(),
+        }]
+    );
 }

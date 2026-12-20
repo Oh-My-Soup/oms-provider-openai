@@ -12,6 +12,8 @@ pub enum MalformedCorrelationKind {
     MissingOrEmptyCallId,
     /// Two or more host-owned function calls in the same batch shared a native `call_id`.
     DuplicateCallId,
+    /// Streamed deltas for the same tool call `index` supplied conflicting non-empty native `call_id`s.
+    ConflictingCallId,
 }
 
 impl fmt::Display for MalformedCorrelationKind {
@@ -19,6 +21,7 @@ impl fmt::Display for MalformedCorrelationKind {
         match self {
             Self::MissingOrEmptyCallId => f.write_str("missing_or_empty_call_id"),
             Self::DuplicateCallId => f.write_str("duplicate_call_id"),
+            Self::ConflictingCallId => f.write_str("conflicting_call_id"),
         }
     }
 }
@@ -104,4 +107,188 @@ impl From<OpenAiError> for SdkError {
             other => Self::Internal(other.to_string()),
         }
     }
+}
+
+const REDACTED_CREDENTIAL: &str = "[REDACTED]";
+const MAX_ERROR_SCAN_BYTES: usize = 8 * 1024;
+
+fn is_secret_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~' | b'*' | b':'
+        )
+}
+
+fn scan_secret_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && is_secret_token_byte(bytes[end]) {
+        end += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b'.' | b',' | b';' | b':') {
+        end -= 1;
+    }
+    end
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn match_named_secret_param(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    const COLON_OR_EQ_KEYS: &[&[u8]] = &[
+        b"x-goog-api-key",
+        b"x-api-key",
+        b"api_key",
+        b"api-key",
+        b"apikey",
+    ];
+    let rest = &bytes[start..];
+
+    let (key_len, allow_colon) = if let Some(k) = COLON_OR_EQ_KEYS
+        .iter()
+        .find(|k| starts_with_ignore_ascii_case(rest, k))
+    {
+        (k.len(), true)
+    } else if starts_with_ignore_ascii_case(rest, b"key") {
+        (3, false)
+    } else {
+        return None;
+    };
+
+    let mut pos = start + key_len;
+    if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+        pos += 1;
+    }
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let sep = bytes[pos];
+    if sep == b'=' || (allow_colon && sep == b':') {
+        pos += 1;
+    } else {
+        return None;
+    }
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+        pos += 1;
+    }
+    // If value is itself `Bearer <tok>`, keep `Bearer ` and scrub `<tok>`.
+    if starts_with_ignore_ascii_case(&bytes[pos..], b"bearer") {
+        let mut ws = pos + 6;
+        while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+            ws += 1;
+        }
+        if ws > pos + 6 {
+            let val_end = scan_secret_token_end(bytes, ws);
+            if val_end > ws {
+                return Some((ws, val_end));
+            }
+        }
+    }
+    let val_end = scan_secret_token_end(bytes, pos);
+    if val_end > pos {
+        Some((pos, val_end))
+    } else {
+        None
+    }
+}
+
+/// Scrub sensitive credential patterns (`Bearer <tok>`, `sk-<tok>`, `AIza<tok>`,
+/// `x-api-key: <tok>`, `x-goog-api-key: <tok>`, `api_key=<tok>`, `key=<tok>`)
+/// from upstream HTTP or in-band error messages before surfacing them in typed errors.
+pub(crate) fn scrub_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+        let at_word_boundary =
+            prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'-');
+        let at_prefix_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric());
+
+        if at_word_boundary {
+            if let Some((prefix_end, val_end)) = match_named_secret_param(bytes, i) {
+                out.push_str(&input[i..prefix_end]);
+                out.push_str(REDACTED_CREDENTIAL);
+                i = val_end;
+                continue;
+            }
+
+            if starts_with_ignore_ascii_case(&bytes[i..], b"bearer") {
+                let mut ws = i + 6;
+                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                    ws += 1;
+                }
+                if ws > i + 6 {
+                    let val_end = scan_secret_token_end(bytes, ws);
+                    if val_end > ws {
+                        out.push_str(&input[i..ws]);
+                        out.push_str(REDACTED_CREDENTIAL);
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if at_prefix_boundary {
+            if bytes[i..].starts_with(b"sk-") {
+                let val_end = scan_secret_token_end(bytes, i + 3);
+                if val_end > i + 3 {
+                    out.push_str(REDACTED_CREDENTIAL);
+                    i = val_end;
+                    continue;
+                }
+            } else if bytes[i..].starts_with(b"AIza") {
+                let val_end = scan_secret_token_end(bytes, i + 4);
+                if val_end > i + 4 {
+                    out.push_str(REDACTED_CREDENTIAL);
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().expect("i < bytes.len()");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Scrub credential patterns from a bounded prefix of `raw` and truncate to `max_bytes`
+/// on a valid UTF-8 character boundary.
+pub(crate) fn scrub_and_truncate_excerpt(raw: &str, max_bytes: usize) -> String {
+    let bounded = if raw.len() <= MAX_ERROR_SCAN_BYTES {
+        raw
+    } else {
+        let mut end = MAX_ERROR_SCAN_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    };
+    let scrubbed = scrub_credentials(bounded);
+    truncate_utf8(&scrubbed, max_bytes)
+}
+
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_owned();
+    out.push_str("...");
+    out
 }

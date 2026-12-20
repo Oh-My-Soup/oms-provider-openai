@@ -546,30 +546,24 @@ fn estimate_plan_token_cost(config: &OpenAiResponsesConfig, plan: &ProviderReque
 }
 
 fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = val.get("error") {
-            let code = err
-                .get("code")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            if let Some(msg) = err.get("message").and_then(Value::as_str) {
-                return (code, truncate_utf8(msg, 512));
+    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
+    if body.len() <= MAX_JSON_ERROR_BYTES {
+        if let Ok(val) = serde_json::from_slice::<Value>(body) {
+            if let Some(err) = val.get("error") {
+                let code = err
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(|c| crate::error::scrub_and_truncate_excerpt(c, 128));
+                if let Some(msg) = err.get("message").and_then(Value::as_str) {
+                    return (code, crate::error::scrub_and_truncate_excerpt(msg, 512));
+                }
             }
         }
     }
-    let text = String::from_utf8_lossy(body);
-    (None, truncate_utf8(text.trim(), 512))
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].to_owned();
-    out.push_str("...");
-    out
+    let slice = &body[..body.len().min(8 * 1024)];
+    let text = String::from_utf8_lossy(slice);
+    (
+        None,
+        crate::error::scrub_and_truncate_excerpt(text.trim(), 512),
+    )
 }

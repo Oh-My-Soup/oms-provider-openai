@@ -8,8 +8,12 @@ use crate::config::{
     DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID,
 };
 use crate::encode::{encode_tool_outcome, ContributionResolver, EncodeOptions};
-use crate::error::{MalformedCorrelationKind, OpenAiError};
-use crate::parse::{is_sse_response, OpenAiCallCorrelation, ParseContext};
+use crate::error::{
+    scrub_and_truncate_excerpt, scrub_credentials, MalformedCorrelationKind, OpenAiError,
+};
+use crate::parse::{
+    is_sse_response, OpenAiCallCorrelation, ParseContext, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
+};
 use crate::provider::OpenAiResponsesProvider;
 use async_trait::async_trait;
 use oms_contracts::{
@@ -23,6 +27,7 @@ use oms_contracts::{
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
@@ -1469,18 +1474,34 @@ pub async fn parse_chat_completions_stream_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(OpenAiError::MalformedResponse(format!(
+            "Chat Completions SSE body length {} exceeds maximum allowed {} bytes",
+            sse_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
+
     let text = std::str::from_utf8(sse_bytes)
         .map_err(|e| OpenAiError::MalformedResponse(format!("SSE body is not valid UTF-8: {e}")))?;
 
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut acc = ChatStreamAccumulator::default();
-    let mut current_data_lines: Vec<String> = Vec::new();
+    let mut current_data_lines: Vec<&str> = Vec::new();
+    let mut current_frame_bytes: usize = 0;
 
-    for line in normalized.split('\n') {
+    for line in text.lines().flat_map(|segment| segment.split('\r')) {
+        if line.len() > MAX_SSE_LINE_BYTES {
+            return Err(OpenAiError::MalformedResponse(format!(
+                "Chat Completions SSE line length {} exceeds maximum allowed {} bytes",
+                line.len(),
+                MAX_SSE_LINE_BYTES
+            )));
+        }
         if line.is_empty() {
             if !current_data_lines.is_empty() {
+                current_frame_bytes = 0;
                 let done = process_chat_sse_frame(
-                    std::mem::take(&mut current_data_lines),
+                    &current_data_lines,
                     &mut acc,
                     ctx,
                     id_alloc,
@@ -1488,6 +1509,7 @@ pub async fn parse_chat_completions_stream_with_callback(
                     thinking_cb,
                 )
                 .await?;
+                current_data_lines.clear();
                 if done {
                     break;
                 }
@@ -1498,13 +1520,24 @@ pub async fn parse_chat_completions_stream_with_callback(
             continue;
         }
         if let Some(rest) = line.strip_prefix("data:") {
-            current_data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            let added = data
+                .len()
+                .saturating_add(usize::from(!current_data_lines.is_empty()));
+            current_frame_bytes = current_frame_bytes.saturating_add(added);
+            if current_frame_bytes > MAX_SSE_LINE_BYTES {
+                return Err(OpenAiError::MalformedResponse(format!(
+                    "Chat Completions SSE frame data length {} exceeds maximum allowed {} bytes",
+                    current_frame_bytes, MAX_SSE_LINE_BYTES
+                )));
+            }
+            current_data_lines.push(data);
         }
     }
 
     if !current_data_lines.is_empty() {
         let _ = process_chat_sse_frame(
-            std::mem::take(&mut current_data_lines),
+            &current_data_lines,
             &mut acc,
             ctx,
             id_alloc,
@@ -1524,7 +1557,7 @@ pub async fn parse_chat_completions_stream_with_callback(
 }
 
 async fn process_chat_sse_frame(
-    data_lines: Vec<String>,
+    data_lines: &[&str],
     acc: &mut ChatStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
@@ -1534,7 +1567,11 @@ async fn process_chat_sse_frame(
     if data_lines.is_empty() {
         return Ok(false);
     }
-    let raw_data = data_lines.join("\n");
+    let raw_data: Cow<'_, str> = if data_lines.len() == 1 {
+        Cow::Borrowed(data_lines[0])
+    } else {
+        Cow::Owned(data_lines.join("\n"))
+    };
     let trimmed = raw_data.trim();
     if trimmed.is_empty() {
         return Ok(false);
@@ -1612,6 +1649,13 @@ pub async fn parse_chat_completions_body_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(OpenAiError::MalformedResponse(format!(
+            "Chat Completions JSON response body length {} exceeds maximum allowed {} bytes",
+            json_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|e| {
         OpenAiError::MalformedResponse(format!("invalid Chat Completions JSON response body: {e}"))
     })?;
@@ -1797,22 +1841,49 @@ async fn ingest_chat_delta_or_message(
 
             let logical_id = match acc.tool_calls.get_mut(&index) {
                 Some(existing) => {
-                    if existing
+                    let existing_id = existing
                         .raw_call_id
                         .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                    {
-                        if let Some(cid) = raw_id.filter(|s| !s.trim().is_empty()) {
-                            existing.raw_call_id = Some(cid);
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let incoming_id = raw_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (existing_id, incoming_id) {
+                        (Some(ex), Some(inc)) if ex != inc => {
+                            return Err(OpenAiError::MalformedNativeCorrelation {
+                                kind: MalformedCorrelationKind::ConflictingCallId,
+                                logical_call_ids: vec![existing.logical_call_id],
+                                native_call_id: Some(inc.to_owned()),
+                                detail: format!(
+                                    "streamed tool_calls[{index}] ({}) supplied conflicting native id `{inc}` (previously `{ex}`); batch rejected before execution",
+                                    existing.logical_call_id
+                                ),
+                            });
                         }
+                        (None, Some(inc)) => {
+                            existing.raw_call_id = Some(inc.to_owned());
+                        }
+                        _ => {}
                     }
                     if !fn_name.is_empty() {
                         if existing.tool_name.is_empty() {
                             existing.tool_name = fn_name.to_owned();
-                        } else if existing.tool_name != fn_name {
-                            existing.tool_name.push_str(fn_name);
+                        } else {
+                            // Preserve clean streamed name accumulation (including repeated
+                            // single-character or token deltas like `"a"` + `"a"` -> `"aa"`),
+                            // while only skipping an exact repeat of the full name when the
+                            // server re-sent the matching call `id` or arguments have already
+                            // started streaming for a multi-char function name.
+                            let is_redundant_full_name_repeat = existing.tool_name == fn_name
+                                && (incoming_id.is_some()
+                                    || (fn_name.len() > 1
+                                        && (!existing.arguments_buf.is_empty()
+                                            || !fn_args_delta.is_empty())));
+                            if !is_redundant_full_name_repeat {
+                                existing.tool_name.push_str(fn_name);
+                            }
                         }
                     }
                     existing.arguments_buf.push_str(fn_args_delta);
@@ -1893,16 +1964,67 @@ async fn finalize_chat_turn(
         .await?;
     }
 
-    if acc.had_refusal && !acc.refusal_buf.is_empty() {
-        let msg = std::mem::take(&mut acc.refusal_buf);
+    let usage = acc.usage.unwrap_or_default();
+    let has_usage = acc.usage.is_some();
+
+    // ------------------------------------------------------------------------
+    // Refusal & `content_filter` Isolation (H12):
+    // Mirror `oms-provider-anthropic` and `oms-provider-google`: whenever a
+    // turn ended in refusal or `content_filter`, suppress/clear all tool calls
+    // (NEVER emit `ToolCallProposed` or return `ProviderFinishReason::ToolCalls`),
+    // isolate blocked content from canonical replay, emit `RefusalDiagnostic`,
+    // and prioritize `ContentFilter` / `Refusal` ahead of `ToolCalls`.
+    // ------------------------------------------------------------------------
+    let is_content_filter = acc.finish_reason_raw.as_deref() == Some("content_filter");
+    let is_refusal = acc.had_refusal || acc.finish_reason_raw.as_deref() == Some("refusal");
+
+    if is_content_filter || is_refusal {
+        let buffered = std::mem::take(&mut acc.refusal_buf);
+        let (provider_code, message) = if is_content_filter {
+            let msg = if buffered.trim().is_empty() {
+                "OpenAI Chat Completions turn isolated due to content_filter".to_owned()
+            } else {
+                buffered
+            };
+            (Some("content_filter".to_owned()), msg)
+        } else {
+            let msg = if buffered.trim().is_empty() {
+                "OpenAI Chat Completions turn ended with refusal".to_owned()
+            } else {
+                buffered
+            };
+            (Some("refusal".to_owned()), msg)
+        };
         send_chat_event(
             event_tx,
             ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: None,
+                message,
+                provider_code,
             },
         )
         .await?;
+
+        if has_usage {
+            send_chat_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let finish_reason = if is_content_filter {
+            ProviderFinishReason::ContentFilter
+        } else {
+            ProviderFinishReason::Refusal
+        };
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content: Vec::new(),
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_chat_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     // Enforce RFC-0001 B4 correlation invariants across the ENTIRE tool call batch
@@ -1982,8 +2104,7 @@ async fn finalize_chat_turn(
         send_chat_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
-    let usage = acc.usage.unwrap_or_default();
-    if acc.usage.is_some() {
+    if has_usage {
         send_chat_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
@@ -2153,8 +2274,14 @@ fn determine_chat_finish_reason(
     has_tool_calls: bool,
     raw_finish_reason: Option<&str>,
     had_refusal: bool,
-    assistant_content_empty: bool,
+    _assistant_content_empty: bool,
 ) -> ProviderFinishReason {
+    if raw_finish_reason == Some("content_filter") {
+        return ProviderFinishReason::ContentFilter;
+    }
+    if had_refusal || raw_finish_reason == Some("refusal") {
+        return ProviderFinishReason::Refusal;
+    }
     if has_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
@@ -2162,14 +2289,10 @@ fn determine_chat_finish_reason(
         match fr {
             "tool_calls" | "function_call" => return ProviderFinishReason::ToolCalls,
             "length" | "max_tokens" => return ProviderFinishReason::Length,
-            "content_filter" => return ProviderFinishReason::ContentFilter,
             "cancelled" => return ProviderFinishReason::Cancelled,
             "error" => return ProviderFinishReason::Error,
             _ => {}
         }
-    }
-    if had_refusal && assistant_content_empty {
-        return ProviderFinishReason::Refusal;
     }
     ProviderFinishReason::Stop
 }
@@ -2222,17 +2345,21 @@ fn extract_chat_error_fields(
         return (None, default_msg.to_owned());
     };
     if let Some(s) = val.as_str() {
-        return (None, s.to_owned());
+        return (None, scrub_credentials(s));
     }
     let code = val
         .get("code")
-        .and_then(|c| c.as_str().map(ToOwned::to_owned).or_else(|| c.as_i64().map(|n| n.to_string())));
+        .and_then(|c| {
+            c.as_str()
+                .map(scrub_credentials)
+                .or_else(|| c.as_i64().map(|n| n.to_string()))
+        });
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_msg)
-        .to_owned();
+        .map(scrub_credentials)
+        .unwrap_or_else(|| default_msg.to_owned());
     (code, message)
 }
 
@@ -2834,27 +2961,21 @@ fn estimate_chat_plan_token_cost(
 }
 
 fn parse_chat_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = val.get("error") {
-            let (code, msg) = extract_chat_error_fields(Some(err), "");
-            if !msg.is_empty() {
-                return (code, truncate_chat_utf8(&msg, 512));
+    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
+    if body.len() <= MAX_JSON_ERROR_BYTES {
+        if let Ok(val) = serde_json::from_slice::<Value>(body) {
+            if let Some(err) = val.get("error") {
+                let (code, msg) = extract_chat_error_fields(Some(err), "");
+                if !msg.is_empty() {
+                    return (
+                        code.map(|c| scrub_and_truncate_excerpt(&c, 128)),
+                        scrub_and_truncate_excerpt(&msg, 512),
+                    );
+                }
             }
         }
     }
-    let text = String::from_utf8_lossy(body);
-    (None, truncate_chat_utf8(text.trim(), 512))
-}
-
-fn truncate_chat_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].to_owned();
-    out.push_str("...");
-    out
+    let slice = &body[..body.len().min(8 * 1024)];
+    let text = String::from_utf8_lossy(slice);
+    (None, scrub_and_truncate_excerpt(text.trim(), 512))
 }

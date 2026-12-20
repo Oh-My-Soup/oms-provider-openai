@@ -11,8 +11,15 @@ use oms_contracts::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::mpsc;
+
+/// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
+pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard upper bound on a single SSE line or accumulated SSE frame payload (4 MiB).
+pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s and ephemeral
 /// [`Continuation`]s during response parsing.
@@ -61,11 +68,12 @@ pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool 
             }
         }
     }
-    let trimmed = std::str::from_utf8(body).unwrap_or("").trim_start();
-    !trimmed.starts_with('{')
-        && (trimmed.starts_with("event:")
-            || trimmed.starts_with("data:")
-            || trimmed.starts_with(':'))
+    let rest = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |pos| &body[pos..]);
+    !rest.starts_with(b"{")
+        && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +115,7 @@ struct StreamAccumulator {
     item_id_to_index: HashMap<String, usize>,
     refusal_buf: String,
     had_refusal: bool,
+    refusal_emitted: bool,
     seen_any_event: bool,
 }
 
@@ -132,27 +141,44 @@ pub async fn parse_responses_stream(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(OpenAiError::MalformedResponse(format!(
+            "SSE body length {} exceeds maximum allowed {} bytes",
+            sse_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
+
     let text = std::str::from_utf8(sse_bytes)
         .map_err(|e| OpenAiError::MalformedResponse(format!("SSE body is not valid UTF-8: {e}")))?;
 
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut acc = StreamAccumulator::default();
 
-    let mut current_event: Option<String> = None;
-    let mut current_data_lines: Vec<String> = Vec::new();
+    let mut current_event: Option<&str> = None;
+    let mut current_data_lines: Vec<&str> = Vec::new();
+    let mut current_frame_bytes: usize = 0;
 
-    for line in normalized.split('\n') {
+    for line in text.lines().flat_map(|segment| segment.split('\r')) {
+        if line.len() > MAX_SSE_LINE_BYTES {
+            return Err(OpenAiError::MalformedResponse(format!(
+                "SSE line length {} exceeds maximum allowed {} bytes",
+                line.len(),
+                MAX_SSE_LINE_BYTES
+            )));
+        }
         if line.is_empty() {
             if !current_data_lines.is_empty() || current_event.is_some() {
+                current_frame_bytes = 0;
                 let done = process_sse_frame(
                     current_event.take(),
-                    std::mem::take(&mut current_data_lines),
+                    &current_data_lines,
                     &mut acc,
                     ctx,
                     id_alloc,
                     event_tx,
                 )
                 .await?;
+                current_data_lines.clear();
                 if done {
                     break;
                 }
@@ -164,9 +190,20 @@ pub async fn parse_responses_stream(
             continue;
         }
         if let Some(rest) = line.strip_prefix("event:") {
-            current_event = Some(rest.strip_prefix(' ').unwrap_or(rest).trim().to_owned());
+            current_event = Some(rest.strip_prefix(' ').unwrap_or(rest).trim());
         } else if let Some(rest) = line.strip_prefix("data:") {
-            current_data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            let added = data
+                .len()
+                .saturating_add(usize::from(!current_data_lines.is_empty()));
+            current_frame_bytes = current_frame_bytes.saturating_add(added);
+            if current_frame_bytes > MAX_SSE_LINE_BYTES {
+                return Err(OpenAiError::MalformedResponse(format!(
+                    "SSE frame data length {} exceeds maximum allowed {} bytes",
+                    current_frame_bytes, MAX_SSE_LINE_BYTES
+                )));
+            }
+            current_data_lines.push(data);
         }
         // Ignore `id:` and `retry:` fields cleanly.
     }
@@ -175,7 +212,7 @@ pub async fn parse_responses_stream(
     if !current_data_lines.is_empty() || current_event.is_some() {
         let _ = process_sse_frame(
             current_event.take(),
-            std::mem::take(&mut current_data_lines),
+            &current_data_lines,
             &mut acc,
             ctx,
             id_alloc,
@@ -194,8 +231,8 @@ pub async fn parse_responses_stream(
 }
 
 async fn process_sse_frame(
-    sse_event_name: Option<String>,
-    data_lines: Vec<String>,
+    sse_event_name: Option<&str>,
+    data_lines: &[&str],
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
@@ -204,7 +241,11 @@ async fn process_sse_frame(
     if data_lines.is_empty() {
         return Ok(false);
     }
-    let raw_data = data_lines.join("\n");
+    let raw_data: Cow<'_, str> = if data_lines.len() == 1 {
+        Cow::Borrowed(data_lines[0])
+    } else {
+        Cow::Owned(data_lines.join("\n"))
+    };
     let trimmed = raw_data.trim();
     if trimmed.is_empty() {
         return Ok(false);
@@ -220,11 +261,10 @@ async fn process_sse_frame(
     let event_type = payload
         .get("type")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
         .or(sse_event_name)
         .unwrap_or_default();
 
-    match event_type.as_str() {
+    match event_type {
         "response.created" | "response.in_progress" => {
             if let Some(id) = payload
                 .pointer("/response/id")
@@ -345,6 +385,7 @@ async fn process_sse_frame(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| std::mem::take(&mut acc.refusal_buf));
             acc.had_refusal = true;
+            acc.refusal_emitted = true;
             send_event(
                 event_tx,
                 ProviderEvent::RefusalDiagnostic {
@@ -465,6 +506,13 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(OpenAiError::MalformedResponse(format!(
+            "JSON response body length {} exceeds maximum allowed {} bytes",
+            json_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
     let payload: Value = serde_json::from_slice(json_bytes)
         .map_err(|e| OpenAiError::MalformedResponse(format!("invalid JSON response body: {e}")))?;
 
@@ -527,6 +575,9 @@ async fn ingest_response_object(
     }
 
     if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
+        let preexisting_indices: HashSet<usize> = acc.items.keys().copied().collect();
+        let mut claimed_indices: HashSet<usize> = HashSet::new();
+
         for (idx, item) in output_arr.iter().enumerate() {
             // Check refusal items inside message content so they emit RefusalDiagnostic
             // and never enter ordinary assistant text.
@@ -540,8 +591,9 @@ async fn ingest_response_object(
                                 .and_then(Value::as_str)
                                 .unwrap_or("model refused request")
                                 .to_owned();
-                            if !acc.had_refusal {
-                                acc.had_refusal = true;
+                            acc.had_refusal = true;
+                            if !acc.refusal_emitted {
+                                acc.refusal_emitted = true;
                                 send_event(
                                     event_tx,
                                     ProviderEvent::RefusalDiagnostic {
@@ -559,12 +611,29 @@ async fn ingest_response_object(
             let item_id_opt = item
                 .get("id")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty());
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            let target_idx = if let Some(existing_idx) =
-                item_id_opt.and_then(|id| acc.item_id_to_index.get(id).copied())
+            let call_id_opt = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let target_idx = if let Some(existing_idx) = item_id_opt
+                .and_then(|id| acc.item_id_to_index.get(id).copied())
+                .filter(|existing_idx| !claimed_indices.contains(existing_idx))
             {
                 existing_idx
+            } else if let Some(matched_idx) = match_streamed_item_without_item_id(
+                acc,
+                idx,
+                item_type,
+                call_id_opt,
+                &preexisting_indices,
+                &claimed_indices,
+            ) {
+                matched_idx
             } else if !acc.items.contains_key(&idx) {
                 idx
             } else {
@@ -574,13 +643,14 @@ async fn ingest_response_object(
                         | (Some(OutputItemState::FunctionCall(_)), "function_call")
                         | (Some(OutputItemState::Reasoning { .. }), "reasoning")
                 );
-                if same_kind && item_id_opt.is_none() {
+                if same_kind && item_id_opt.is_none() && !claimed_indices.contains(&idx) {
                     idx
                 } else {
                     acc.next_free_index()
                 }
             };
 
+            claimed_indices.insert(target_idx);
             let existed_before = acc.items.contains_key(&target_idx);
             ingest_output_item(acc, target_idx, item, id_alloc, true)?;
 
@@ -636,10 +706,31 @@ fn ingest_output_item(
 
             match acc.items.get_mut(&output_index) {
                 Some(OutputItemState::FunctionCall(existing)) => {
-                    if existing.raw_call_id.as_deref().unwrap_or("").trim().is_empty() {
-                        if let Some(cid) = raw_call_id {
-                            existing.raw_call_id = Some(cid);
+                    let existing_call_id = existing
+                        .raw_call_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let incoming_call_id = raw_call_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (existing_call_id, incoming_call_id) {
+                        (Some(ex), Some(inc)) if ex != inc => {
+                            return Err(OpenAiError::MalformedNativeCorrelation {
+                                kind: MalformedCorrelationKind::ConflictingCallId,
+                                logical_call_ids: vec![existing.logical_call_id],
+                                native_call_id: Some(inc.to_owned()),
+                                detail: format!(
+                                    "output_index {output_index} ({}) supplied conflicting native call_id `{inc}` (previously `{ex}`); batch rejected before execution",
+                                    existing.logical_call_id
+                                ),
+                            });
                         }
+                        (None, Some(inc)) => {
+                            existing.raw_call_id = Some(inc.to_owned());
+                        }
+                        _ => {}
                     }
                     if existing.raw_item_id.as_deref().unwrap_or("").trim().is_empty() {
                         if let Some(iid) = raw_item_id {
@@ -781,10 +872,76 @@ fn ingest_output_item(
 }
 
 async fn finalize_turn(
-    acc: StreamAccumulator,
+    mut acc: StreamAccumulator,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    let usage = acc.usage.unwrap_or_default();
+    let has_usage = acc.usage.is_some();
+
+    // ------------------------------------------------------------------------
+    // Refusal & `content_filter` Isolation (H12):
+    // Mirror `oms-provider-anthropic` and `oms-provider-google`: whenever a
+    // turn ended in refusal or `content_filter`, isolate the turn completely —
+    // suppress/clear all tool calls (NEVER emit `ToolCallProposed` or return
+    // `ProviderFinishReason::ToolCalls`), clear assistant content and replay
+    // attachments/continuations, and prioritize `ContentFilter` / `Refusal`.
+    // ------------------------------------------------------------------------
+    let is_content_filter = acc.incomplete_reason.as_deref() == Some("content_filter")
+        || acc.status.as_deref() == Some("content_filter");
+
+    if is_content_filter || acc.had_refusal {
+        if !acc.refusal_emitted {
+            acc.refusal_emitted = true;
+            let buffered = std::mem::take(&mut acc.refusal_buf);
+            let (provider_code, message) = if is_content_filter {
+                let msg = if buffered.trim().is_empty() {
+                    "OpenAI Responses turn isolated due to content_filter".to_owned()
+                } else {
+                    buffered
+                };
+                (Some("content_filter".to_owned()), msg)
+            } else {
+                let msg = if buffered.trim().is_empty() {
+                    "OpenAI Responses turn ended with refusal".to_owned()
+                } else {
+                    buffered
+                };
+                (Some("refusal".to_owned()), msg)
+            };
+            send_event(
+                event_tx,
+                ProviderEvent::RefusalDiagnostic {
+                    message,
+                    provider_code,
+                },
+            )
+            .await?;
+        }
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let finish_reason = if is_content_filter {
+            ProviderFinishReason::ContentFilter
+        } else {
+            ProviderFinishReason::Refusal
+        };
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content: Vec::new(),
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // ------------------------------------------------------------------------
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across
     // the ENTIRE host-owned batch BEFORE emitting ANY `ToolCallProposed` or
@@ -910,8 +1067,7 @@ async fn finalize_turn(
         send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
-    let usage = acc.usage.unwrap_or_default();
-    if acc.usage.is_some() {
+    if has_usage {
         send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
@@ -1106,31 +1262,84 @@ pub fn build_replay_attachments(
     Ok(attachments)
 }
 
+fn match_streamed_item_without_item_id(
+    acc: &StreamAccumulator,
+    idx: usize,
+    item_type: &str,
+    call_id_opt: Option<&str>,
+    preexisting_indices: &HashSet<usize>,
+    claimed_indices: &HashSet<usize>,
+) -> Option<usize> {
+    // Match `function_call` items streamed without an `item.id` by `(kind, call_id)`
+    // against unclaimed preexisting streamed items so `response.completed` supplying
+    // `id: Some("fc_...")` merges cleanly instead of duplicating into a false `DuplicateCallId`.
+    if item_type == "function_call" {
+        if let Some(call_id) = call_id_opt {
+            let matches_fc = |candidate_idx: usize| -> bool {
+                preexisting_indices.contains(&candidate_idx)
+                    && !claimed_indices.contains(&candidate_idx)
+                    && matches!(
+                        acc.items.get(&candidate_idx),
+                        Some(OutputItemState::FunctionCall(fc))
+                            if fc.raw_item_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                                && fc.raw_call_id.as_deref().map(str::trim) == Some(call_id)
+                    )
+            };
+            if matches_fc(idx) {
+                return Some(idx);
+            }
+            for &candidate_idx in acc.items.keys() {
+                if matches_fc(candidate_idx) {
+                    return Some(candidate_idx);
+                }
+            }
+        }
+        return None;
+    }
+
+    // For streamed `message` / `reasoning` items created without an `item_id`, merge
+    // at `idx` when `idx` is an unclaimed preexisting item of the same kind that had
+    // no `item_id` recorded during streaming.
+    if preexisting_indices.contains(&idx)
+        && !claimed_indices.contains(&idx)
+        && !acc.item_id_to_index.values().any(|&v| v == idx)
+    {
+        let same_kind = matches!(
+            (acc.items.get(&idx), item_type),
+            (Some(OutputItemState::Text { .. }), "message")
+                | (Some(OutputItemState::Reasoning { .. }), "reasoning")
+        );
+        if same_kind {
+            return Some(idx);
+        }
+    }
+
+    None
+}
+
 fn determine_finish_reason(
     has_host_tool_calls: bool,
     status: Option<&str>,
     incomplete_reason: Option<&str>,
     had_refusal: bool,
-    assistant_content_empty: bool,
+    _assistant_content_empty: bool,
 ) -> ProviderFinishReason {
+    if incomplete_reason == Some("content_filter") || status == Some("content_filter") {
+        return ProviderFinishReason::ContentFilter;
+    }
+    if had_refusal {
+        return ProviderFinishReason::Refusal;
+    }
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
     if let Some(st) = status {
         match st {
-            "incomplete" => {
-                return match incomplete_reason {
-                    Some("content_filter") => ProviderFinishReason::ContentFilter,
-                    _ => ProviderFinishReason::Length,
-                };
-            }
+            "incomplete" => return ProviderFinishReason::Length,
             "cancelled" => return ProviderFinishReason::Cancelled,
             "failed" => return ProviderFinishReason::Error,
             _ => {}
         }
-    }
-    if had_refusal && assistant_content_empty {
-        return ProviderFinishReason::Refusal;
     }
     ProviderFinishReason::Stop
 }
@@ -1167,13 +1376,13 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let code = val
         .get("code")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .map(crate::error::scrub_credentials);
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_msg)
-        .to_owned();
+        .map(crate::error::scrub_credentials)
+        .unwrap_or_else(|| default_msg.to_owned());
     (code, message)
 }
 

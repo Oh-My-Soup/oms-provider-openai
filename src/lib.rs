@@ -64,6 +64,7 @@ pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
     build_replay_attachments, is_sse_response, parse_responses_body, parse_responses_stream,
-    OpenAiCallCorrelation, OpenAiReplayPayload, ParseContext,
+    OpenAiCallCorrelation, OpenAiReplayPayload, ParseContext, MAX_SSE_BODY_BYTES,
+    MAX_SSE_LINE_BYTES,
 };
 pub use provider::OpenAiResponsesProvider;

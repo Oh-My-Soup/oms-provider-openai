@@ -5,20 +5,22 @@
 #![forbid(unsafe_code)]
 
 use oms_contracts::{
-    ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ContentBlock,
-    ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, MountMode, PromptCacheRoutingKey,
-    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, RunId, SchedulingClass, SecretHandleId, SessionId,
-    SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ConnectionEpoch,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, MountMode,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SchedulingClass,
+    SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput,
+    ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     encode_chat_completions_request, load_live_model_from_agent_dir,
-    load_live_model_from_agent_dir_with_env, parse_yaml_to_json,
-    resolve_chat_completions_endpoint, AnyOpenAiProvider, ChatCompletionsCompat,
-    MalformedCorrelationKind, MaxTokensField, ModelProvider, OpenAiApiKind,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, ThinkTagStreamSplitter, OPENAI_CHAT_COMPLETIONS_API_FAMILY,
-    PROVIDER_MODULE_ID,
+    load_live_model_from_agent_dir_with_env, parse_chat_completions_body,
+    parse_chat_completions_stream, parse_yaml_to_json, resolve_chat_completions_endpoint,
+    AnyOpenAiProvider, ChatCompletionsCompat, LogicalCallIdAllocator, MalformedCorrelationKind,
+    MaxTokensField, ModelProvider, OpenAiApiKind, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    ParseContext, ThinkTagStreamSplitter, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
+    OPENAI_CHAT_COMPLETIONS_API_FAMILY, PROVIDER_MODULE_ID,
 };
 use oms_security_runtime::{
     canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
@@ -1482,4 +1484,301 @@ async fn test_8_catalog_build_provider_end_to_end_live_epochs_and_unclosed_think
             .any(|e| matches!(e, ProviderEvent::TextDelta { .. })),
         "unclosed <think> block at EOF MUST NOT leak into visible TextDelta"
     );
+}
+
+// ============================================================================
+// TEST 9 (H12): Refusal & `content_filter` Suppress Tool Calls in Chat Completions
+// ============================================================================
+
+#[tokio::test]
+async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_calls() {
+    let cfg = OpenAiChatCompletionsConfig::new(
+        "https://api.openai.com/v1",
+        "gpt-5",
+        ProviderAccountAffinity::new("acct-h12").unwrap(),
+        SecretHandleId::new("openai-h12-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"chat-h12"),
+        compatibility_key: cfg.compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: None,
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    // 9A: SSE stream with `delta.tool_calls` AND `delta.refusal`
+    let refusal_sse = concat!(
+        "data: {\"id\":\"chatcmpl-h12-ref\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_ref_chat_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/passwd\\\"}\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-h12-ref\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Cannot access sensitive system files.\"},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\"total_tokens\":29}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (tx1, rx1) = mpsc::channel(32);
+    let res1 = parse_chat_completions_stream(refusal_sse.as_bytes(), &ctx, &alloc, &tx1)
+        .await
+        .expect("refusal SSE should complete with Refusal finish reason");
+    drop(tx1);
+    let ev1 = drain_events(rx1).await;
+    assert_eq!(res1.finish_reason, ProviderFinishReason::Refusal);
+    assert!(res1.tool_calls.is_empty(), "refused chat turn MUST clear tool_calls");
+    assert!(res1.assistant_content.is_empty());
+    assert!(res1.replay_attachments.is_empty());
+    assert!(!ev1.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(ev1.iter().any(|e| matches!(
+        e,
+        ProviderEvent::RefusalDiagnostic { message, .. } if message.contains("sensitive system files")
+    )));
+
+    // 9B: SSE stream with `delta.tool_calls` AND `finish_reason: "content_filter"`
+    let cf_sse = concat!(
+        "data: {\"id\":\"chatcmpl-h12-cf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_cf_chat_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}]},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":6,\"total_tokens\":21}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (tx2, rx2) = mpsc::channel(32);
+    let res2 = parse_chat_completions_stream(cf_sse.as_bytes(), &ctx, &alloc, &tx2)
+        .await
+        .expect("content_filter SSE should complete with ContentFilter finish reason");
+    drop(tx2);
+    let ev2 = drain_events(rx2).await;
+    assert_eq!(res2.finish_reason, ProviderFinishReason::ContentFilter);
+    assert!(res2.tool_calls.is_empty(), "content_filter chat turn MUST clear tool_calls");
+    assert!(res2.assistant_content.is_empty());
+    assert!(!ev2.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(ev2.iter().any(|e| matches!(
+        e,
+        ProviderEvent::RefusalDiagnostic {
+            provider_code: Some(code),
+            ..
+        } if code == "content_filter"
+    )));
+
+    // 9C: Non-streaming JSON body containing both `message.refusal` and `message.tool_calls`
+    let refusal_json = serde_json::to_vec(&json!({
+        "id": "chatcmpl-h12-json",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "refusal": "Policy prohibits this tool call.",
+                "tool_calls": [{
+                    "id": "call_ref_json_1",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{\"path\":\"secret.txt\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }))
+    .unwrap();
+    let (tx3, rx3) = mpsc::channel(32);
+    let res3 = parse_chat_completions_body(&refusal_json, &ctx, &alloc, &tx3)
+        .await
+        .expect("refusal JSON body should complete with Refusal");
+    drop(tx3);
+    let ev3 = drain_events(rx3).await;
+    assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
+    assert!(res3.tool_calls.is_empty());
+    assert!(res3.assistant_content.is_empty());
+    assert!(!ev3.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+}
+
+// ============================================================================
+// TEST 10 (M4): Conflicting `tool_calls[0].id` Rejection & Clean `fn_name` Accumulation
+// ============================================================================
+
+#[tokio::test]
+async fn test_10_m4_chat_completions_conflicting_tool_call_id_and_fn_name_accumulation() {
+    let cfg = OpenAiChatCompletionsConfig::new(
+        "https://api.openai.com/v1",
+        "gpt-5",
+        ProviderAccountAffinity::new("acct-m4").unwrap(),
+        SecretHandleId::new("openai-m4-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"chat-m4"),
+        compatibility_key: cfg.compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: None,
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    // 10A: Conflicting non-empty `id` on `tool_calls[0]` MUST fail closed with B4 MalformedNativeCorrelation!
+    let conflicting_id_sse = concat!(
+        "data: {\"id\":\"chatcmpl-conflict\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_first_id\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-conflict\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second_evil_id\",\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (tx1, rx1) = mpsc::channel(32);
+    let err1 = parse_chat_completions_stream(conflicting_id_sse.as_bytes(), &ctx, &alloc, &tx1)
+        .await
+        .expect_err("conflicting tool_calls[0].id MUST fail closed");
+    drop(tx1);
+    let ev1 = drain_events(rx1).await;
+    assert!(err1.is_malformed_native_correlation());
+    assert!(matches!(
+        err1,
+        OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::ConflictingCallId,
+            native_call_id: Some(ref cid),
+            ..
+        } if cid == "call_second_evil_id"
+    ));
+    assert!(!ev1.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+
+    // 10B: Streamed repeated single-char `fn_name` deltas (`"a"`, `"a"`, `"_tool"` and `"d"`, `"d"`)
+    //      MUST NOT drop repeated characters!
+    let streamed_name_sse = concat!(
+        "data: {\"id\":\"chatcmpl-names\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_aa\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-names\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"a\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-names\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"_tool\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-names\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_dd\",\"type\":\"function\",\"function\":{\"name\":\"d\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-names\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"d\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (tx2, _rx2) = mpsc::channel(32);
+    let res2 = parse_chat_completions_stream(streamed_name_sse.as_bytes(), &ctx, &alloc, &tx2)
+        .await
+        .expect("streamed repeated single-char tool names must succeed");
+    assert_eq!(res2.tool_calls.len(), 2);
+    assert_eq!(res2.tool_calls[0].tool_name, "aa_tool");
+    assert_eq!(res2.tool_calls[1].tool_name, "dd");
+
+    // 10C: Server repeating matching `id` + full `name` on subsequent chunks does NOT double the name.
+    let repeated_header_sse = concat!(
+        "data: {\"id\":\"chatcmpl-repeat\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_rep_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-repeat\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_rep_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (tx3, _rx3) = mpsc::channel(32);
+    let res3 = parse_chat_completions_stream(repeated_header_sse.as_bytes(), &ctx, &alloc, &tx3)
+        .await
+        .expect("repeated full header with matching id must succeed");
+    assert_eq!(res3.tool_calls.len(), 1);
+    assert_eq!(res3.tool_calls[0].tool_name, "read_file");
+    assert_eq!(res3.tool_calls[0].arguments_json, json!({"path": "a.rs"}));
+}
+
+// ============================================================================
+// TEST 11 (M4): Chat Completions HTTP 401 Scrubbing & Bounded Lazy SSE Parsing
+// ============================================================================
+
+#[tokio::test]
+async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
+    // 11A: Live HTTP 401 error excerpt scrubbing
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/v1/chat/completions");
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut socket).await;
+        let err_json = serde_json::to_string(&json!({
+            "error": {
+                "code": "invalid_api_key",
+                "message": "Incorrect API key provided: sk-chat-secret999888. Header Authorization: Bearer tok_secret_abc, x-api-key: raw_key_xyz, api_key=my_api_key_42."
+            }
+        }))
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_json.len(),
+            err_json
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let (secret_handle, broker) = build_scoped_broker_for_url(
+        &endpoint,
+        "test11-handle",
+        "sk-chat-secret999888",
+    );
+    let cfg = OpenAiChatCompletionsConfig::new(
+        &endpoint,
+        "qwen3-32b-fp8",
+        ProviderAccountAffinity::new("acct-scrub").unwrap(),
+        secret_handle,
+    );
+    let provider = OpenAiChatCompletionsProvider::new(cfg.clone(), broker).unwrap();
+
+    let plan = mk_plan(
+        1,
+        "qwen3-32b-fp8",
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx, _rx) = mpsc::channel(8);
+    let err = provider
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect_err("HTTP 401 must fail");
+    server_task.await.unwrap();
+
+    match err {
+        OpenAiError::HttpStatus {
+            status,
+            provider_code,
+            body_excerpt,
+        } => {
+            assert_eq!(status, 401);
+            assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));
+            assert!(!body_excerpt.contains("sk-chat-secret999888"));
+            assert!(!body_excerpt.contains("tok_secret_abc"));
+            assert!(!body_excerpt.contains("raw_key_xyz"));
+            assert!(!body_excerpt.contains("my_api_key_42"));
+            assert!(body_excerpt.contains("Incorrect API key provided: [REDACTED]."));
+            assert!(body_excerpt.contains("Bearer [REDACTED]"));
+            assert!(body_excerpt.contains("x-api-key: [REDACTED]"));
+            assert!(body_excerpt.contains("api_key=[REDACTED]"));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    // 11B: Oversize SSE line & body bounds in Chat Completions parser
+    let ctx = ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"chat-bounds"),
+        compatibility_key: cfg.compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: None,
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    let mut oversize_line = String::with_capacity(MAX_SSE_LINE_BYTES + 32);
+    oversize_line.push_str("data: ");
+    oversize_line.extend(std::iter::repeat_n('y', MAX_SSE_LINE_BYTES + 1));
+    oversize_line.push_str("\n\n");
+    let (tx_line, _rx_line) = mpsc::channel(8);
+    let err_line = parse_chat_completions_stream(oversize_line.as_bytes(), &ctx, &alloc, &tx_line)
+        .await
+        .expect_err("oversize chat SSE line must be rejected");
+    assert!(matches!(err_line, OpenAiError::MalformedResponse(ref m) if m.contains("line length")));
+
+    let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
+    let (tx_body, _rx_body) = mpsc::channel(8);
+    let err_body = parse_chat_completions_stream(&oversize_body, &ctx, &alloc, &tx_body)
+        .await
+        .expect_err("oversize chat SSE body must be rejected");
+    assert!(matches!(err_body, OpenAiError::MalformedResponse(ref m) if m.contains("body length")));
 }
