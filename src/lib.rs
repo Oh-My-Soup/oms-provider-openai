@@ -49,8 +49,8 @@ pub use config::{
 pub use encode::{
     compute_projection_digest, effective_model, encode_responses_request,
     encode_responses_request_with_options, encode_tool_descriptor, encode_tool_outcome,
-    ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
-    InMemoryContributionResolver, RequestReplayStrategy,
+    normalize_responses_reasoning_effort, ContributionResolver, EncodeOptions,
+    EncodedResponsesRequest, FallbackReason, InMemoryContributionResolver, RequestReplayStrategy,
 };
 pub use error::{MalformedCorrelationKind, OpenAiError};
 pub use oms_catalog::{

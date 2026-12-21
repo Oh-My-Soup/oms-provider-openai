@@ -117,6 +117,21 @@ pub struct EncodedResponsesRequest {
     pub compatibility_key: ReplayCompatibilityKey,
 }
 
+/// Normalize a requested reasoning effort string for the OpenAI Responses API
+/// (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`), returning `None` when
+/// disabled (`"off"`, `"none"`, `"disabled"`, or empty) or unrecognized.
+pub fn normalize_responses_reasoning_effort(effort: &str) -> Option<&'static str> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" | "disabled" => None,
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 /// Resolve the effective model name for a request plan (`plan.model` falls back to `config.model`).
 pub fn effective_model<'a>(
     config: &'a OpenAiResponsesConfig,
@@ -212,6 +227,10 @@ pub fn compute_projection_digest(
         "compatibility_key": compat_key,
         "model": model,
         "instructions_override": config.instructions_override,
+        "reasoning_effort": config
+            .reasoning_effort
+            .as_deref()
+            .and_then(normalize_responses_reasoning_effort),
         "tools": tools_fingerprint,
         "prefix_contributions": receipts_fingerprint,
         "messages": covered_msgs,
@@ -357,6 +376,13 @@ pub fn encode_responses_request_with_options(
     }
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
+    }
+    if let Some(effort) = config
+        .reasoning_effort
+        .as_deref()
+        .and_then(normalize_responses_reasoning_effort)
+    {
+        body.insert("reasoning".to_owned(), json!({ "effort": effort }));
     }
     if let Some(ref routing_key) = plan.cache_routing_key {
         body.insert(

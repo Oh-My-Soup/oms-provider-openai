@@ -78,6 +78,11 @@ pub struct OpenAiResponsesConfig {
     /// Optional OpenAI Responses `store` flag (`Some(true)` / `Some(false)` / `None` to omit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_responses: Option<bool>,
+    /// Optional reasoning effort forwarded to OpenAI Responses (`"minimal"`, `"low"`,
+    /// `"medium"`, `"high"`, `"xhigh"`). Values `"off"` / `"none"` / `"disabled"` omit
+    /// the `"reasoning"` field on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -115,6 +120,7 @@ impl OpenAiResponsesConfig {
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
             stream: true,
             store_responses: None,
+            reasoning_effort: None,
         }
     }
 
@@ -160,6 +166,11 @@ impl OpenAiResponsesConfig {
 
     pub fn with_store_responses(mut self, store: Option<bool>) -> Self {
         self.store_responses = store;
+        self
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
         self
     }
 

@@ -110,7 +110,9 @@ impl ResolvedLiveModelProfile {
         .with_redirect_policy(RedirectPolicy::DenyAll);
 
         if !self.thinking_effort.trim().is_empty() {
-            cfg = cfg.with_reasoning_effort(self.thinking_effort.trim());
+            // Preserve catalog-defined `self.compat` verbatim (including `supportsReasoningEffort: false`)
+            // rather than auto-enabling reasoning_effort on catalog entries that did not opt in.
+            cfg.reasoning_effort = Some(self.thinking_effort.trim().to_owned());
         }
         cfg.validate()?;
         Ok(cfg)
@@ -119,7 +121,7 @@ impl ResolvedLiveModelProfile {
     /// Build a validated [`OpenAiResponsesConfig`] from this resolved profile.
     pub fn to_responses_config(&self) -> Result<OpenAiResponsesConfig, OpenAiError> {
         let max_out = u32::try_from(self.max_output_tokens).unwrap_or(u32::MAX);
-        let cfg = OpenAiResponsesConfig::new(
+        let mut cfg = OpenAiResponsesConfig::new(
             self.endpoint_url.clone(),
             self.model_id.clone(),
             self.account_affinity()?,
@@ -127,6 +129,9 @@ impl ResolvedLiveModelProfile {
         )
         .with_max_output_tokens(max_out)
         .with_redirect_policy(RedirectPolicy::DenyAll);
+        if !self.thinking_effort.trim().is_empty() {
+            cfg = cfg.with_reasoning_effort(self.thinking_effort.trim());
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -827,11 +832,10 @@ fn apply_compat_overlay(
         compat.supports_developer_role = v;
     }
     if let Some(v) = obj.get("supportsReasoningEffort").and_then(Value::as_bool) {
-        compat.supports_reasoning_effort = v;
-        compat.include_reasoning_effort = v;
+        compat.set_supports_reasoning_effort(v);
     }
     if let Some(v) = obj.get("includeReasoningEffort").and_then(Value::as_bool) {
-        compat.include_reasoning_effort = v;
+        compat.set_include_reasoning_effort(v);
     }
     if let Some(v) = obj.get("thinkingFormat").and_then(Value::as_str) {
         let trimmed = v.trim();

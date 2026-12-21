@@ -1657,3 +1657,100 @@ async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
         }]
     );
 }
+
+// ============================================================================
+// TEST 11 (H31): OpenAI Responses `reasoning.effort` Wire Serialization
+// ============================================================================
+
+#[tokio::test]
+async fn test_11_h31_responses_reasoning_effort_serialization_and_omission() {
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Analyze invariants.".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+
+    // 11A: Default (`None`) omits `"reasoning"`.
+    let cfg_none = default_config();
+    assert_eq!(cfg_none.reasoning_effort, None);
+    let enc_none = encode_responses_request(&cfg_none, &plan, 1_700_000_000_000).unwrap();
+    assert!(
+        enc_none.body.get("reasoning").is_none(),
+        "reasoning must be omitted when reasoning_effort is None"
+    );
+
+    // 11B: `"off"`, `"none"`, `"disabled"`, and empty string omit `"reasoning"`.
+    for disabled in ["off", "OFF", "none", "None", "disabled", "  "] {
+        let cfg_off = default_config().with_reasoning_effort(disabled);
+        let enc_off = encode_responses_request(&cfg_off, &plan, 1_700_000_000_000).unwrap();
+        assert!(
+            enc_off.body.get("reasoning").is_none(),
+            "reasoning must be omitted for disabled effort `{disabled}`"
+        );
+    }
+
+    // 11C: All normalized levels serialize `"reasoning": { "effort": ... }`.
+    for (input, expected) in [
+        ("minimal", "minimal"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        (" HIGH ", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+    ] {
+        let cfg = default_config().with_reasoning_effort(input);
+        let enc = encode_responses_request(&cfg, &plan, 1_700_000_000_000).unwrap();
+        assert_eq!(
+            enc.body["reasoning"],
+            json!({ "effort": expected }),
+            "expected reasoning.effort = `{expected}` for input `{input}`"
+        );
+    }
+
+    // 11D: Changing reasoning_effort changes projection digest (clean continuation invalidation).
+    let digest_none = compute_projection_digest(&cfg_none, &plan, &[1]);
+    let cfg_high = default_config().with_reasoning_effort("high");
+    let digest_high = compute_projection_digest(&cfg_high, &plan, &[1]);
+    assert_ne!(
+        digest_none, digest_high,
+        "changing reasoning_effort must alter projection digest"
+    );
+
+    // 11E: Serde roundtrip of OpenAiResponsesConfig preserves reasoning_effort and skips None.
+    let serialized_none = serde_json::to_string(&cfg_none).unwrap();
+    assert!(!serialized_none.contains("reasoning_effort"));
+    let serialized_high = serde_json::to_string(&cfg_high).unwrap();
+    assert!(serialized_high.contains("\"reasoning_effort\":\"high\""));
+    let roundtrip: OpenAiResponsesConfig = serde_json::from_str(&serialized_high).unwrap();
+    assert_eq!(roundtrip, cfg_high);
+
+    // 11F: End-to-end wire check through OpenAiResponsesProvider::stream_turn.
+    let broker = Arc::new(MockHttpBroker::new(vec![json_ok(json!({
+        "id": "resp_h31_wire_1",
+        "status": "completed",
+        "output": [{
+            "id": "msg_h31_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "Done." }]
+        }],
+        "usage": { "input_tokens": 12, "output_tokens": 4 }
+    }))]));
+    let provider = OpenAiResponsesProvider::new(cfg_high, broker.clone()).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let _ = provider.stream_turn(plan, tx).await.unwrap();
+
+    let captured = broker.captured();
+    assert_eq!(captured.len(), 1);
+    let wire_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(wire_body["reasoning"], json!({ "effort": "high" }));
+}

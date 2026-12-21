@@ -180,6 +180,11 @@ pub struct ChatCompletionsCompat {
     /// Whether the server accepts OpenAI's top-level `"store"` boolean.
     #[serde(default)]
     pub supports_store: bool,
+    /// Tracks explicit opt-out via `with_supports_reasoning_effort(false)` or catalog
+    /// `supportsReasoningEffort: false` so direct-endpoint `with_reasoning_effort(...)`
+    /// never overrides an explicit disable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reasoning_effort_explicitly_disabled: bool,
 }
 
 const fn default_true() -> bool {
@@ -202,6 +207,7 @@ impl Default for ChatCompletionsCompat {
             qwen_preserve_thinking: false,
             strip_thinking_history: true,
             supports_store: false,
+            reasoning_effort_explicitly_disabled: false,
         }
     }
 }
@@ -219,6 +225,7 @@ impl ChatCompletionsCompat {
             qwen_preserve_thinking: false,
             strip_thinking_history: true,
             supports_store: true,
+            reasoning_effort_explicitly_disabled: false,
         }
     }
 
@@ -233,14 +240,32 @@ impl ChatCompletionsCompat {
     }
 
     pub fn with_supports_reasoning_effort(mut self, supports: bool) -> Self {
-        self.supports_reasoning_effort = supports;
-        self.include_reasoning_effort = supports;
+        self.set_supports_reasoning_effort(supports);
         self
     }
 
     pub fn with_include_reasoning_effort(mut self, include: bool) -> Self {
-        self.include_reasoning_effort = include;
+        self.set_include_reasoning_effort(include);
         self
+    }
+
+    pub(crate) const fn is_reasoning_effort_explicitly_disabled(&self) -> bool {
+        self.reasoning_effort_explicitly_disabled
+    }
+
+    pub(crate) fn set_supports_reasoning_effort(&mut self, supports: bool) {
+        self.supports_reasoning_effort = supports;
+        self.include_reasoning_effort = supports;
+        self.reasoning_effort_explicitly_disabled = !supports;
+    }
+
+    pub(crate) fn set_include_reasoning_effort(&mut self, include: bool) {
+        self.include_reasoning_effort = include;
+        if include {
+            self.reasoning_effort_explicitly_disabled = false;
+        } else if !self.supports_reasoning_effort {
+            self.reasoning_effort_explicitly_disabled = true;
+        }
     }
 
     pub fn with_thinking_format(mut self, format: Option<String>) -> Self {
@@ -362,8 +387,25 @@ impl OpenAiChatCompletionsConfig {
         self
     }
 
+    /// Set the requested reasoning effort.
+    ///
+    /// When an active effort (non-empty and not `"off"` / `"none"` / `"disabled"`) is explicitly
+    /// configured on a direct endpoint whose `compat` has not explicitly disabled
+    /// `supports_reasoning_effort`, this also enables `compat.supports_reasoning_effort` and
+    /// `compat.include_reasoning_effort` so `"reasoning_effort"` is serialized on the wire.
     pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
-        self.reasoning_effort = Some(effort.into());
+        let effort_str = effort.into();
+        let trimmed = effort_str.trim();
+        let is_disabled = trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "none" | "off" | "disabled"
+            );
+        if !is_disabled && !self.compat.is_reasoning_effort_explicitly_disabled() {
+            self.compat.supports_reasoning_effort = true;
+            self.compat.include_reasoning_effort = true;
+        }
+        self.reasoning_effort = Some(effort_str);
         self
     }
 

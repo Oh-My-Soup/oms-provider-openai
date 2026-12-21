@@ -13,14 +13,14 @@ use oms_contracts::{
     ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
-    encode_chat_completions_request, load_live_model_from_agent_dir,
-    load_live_model_from_agent_dir_with_env, parse_chat_completions_body,
-    parse_chat_completions_stream, parse_yaml_to_json, resolve_chat_completions_endpoint,
-    AnyOpenAiProvider, ChatCompletionsCompat, LogicalCallIdAllocator, MalformedCorrelationKind,
-    MaxTokensField, ModelProvider, OpenAiApiKind, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    ParseContext, ThinkTagStreamSplitter, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
-    OPENAI_CHAT_COMPLETIONS_API_FAMILY, PROVIDER_MODULE_ID,
+    encode_chat_completions_request, encode_responses_request, load_live_model_from_agent_dir,
+    load_live_model_from_agent_dir_with_env, load_live_model_from_yaml_strs,
+    parse_chat_completions_body, parse_chat_completions_stream, parse_yaml_to_json,
+    resolve_chat_completions_endpoint, AnyOpenAiProvider, ChatCompletionsCompat,
+    LogicalCallIdAllocator, MalformedCorrelationKind, MaxTokensField, ModelProvider,
+    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError,
+    OpenAiResponsesConfig, OpenAiResponsesProvider, ParseContext, ThinkTagStreamSplitter,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OPENAI_CHAT_COMPLETIONS_API_FAMILY, PROVIDER_MODULE_ID,
 };
 use oms_security_runtime::{
     canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
@@ -1781,4 +1781,128 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
         .await
         .expect_err("oversize chat SSE body must be rejected");
     assert!(matches!(err_body, OpenAiError::MalformedResponse(ref m) if m.contains("body length")));
+}
+
+// ============================================================================
+// TEST 12 (H31): Chat Completions Explicit `reasoning_effort` & Catalog Respect
+// ============================================================================
+
+#[test]
+fn test_12_h31_chat_completions_reasoning_effort_and_catalog_opt_out() {
+    let plan = mk_plan(
+        1,
+        "o4-mini",
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Verify effort propagation.".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+
+    // 12A: Direct endpoint with explicit `.with_reasoning_effort("high")` enables
+    // `compat.supports_reasoning_effort` and serializes `"reasoning_effort": "high"`.
+    let direct_cfg = OpenAiChatCompletionsConfig::new(
+        "https://api.openai.com/v1/chat/completions",
+        "o4-mini",
+        ProviderAccountAffinity::new("acct-h31-direct").unwrap(),
+        SecretHandleId::new("openai-h31-handle").unwrap(),
+    )
+    .with_compat(ChatCompletionsCompat::default())
+    .with_reasoning_effort("high");
+
+    assert!(direct_cfg.compat.supports_reasoning_effort);
+    let direct_encoded =
+        encode_chat_completions_request(&direct_cfg, &plan, 1_700_100_050_000).unwrap();
+    assert_eq!(direct_encoded.body["reasoning_effort"], json!("high"));
+
+    // 12B: Direct endpoint with `"off"` / `"none"` omits `"reasoning_effort"`.
+    let off_cfg = OpenAiChatCompletionsConfig::new(
+        "https://api.openai.com/v1/chat/completions",
+        "o4-mini",
+        ProviderAccountAffinity::new("acct-h31-off").unwrap(),
+        SecretHandleId::new("openai-h31-handle").unwrap(),
+    )
+    .with_reasoning_effort("off");
+    assert!(!off_cfg.compat.supports_reasoning_effort);
+    let off_encoded = encode_chat_completions_request(&off_cfg, &plan, 1_700_100_050_000).unwrap();
+    assert!(off_encoded.body.get("reasoning_effort").is_none());
+
+    // 12C: Explicit `.with_supports_reasoning_effort(false)` is respected even when
+    // `.with_reasoning_effort("high")` is called afterward.
+    let opt_out_cfg = OpenAiChatCompletionsConfig::new(
+        "https://legacy.example.com/v1/chat/completions",
+        "legacy-model",
+        ProviderAccountAffinity::new("acct-h31-optout").unwrap(),
+        SecretHandleId::new("openai-h31-handle").unwrap(),
+    )
+    .with_compat(ChatCompletionsCompat::default().with_supports_reasoning_effort(false))
+    .with_reasoning_effort("high");
+    assert!(!opt_out_cfg.compat.supports_reasoning_effort);
+    let opt_out_encoded =
+        encode_chat_completions_request(&opt_out_cfg, &plan, 1_700_100_050_000).unwrap();
+    assert!(
+        opt_out_encoded.body.get("reasoning_effort").is_none(),
+        "explicit with_supports_reasoning_effort(false) must suppress reasoning_effort"
+    );
+
+    // 12D: Catalog `models.yml` with `supportsReasoningEffort: false` keeps `"reasoning_effort"`
+    // omitted even when a role specifies `:high` (and even if `with_reasoning_effort` is called later).
+    let catalog_config_yml = "modelRoles:\n  default: legacy-chat/plain-model:high\n";
+    let catalog_models_yml = concat!(
+        "providers:\n",
+        "  legacy-chat:\n",
+        "    baseUrl: https://legacy.example.com/v1\n",
+        "    api: openai-completions\n",
+        "    apiKey: \"sk-synthetic-h31-catalog-optout\"\n",
+        "    compat:\n",
+        "      supportsReasoningEffort: false\n",
+        "    models:\n",
+        "      - id: plain-model\n",
+        "        name: Plain Model\n",
+        "        reasoning: true\n",
+    );
+    let loaded_chat = load_live_model_from_yaml_strs(
+        Some(catalog_config_yml),
+        catalog_models_yml,
+        None,
+        None,
+    )
+    .expect("load catalog with supportsReasoningEffort: false");
+    let cat_chat_cfg = loaded_chat.profile.to_chat_completions_config().unwrap();
+    assert!(!cat_chat_cfg.compat.supports_reasoning_effort);
+    let cat_encoded =
+        encode_chat_completions_request(&cat_chat_cfg, &plan, 1_700_100_050_000).unwrap();
+    assert!(
+        cat_encoded.body.get("reasoning_effort").is_none(),
+        "catalog supportsReasoningEffort: false must not emit reasoning_effort"
+    );
+    let cat_chat_after_builder = cat_chat_cfg.with_reasoning_effort("high");
+    assert!(!cat_chat_after_builder.compat.supports_reasoning_effort);
+
+    // 12E: Catalog `models.yml` with `api: openai-responses` propagates `:high` into
+    // `OpenAiResponsesConfig::reasoning_effort` and emits `"reasoning": { "effort": "high" }`.
+    let resp_config_yml = "modelRoles:\n  default: openai-resp/gpt-5.4:high\n";
+    let resp_models_yml = concat!(
+        "providers:\n",
+        "  openai-resp:\n",
+        "    baseUrl: https://api.openai.com/v1\n",
+        "    api: openai-responses\n",
+        "    apiKey: \"sk-synthetic-h31-responses\"\n",
+        "    models:\n",
+        "      - id: gpt-5.4\n",
+        "        name: GPT-5.4\n",
+        "        reasoning: true\n",
+    );
+    let loaded_resp =
+        load_live_model_from_yaml_strs(Some(resp_config_yml), resp_models_yml, None, None)
+            .expect("load openai-responses catalog");
+    let resp_cfg = loaded_resp.profile.to_responses_config().unwrap();
+    assert_eq!(resp_cfg.reasoning_effort.as_deref(), Some("high"));
+    let resp_encoded = encode_responses_request(&resp_cfg, &plan, 1_700_100_050_000).unwrap();
+    assert_eq!(resp_encoded.body["reasoning"], json!({ "effort": "high" }));
 }
