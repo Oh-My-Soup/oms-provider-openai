@@ -754,7 +754,6 @@ async fn finalize_chat_turn(
         !tool_calls.is_empty(),
         acc.finish_reason_raw.as_deref(),
         acc.had_refusal,
-        assistant_content.is_empty(),
     );
 
     let result = ProviderTurnResult {
@@ -895,7 +894,6 @@ fn determine_chat_finish_reason(
     has_tool_calls: bool,
     raw_finish_reason: Option<&str>,
     had_refusal: bool,
-    _assistant_content_empty: bool,
 ) -> ProviderFinishReason {
     if raw_finish_reason == Some("content_filter") {
         return ProviderFinishReason::ContentFilter;

@@ -268,7 +268,6 @@ pub(super) async fn finalize_turn(
         acc.status.as_deref(),
         acc.incomplete_reason.as_deref(),
         acc.had_refusal,
-        assistant_content.is_empty(),
     );
 
     let result = ProviderTurnResult {
@@ -448,7 +447,6 @@ fn determine_finish_reason(
     status: Option<&str>,
     incomplete_reason: Option<&str>,
     had_refusal: bool,
-    _assistant_content_empty: bool,
 ) -> ProviderFinishReason {
     if incomplete_reason == Some("content_filter") || status == Some("content_filter") {
         return ProviderFinishReason::ContentFilter;
