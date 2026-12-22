@@ -1068,6 +1068,42 @@ fn test_5_compat_flags_developer_role_max_tokens_reasoning_and_strip_thinking_hi
 // ============================================================================
 
 #[test]
+fn catalog_key_shorter_than_eight_bytes_is_not_a_redaction_rule() {
+    let load = |api_key: &str| {
+        let models_yml = format!(
+            "providers:\n  local:\n    baseUrl: https://llm.example.com/v1\n    api: openai-completions\n    apiKey: \"{api_key}\"\n    models:\n      - id: mock\n        name: Mock\n"
+        );
+        load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: local/mock\n"),
+            &models_yml,
+            None,
+            None,
+        )
+        .expect("load catalog")
+    };
+
+    let short = load("localxx");
+    assert_eq!(
+        short.redactor.redact_bytes(b"fix src/localxx.rs"),
+        b"fix src/localxx.rs"
+    );
+    assert_eq!(short.protected_secret.literal, b"localxx");
+    assert!(
+        !short
+            .http_broker
+            .scrub_diagnostic("rejected key localxx")
+            .contains("localxx"),
+        "the broker must still hold the key"
+    );
+
+    let long = load("localxxx");
+    assert_eq!(
+        long.redactor.redact_bytes(b"key localxxx"),
+        b"key [REDACTED]"
+    );
+}
+
+#[test]
 fn test_6_oms_agent_catalog_loader_local_vllm_fixture_redaction_and_env_fallback() {
     let tmp = tempfile::tempdir().expect("tempdir");
 
@@ -1199,6 +1235,17 @@ efforts: ["low", "high", "xhigh"]
         json!("local-vllm/qwen3-32b-fp8:xhigh")
     );
     assert_eq!(flow_doc["efforts"], json!(["low", "high", "xhigh"]));
+
+    // Block scalars keep the relative indentation of deeper lines.
+    assert_eq!(
+        parse_yaml_to_json("k: |\n  a\n    b\n  c\n").unwrap(),
+        json!({ "k": "a\n  b\nc\n" })
+    );
+    // Folding joins lines at the base indentation, but not around a deeper line.
+    assert_eq!(
+        parse_yaml_to_json("k: >-\n  a\n  b\n    c\n  d\n  e\nnext: 1\n").unwrap(),
+        json!({ "k": "a b\n  c\nd e", "next": 1 })
+    );
 
     // Verify fallback discovery from `OPENAI_API_KEY` + `OPENAI_BASE_URL` + `OMS_MODEL`
     // when `~/.oms/agent/models.yml` is absent!
@@ -1807,6 +1854,28 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
         continuation_ttl_ms: None,
     };
     let alloc = LogicalCallIdAllocator::default();
+
+    // In-band errors, as an object and as a string.
+    let long_message = format!("bad sk-in-message {}", "m ".repeat(600));
+    for error in [
+        json!({ "code": format!("sk-in-code {}", "c ".repeat(200)), "message": long_message }),
+        json!(long_message),
+    ] {
+        let sse = format!("data: {}\n\n", json!({ "error": error }));
+        let (tx_err, _rx_err) = mpsc::channel(8);
+        let err = parse_chat_completions_stream(sse.as_bytes(), &ctx, &alloc, &tx_err)
+            .await
+            .expect_err("an in-band error must fail");
+        let OpenAiError::ProviderResponseFailed { code, message } = err else {
+            panic!("expected ProviderResponseFailed, got {err:?}");
+        };
+        assert!(message.starts_with("bad [REDACTED] m"), "{message}");
+        assert!(message.len() <= 515, "{}", message.len());
+        assert!(
+            code.is_none_or(|code| code.starts_with("[REDACTED] c") && code.len() <= 131),
+            "the code must be scrubbed and bounded"
+        );
+    }
 
     let mut oversize_line = String::with_capacity(MAX_SSE_LINE_BYTES + 32);
     oversize_line.push_str("data: ");

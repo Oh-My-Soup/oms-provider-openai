@@ -26,6 +26,7 @@ pub mod error;
 pub mod oms_catalog;
 pub mod parse;
 pub mod provider;
+mod scrub;
 
 pub use completions::{
     AnyOpenAiProvider, ChatCompletionsCompat, ChatCompletionsReplayPayload, CompatOptions,

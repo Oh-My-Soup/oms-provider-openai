@@ -1676,6 +1676,99 @@ async fn test_9_m4_responses_output_item_added_none_id_merges_with_completed_id(
     ));
 }
 
+#[tokio::test]
+async fn test_9b_hosted_tool_streamed_without_id_is_stored_once() {
+    let ctx = ParseContext {
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"base"),
+        compatibility_key: default_config().compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: Some(60_000),
+    };
+    let added = json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": { "type": "web_search_call", "status": "in_progress" }
+    });
+    for (item, expected_calls) in [
+        (
+            json!({ "type": "web_search_call", "status": "completed", "id": "ws_1" }),
+            1,
+        ),
+        (
+            json!({ "type": "web_search_call", "status": "completed" }),
+            1,
+        ),
+        // A different hosted tool at the same position is a separate call.
+        (json!({ "type": "file_search_call", "id": "fs_1" }), 2),
+    ] {
+        let completed = json!({
+            "type": "response.completed",
+            "response": { "id": "resp_1", "status": "completed", "output": [item] }
+        });
+        let sse = format!("data: {added}\n\ndata: {completed}\n\n");
+        let (tx, _rx) = mpsc::channel(32);
+        let result = parse_responses_stream(
+            sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.tool_calls.len(), expected_calls);
+        let last = result.tool_calls.last().unwrap();
+        assert_eq!(last.arguments_json, item);
+        assert_eq!(
+            last.provider_item_id.as_ref().map(ProviderItemId::as_str),
+            item.get("id").and_then(Value::as_str)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_9c_in_band_errors_are_scrubbed_and_bounded() {
+    let error = json!({
+        "code": format!("bad sk-in-code {}", "c ".repeat(200)),
+        "message": format!("bad sk-in-message {}", "m ".repeat(600))
+    });
+    let failed = json!({ "type": "response.failed", "response": { "error": error } });
+    let event = json!({ "type": "error", "error": error });
+    for body in [
+        sse_ok(&format!("data: {failed}\n\n")),
+        sse_ok(&format!("data: {event}\n\n")),
+        json_ok(&json!({ "error": error })),
+    ] {
+        let broker = Arc::new(MockHttpBroker::new(vec![Ok(body)]));
+        let provider = OpenAiResponsesProvider::new(default_config(), broker).unwrap();
+        let plan = base_plan(
+            1,
+            vec![msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Ping".to_owned(),
+                }],
+            )],
+            Vec::new(),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        match provider.stream_turn_typed(plan, tx).await.unwrap_err() {
+            OpenAiError::ProviderResponseFailed { code, message } => {
+                let code = code.unwrap();
+                assert!(code.starts_with("bad [REDACTED] c"), "{code}");
+                assert!(code.len() <= 131, "{}", code.len());
+                assert!(message.starts_with("bad [REDACTED] m"), "{message}");
+                assert!(message.len() <= 515, "{}", message.len());
+            }
+            other => panic!("expected ProviderResponseFailed, got {other:?}"),
+        }
+    }
+}
+
 // ============================================================================
 // TEST 10 (M4): Bounded Lazy SSE Line & Body Limits (Responses API)
 // ============================================================================

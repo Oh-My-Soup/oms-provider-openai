@@ -34,12 +34,13 @@ use crate::{
         StaticEpochProvider, SystemClock,
     },
     encode::{ContributionResolver, EncodeOptions, encode_tool_outcome},
-    error::{MalformedCorrelationKind, OpenAiError, scrub_and_truncate_excerpt, scrub_credentials},
+    error::{MalformedCorrelationKind, OpenAiError},
     parse::{
         MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation, ParseContext,
         is_sse_response, wire_index,
     },
     provider::OpenAiResponsesProvider,
+    scrub::{scrub_error_label, scrub_error_message, scrub_raw_body_excerpt},
 };
 
 /// API family tag embedded in [`ReplayCompatibilityKey`] for `/v1/chat/completions`.
@@ -2416,19 +2417,19 @@ fn extract_chat_error_fields(
         return (None, default_msg.to_owned());
     };
     if let Some(text) = val.as_str() {
-        return (None, scrub_credentials(text));
+        return (None, scrub_error_message(text));
     }
     let code = val.get("code").and_then(|raw_code| {
         raw_code
             .as_str()
-            .map(scrub_credentials)
+            .map(scrub_error_label)
             .or_else(|| raw_code.as_i64().map(|n| n.to_string()))
     });
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), scrub_credentials);
+        .map_or_else(|| default_msg.to_owned(), scrub_error_message);
     (code, message)
 }
 
@@ -3038,15 +3039,10 @@ fn parse_chat_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
             if let Some(err) = val.get("error") {
                 let (code, msg) = extract_chat_error_fields(Some(err), "");
                 if !msg.is_empty() {
-                    return (
-                        code.map(|code| scrub_and_truncate_excerpt(&code, 128)),
-                        scrub_and_truncate_excerpt(&msg, 512),
-                    );
+                    return (code, msg);
                 }
             }
         }
     }
-    let slice = body.get(..8 * 1024).unwrap_or(body);
-    let text = String::from_utf8_lossy(slice);
-    (None, scrub_and_truncate_excerpt(text.trim(), 512))
+    (None, scrub_raw_body_excerpt(body))
 }

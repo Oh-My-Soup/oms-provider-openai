@@ -23,8 +23,8 @@ use std::{
 use oms_contracts::{ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
 use oms_sdk::HttpCredentialBroker;
 use oms_security_runtime::{
-    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
+    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, MIN_REDACTED_KEY_BYTES,
+    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
@@ -623,8 +623,13 @@ fn register_brokered_profile(
         b"[REDACTED]".to_vec(),
     );
     let max_pattern_bytes = DEFAULT_MAX_PATTERN_BYTES.max(api_key.len());
-    let redactor = StreamingLiteralRedactor::new(vec![protected_secret.clone()], max_pattern_bytes)
-        .map_err(|error| {
+    let redaction_rules = if api_key.len() < MIN_REDACTED_KEY_BYTES {
+        Vec::new()
+    } else {
+        vec![protected_secret.clone()]
+    };
+    let redactor =
+        StreamingLiteralRedactor::new(redaction_rules, max_pattern_bytes).map_err(|error| {
             OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
         })?;
 
@@ -974,7 +979,8 @@ struct YamlLine {
 /// Supports nested mappings, block sequences (`- scalar`, `- key: val`, indentless sequences),
 /// inline flow sequences (`[...]`) and flow mappings (`{...}`), quoted strings with escapes,
 /// unquoted strings containing colons (e.g. URLs and `provider/model:effort`), booleans, nulls,
-/// integers/floats, and `#` comments.
+/// integers/floats, and `#` comments. Block scalars (`|`, `|-`, `>`, `>-`) keep the relative
+/// indentation of deeper lines, but blank lines and `#` comments inside them are dropped.
 ///
 /// Never echoes raw line contents in error messages so malformed secret lines cannot leak.
 pub fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, OpenAiError> {
@@ -1204,22 +1210,23 @@ fn resolve_yaml_rhs_value(
     if matches!(val_str, "|" | "|-" | ">" | ">-") {
         let folded = val_str.starts_with('>');
         let keep_trailing = !val_str.ends_with('-');
-        let mut block_lines: Vec<&str> = Vec::new();
+        let mut joined = String::new();
         let mut block_indent: Option<usize> = None;
+        let mut prev_extra_spaces = 0usize;
 
         while let Some(bl) = lines.get(*pos).filter(|next| next.indent > parent_indent) {
             let base = *block_indent.get_or_insert(bl.indent);
             let extra_spaces = bl.indent.saturating_sub(base);
-            if extra_spaces == 0 {
-                block_lines.push(bl.content.as_str());
-            } else {
-                // Reconstruct relative indentation cleanly inside literal blocks if any.
-                block_lines.push(bl.content.as_str());
+            if !joined.is_empty() {
+                // YAML does not fold the line breaks around a more-indented line.
+                let folds = folded && extra_spaces == 0 && prev_extra_spaces == 0;
+                joined.push(if folds { ' ' } else { '\n' });
             }
+            joined.extend(std::iter::repeat_n(' ', extra_spaces));
+            joined.push_str(&bl.content);
+            prev_extra_spaces = extra_spaces;
             *pos += 1;
         }
-        let sep = if folded { " " } else { "\n" };
-        let mut joined = block_lines.join(sep);
         if keep_trailing && !joined.is_empty() {
             joined.push('\n');
         }

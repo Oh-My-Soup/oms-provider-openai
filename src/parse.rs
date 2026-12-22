@@ -662,12 +662,15 @@ async fn ingest_response_object(
             } else if !acc.items.contains_key(&idx) {
                 idx
             } else {
-                let same_kind = matches!(
-                    (acc.items.get(&idx), item_type),
+                let same_kind = match (acc.items.get(&idx), item_type) {
                     (Some(OutputItemState::Text { .. }), "message")
-                        | (Some(OutputItemState::FunctionCall(_)), "function_call")
-                        | (Some(OutputItemState::Reasoning { .. }), "reasoning")
-                );
+                    | (Some(OutputItemState::FunctionCall(_)), "function_call")
+                    | (Some(OutputItemState::Reasoning { .. }), "reasoning") => true,
+                    (Some(OutputItemState::ProviderCall { tool_name, .. }), _) => {
+                        tool_name == item_type
+                    }
+                    _ => false,
+                };
                 if same_kind && item_id_opt.is_none() && !claimed_indices.contains(&idx) {
                     idx
                 } else {
@@ -880,15 +883,37 @@ fn ingest_output_item(
         | "code_interpreter_call"
         | "computer_call"
         | "image_generation_call" => {
-            if let std::collections::btree_map::Entry::Vacant(entry) = acc.items.entry(output_index)
-            {
-                let logical_call_id = id_alloc.allocate()?;
-                entry.insert(OutputItemState::ProviderCall {
-                    logical_call_id,
-                    provider_item_id: raw_item_id,
-                    tool_name: item_type.to_owned(),
-                    arguments_json: item.clone(),
-                });
+            match acc.items.entry(output_index) {
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    // The same item again, now with its id or its final fields.
+                    if let OutputItemState::ProviderCall {
+                        provider_item_id,
+                        tool_name,
+                        arguments_json,
+                        ..
+                    } = occ.get_mut()
+                    {
+                        if tool_name == item_type {
+                            if provider_item_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                            {
+                                *provider_item_id = raw_item_id;
+                            }
+                            *arguments_json = item.clone();
+                        }
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    let logical_call_id = id_alloc.allocate()?;
+                    vac.insert(OutputItemState::ProviderCall {
+                        logical_call_id,
+                        provider_item_id: raw_item_id,
+                        tool_name: item_type.to_owned(),
+                        arguments_json: item.clone(),
+                    });
+                }
             }
         }
 
@@ -1329,18 +1354,19 @@ fn match_streamed_item_without_item_id(
         return None;
     }
 
-    // For streamed `message` / `reasoning` items created without an `item_id`, merge
+    // For streamed `message` / `reasoning` / hosted-tool items created without an `item_id`, merge
     // at `idx` when `idx` is an unclaimed preexisting item of the same kind that had
     // no `item_id` recorded during streaming.
     if preexisting_indices.contains(&idx)
         && !claimed_indices.contains(&idx)
         && !acc.item_id_to_index.values().any(|&value| value == idx)
     {
-        let same_kind = matches!(
-            (acc.items.get(&idx), item_type),
+        let same_kind = match (acc.items.get(&idx), item_type) {
             (Some(OutputItemState::Text { .. }), "message")
-                | (Some(OutputItemState::Reasoning { .. }), "reasoning")
-        );
+            | (Some(OutputItemState::Reasoning { .. }), "reasoning") => true,
+            (Some(OutputItemState::ProviderCall { tool_name, .. }), _) => tool_name == item_type,
+            _ => false,
+        };
         if same_kind {
             return Some(idx);
         }
@@ -1408,12 +1434,12 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let code = val
         .get("code")
         .and_then(Value::as_str)
-        .map(crate::error::scrub_credentials);
+        .map(crate::scrub::scrub_error_label);
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), crate::error::scrub_credentials);
+        .map_or_else(|| default_msg.to_owned(), crate::scrub::scrub_error_message);
     (code, message)
 }
 
