@@ -14,7 +14,7 @@ Set `OPENAI_API_KEY`, or list providers and models in a catalog at `~/.oms/agent
 
 | Variable | Purpose |
 | --- | --- |
-| `OPENAI_API_KEY` | API key. Also the fallback for catalog providers without an `apiKey` |
+| `OPENAI_API_KEY` | API key. Also the fallback for catalog providers targeting `https://api.openai.com` without an `apiKey` |
 | `OPENAI_BASE_URL` | Optional. Base URL when not using the catalog. A URL ending in `/chat/completions` selects Chat Completions |
 | `OMS_AGENT_DIR` | Optional. Catalog directory, instead of `~/.oms/agent` |
 | `OMS_MODEL` | Optional. Catalog model, used if neither `--model` nor `config.yml` picks one |
