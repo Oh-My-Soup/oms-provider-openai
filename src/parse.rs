@@ -3,7 +3,7 @@
 //!
 //! Replay payloads are stored before the attachments that refer to them are announced.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{
     ConnectionEpoch, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderItemId,
@@ -68,5 +68,14 @@ pub(crate) fn wire_index(raw_index: u64) -> Result<usize, OpenAiError> {
         OpenAiError::MalformedResponse(format!(
             "item index {raw_index} exceeds the addressable range"
         ))
+    })
+}
+
+/// Index after the last one in `items`.
+pub(crate) fn index_after<T>(items: &BTreeMap<usize, T>) -> Result<usize, OpenAiError> {
+    items.keys().next_back().map_or(Ok(0), |last| {
+        last.checked_add(1).ok_or_else(|| {
+            OpenAiError::MalformedResponse(format!("no item index is left after {last}"))
+        })
     })
 }

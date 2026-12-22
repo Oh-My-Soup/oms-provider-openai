@@ -108,6 +108,14 @@ async fn finalize_stream(
     finalize_turn(acc, ctx, event_tx, replay_store).await
 }
 
+fn read_output_index(payload: &Value) -> Result<Option<usize>, OpenAiError> {
+    payload
+        .get("output_index")
+        .and_then(Value::as_u64)
+        .map(wire_index)
+        .transpose()
+}
+
 /// Apply one frame. Returns `true` when the response is complete.
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
@@ -151,12 +159,7 @@ async fn process_sse_frame(
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?
-                .unwrap_or(0);
+            let output_index = read_output_index(&payload)?.unwrap_or(0);
             if let Some(item_id) = payload.get("item_id").and_then(Value::as_str) {
                 acc.item_id_to_index
                     .entry(item_id.to_owned())
@@ -188,12 +191,7 @@ async fn process_sse_frame(
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = payload
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(wire_index)
-                    .transpose()?
-                    .unwrap_or(0);
+                let output_index = read_output_index(&payload)?.unwrap_or(0);
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Text { text } = occ.get_mut() {
@@ -215,12 +213,8 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
-                let output_index = payload
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(wire_index)
-                    .transpose()?
-                    .unwrap_or_else(|| acc.next_free_index());
+                let output_index =
+                    read_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
@@ -273,12 +267,8 @@ async fn process_sse_frame(
 
         "response.output_item.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?
-                .unwrap_or_else(|| acc.next_free_index());
+            let output_index =
+                read_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, false)?;
             }
@@ -287,11 +277,7 @@ async fn process_sse_frame(
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?;
+            let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
 
             if let Some(idx) = acc.resolve_index(output_index, item_id) {
@@ -314,11 +300,7 @@ async fn process_sse_frame(
 
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?;
+            let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let done_args = payload.get("arguments").and_then(Value::as_str);
             let done_name = payload.get("name").and_then(Value::as_str);
@@ -339,12 +321,8 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?
-                .unwrap_or_else(|| acc.next_free_index());
+            let output_index =
+                read_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, true)?;
                 if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {

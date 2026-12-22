@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::{
-    ERROR_FORMAT, ParseContext,
+    ERROR_FORMAT, ParseContext, index_after,
     stream::{ensure_acknowledged, send_event},
 };
 use crate::{
@@ -80,8 +80,8 @@ pub(super) struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    pub(super) fn next_free_index(&self) -> usize {
-        self.items.keys().next_back().map_or(0, |last| last + 1)
+    pub(super) fn next_free_index(&self) -> Result<usize, OpenAiError> {
+        index_after(&self.items)
     }
 
     pub(super) fn resolve_index(
@@ -231,7 +231,7 @@ pub(super) async fn ingest_response_object(
             } else if !acc.items.contains_key(&idx) {
                 idx
             } else {
-                acc.next_free_index()
+                acc.next_free_index()?
             };
 
             claimed_indices.insert(target_idx);
