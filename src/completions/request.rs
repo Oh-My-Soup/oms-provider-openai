@@ -1,4 +1,7 @@
 //! Request encoding for `/v1/chat/completions`.
+//!
+//! History can have calls of a provider without native IDs, after a provider switch. Such a call
+//! and its result get the same derived ID, only in the request (see [`full_history_call_ids`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,9 +11,9 @@ use oms_contracts::{
     ToolResultBlock,
 };
 use oms_provider_support::{
-    MissingNativeCallId, collect_contributions, compute_projection_digest, encode_tool_outcome,
-    extract_host_call_order, join_instructions, order_tool_results, scrub_error_label,
-    strip_leading_think_tags,
+    MissingNativeCallId, compute_projection_digest, encode_tool_outcome, extract_host_call_order,
+    full_history_call_ids, join_instructions, order_tool_results, resolve_request_contributions,
+    scrub_error_label, strip_leading_think_tags, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
@@ -69,7 +72,7 @@ pub fn compute_chat_projection_digest(
     compute_projection_digest(
         plan,
         covered_entries,
-        &config.compatibility_key(),
+        &config.compatibility_key_for(effective_chat_model(config, plan)),
         [
             ("model", json!(effective_chat_model(config, plan))),
             ("instructions_override", json!(config.instructions_override)),
@@ -96,7 +99,7 @@ pub fn encode_chat_completions_request_with_options(
 ) -> Result<EncodedChatCompletionsRequest, OpenAiError> {
     config.validate()?;
 
-    let compat_key = config.compatibility_key();
+    let compat_key = config.compatibility_key_for(effective_chat_model(config, plan));
     let covered_entries: Vec<u64> = plan
         .messages
         .iter()
@@ -104,19 +107,8 @@ pub fn encode_chat_completions_request_with_options(
         .collect();
     let next_projection_digest = compute_chat_projection_digest(config, plan, &covered_entries);
 
-    // Build global lookup of host-owned LogicalCallId -> ProviderCallId across canonical history.
-    let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
-    for msg in &plan.messages {
-        for block in &msg.content {
-            if let ContentBlock::ToolCall(spec) = block {
-                if spec.execution_owner == ExecutionOwner::Host {
-                    if let Some(ref native_id) = spec.provider_call_id {
-                        call_id_by_logical.insert(spec.logical_call_id, native_id.clone());
-                    }
-                }
-            }
-        }
-    }
+    // Global lookup of host-owned LogicalCallId -> ProviderCallId across canonical history.
+    let call_id_by_logical = full_history_call_ids(&plan.messages)?;
 
     // Collect embedded injection IDs so frozen contributions are never duplicated.
     let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
@@ -126,12 +118,12 @@ pub fn encode_chat_completions_request_with_options(
         }
     }
 
-    let (system_contributions, developer_contributions) = collect_contributions(
+    let contributions = resolve_request_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
-        false,
-    );
+        None,
+    )?;
 
     let dev_or_sys_role = if config.compat.supports_developer_role {
         "developer"
@@ -144,7 +136,7 @@ pub fn encode_chat_completions_request_with_options(
     // Prepend instructions_override + SystemInstructions contributions.
     if let Some(instr) = join_instructions(
         config.instructions_override.as_deref(),
-        &system_contributions,
+        &contributions.system,
     ) {
         wire_messages.push(json!({
             "role": dev_or_sys_role,
@@ -152,19 +144,25 @@ pub fn encode_chat_completions_request_with_options(
         }));
     }
 
-    // Prepend non-embedded developer/memory prompt contributions.
-    for contribution_text in developer_contributions {
-        if !contribution_text.is_empty() {
-            wire_messages.push(json!({
-                "role": dev_or_sys_role,
-                "content": contribution_text,
-            }));
-        }
-    }
+    // The other prompt contributions are data from modules such as memory, so they do not get the
+    // authority of the system or developer role (RFC-0001 §4.4 Slot 2). Turn-local ones go after
+    // the earlier exchanges, next to the user message of the turn.
+    let user_message = |text: &String| json!({ "role": "user", "content": text });
+    wire_messages.extend(contributions.prefix.iter().map(user_message));
 
-    // Encode full canonical transcript.
+    let (earlier, current) = plan
+        .messages
+        .split_at_checked(turn_local_position(&plan.messages))
+        .unwrap_or((&plan.messages, &[]));
     encode_chat_message_slice(
-        &plan.messages,
+        earlier,
+        &config.compat,
+        &call_id_by_logical,
+        &mut wire_messages,
+    )?;
+    wire_messages.extend(contributions.turn_local.iter().map(user_message));
+    encode_chat_message_slice(
+        current,
         &config.compat,
         &call_id_by_logical,
         &mut wire_messages,
@@ -441,9 +439,9 @@ fn encode_chat_message_slice(
 
                 let mut encoded_tool_calls: Vec<Value> = Vec::with_capacity(function_calls.len());
                 for spec in function_calls {
-                    let native_call_id = spec
-                        .provider_call_id
-                        .as_ref()
+                    let native_call_id = call_id_by_logical
+                        .get(&spec.logical_call_id)
+                        .or(spec.provider_call_id.as_ref())
                         .map(|id| id.as_str().trim())
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| OpenAiError::MalformedNativeCorrelation {

@@ -1,7 +1,7 @@
 //! [`OpenAiChatCompletionsProvider`] over the brokered [`HttpCredentialBroker`] boundary.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -10,11 +10,11 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult,
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
 };
 use oms_provider_support::{
-    ProjectionOutline, ThinkingCallback, estimate_plan_tokens, is_sse_response,
+    ProjectionOutline, ResponseBody, ThinkingCallback, estimate_plan_tokens,
 };
 use oms_sdk::{ContributionResolver, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -22,10 +22,7 @@ use tokio::sync::mpsc;
 use super::{
     config::OpenAiChatCompletionsConfig,
     request::{EncodedChatCompletionsRequest, encode_chat_completions_request_with_options},
-    response::{
-        CHAT_ERROR_FORMAT, parse_chat_completions_body_with_callback,
-        parse_chat_completions_stream_with_callback,
-    },
+    response::{CHAT_ERROR_FORMAT, parse_chat_response},
 };
 use crate::{
     config::{
@@ -35,6 +32,7 @@ use crate::{
     encode::EncodeOptions,
     error::OpenAiError,
     parse::ParseContext,
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
 
 /// `OpenAI` Chat Completions (`/v1/chat/completions`, `api: openai-completions`) provider
@@ -51,6 +49,7 @@ pub struct OpenAiChatCompletionsProvider {
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    replay_store: Arc<dyn ReplayPayloadStore>,
     thinking_callback: Option<ThinkingCallback>,
     connection_epoch: AtomicU64,
     logical_call_ids: LogicalCallIdAllocator,
@@ -70,6 +69,7 @@ impl OpenAiChatCompletionsProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             thinking_callback: None,
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
@@ -91,6 +91,12 @@ impl OpenAiChatCompletionsProvider {
     /// Supply an optional [`ContributionResolver`] for frozen [`oms_contracts::InjectionReceipt`]s.
     pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply the store for replay payloads. The default store is in memory.
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        self.replay_store = store;
         self
     }
 
@@ -163,6 +169,10 @@ impl OpenAiChatCompletionsProvider {
             secret_handle: Some(self.config.secret_handle.clone()),
             credential_header: Some("authorization".to_owned()),
             credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
@@ -194,6 +204,8 @@ impl OpenAiChatCompletionsProvider {
     }
 
     /// Execute a streaming `/v1/chat/completions` turn returning the strongly typed [`OpenAiError`].
+    ///
+    /// Events are sent as the response arrives.
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -211,16 +223,14 @@ impl OpenAiChatCompletionsProvider {
             encode_chat_completions_request_with_options(&self.config, &plan, &encode_opts)?;
         let http_req = self.build_http_request(&encoded, &plan)?;
 
-        let http_resp = self
-            .http_broker
-            .execute_http(http_req)
-            .await
-            .map_err(OpenAiError::Broker)?;
+        let body = ResponseBody::new(self.http_broker.execute_http_stream(http_req).await?);
 
-        if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = CHAT_ERROR_FORMAT.read_http_error(&http_resp.body);
+        let status = body.status();
+        if !(200..300).contains(&status) {
+            let (provider_code, body_excerpt) =
+                CHAT_ERROR_FORMAT.read_http_error(&body.read_error_body().await);
             return Err(OpenAiError::HttpStatus {
-                status: http_resp.status,
+                status,
                 provider_code,
                 body_excerpt,
             });
@@ -232,29 +242,21 @@ impl OpenAiChatCompletionsProvider {
             covered_entries: encoded.covered_entries,
             base_projection_digest: encoded.next_projection_digest,
             compatibility_key: encoded.compatibility_key,
+            // Chat Completions has no continuation.
+            delivered_injection_ids: BTreeSet::new(),
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: None,
         };
 
-        if is_sse_response(&http_resp.headers, &http_resp.body) {
-            parse_chat_completions_stream_with_callback(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                &event_tx,
-                self.thinking_callback.as_ref(),
-            )
-            .await
-        } else {
-            parse_chat_completions_body_with_callback(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                &event_tx,
-                self.thinking_callback.as_ref(),
-            )
-            .await
-        }
+        parse_chat_response(
+            body,
+            &parse_ctx,
+            &self.logical_call_ids,
+            &event_tx,
+            self.thinking_callback.as_ref(),
+            self.replay_store.as_ref(),
+        )
+        .await
     }
 }
 

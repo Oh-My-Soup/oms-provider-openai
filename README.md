@@ -21,6 +21,14 @@ Set `OPENAI_API_KEY`, or list providers and models in a catalog at `~/.oms/agent
 
 The catalog is read by `oms-model-catalog` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), not by this crate. In `models.yml`, each provider needs a `baseUrl` and a `models` list. An `apiKey` can be a literal value or an environment reference such as `${MY_API_KEY}`. A `config.yml` in the same directory can set the default model with `modelRoles.default`.
 
+## Requests
+
+- Replies are shown as they arrive. The timeout applies to the start of the reply and to each pause in it, not to the whole reply.
+- The Responses API continues the last response, so only new messages and new memory are sent. If the server no longer has that response, the full history is sent once instead.
+- With a reasoning effort set, the Responses API returns encrypted reasoning. It is kept with the session and sent back unchanged, but only to the same endpoint, account and model family. If the server refuses it, the request is sent once more without it.
+- Memory and other context from modules is sent in the user role. Only system instructions get the system or developer role.
+- History from a provider without tool call IDs gets derived IDs (`oms_call_<number>`), only in the request.
+
 ## Permissions
 
 - Network: `https://api.openai.com`, `https://chatgpt.com`

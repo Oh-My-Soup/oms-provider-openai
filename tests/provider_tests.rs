@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -563,6 +563,7 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"proj-b4"),
         compatibility_key: config.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_300_000,
         continuation_ttl_ms: Some(60_000),
     };
@@ -903,7 +904,7 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
 
     let fallback_inputs = expired_encoded.body["input"].as_array().unwrap();
     // Expect exactly 4 unique items:
-    // [0] developer (SessionStartMemory contribution)
+    // [0] user (SessionStartMemory contribution, without system or developer authority)
     // [1] user ("Read README.md")
     // [2] function_call ("call_readme")
     // [3] function_call_output ("call_readme")
@@ -912,7 +913,7 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
         4,
         "expected exactly 4 non-duplicated canonical items, got: {fallback_inputs:?}"
     );
-    assert_eq!(fallback_inputs[0]["role"], json!("developer"));
+    assert_eq!(fallback_inputs[0]["role"], json!("user"));
     assert_eq!(
         fallback_inputs[0]["content"][0]["text"],
         json!("Remember: workspace uses rustc 1.100.1")
@@ -1578,6 +1579,7 @@ async fn test_9_m4_responses_output_item_added_none_id_merges_with_completed_id(
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"base"),
         compatibility_key: default_config().compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
         continuation_ttl_ms: Some(60_000),
     };
@@ -1673,6 +1675,7 @@ async fn test_9b_hosted_tool_streamed_without_id_is_stored_once() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"base"),
         compatibility_key: default_config().compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
         continuation_ttl_ms: Some(60_000),
     };
@@ -1770,6 +1773,7 @@ async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"base"),
         compatibility_key: default_config().compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
         continuation_ttl_ms: None,
     };

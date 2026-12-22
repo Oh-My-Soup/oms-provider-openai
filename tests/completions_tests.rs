@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -1028,6 +1028,7 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"chat-h12"),
         compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
         continuation_ttl_ms: None,
     };
@@ -1147,6 +1148,7 @@ async fn test_10_m4_chat_completions_conflicting_tool_call_id_and_fn_name_accumu
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"chat-m4"),
         compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
         continuation_ttl_ms: None,
     };
@@ -1288,6 +1290,7 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"chat-bounds"),
         compatibility_key: cfg.compatibility_key(),
+        delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
         continuation_ttl_ms: None,
     };

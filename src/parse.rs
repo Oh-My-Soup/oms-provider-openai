@@ -1,17 +1,19 @@
 //! `OpenAI` Responses SSE streaming parser, non-streaming JSON fallback parser,
 //! and RFC-0001 B4 malformed native correlation enforcement (Scenario 2).
+//!
+//! Replay payloads are stored before the attachments that refer to them are announced.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
-    LogicalCallId, ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent,
-    ProviderFinishReason, ProviderItemId, ProviderTurnResult, ReplayAttachment,
-    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
+    ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner, LogicalCallId,
+    ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
+    TokenUsage, ToolCallSpec, TurnId,
 };
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, NativeCall, NativeCallIdFault, SseBodyError,
-    check_native_call_ids, read_sse_body, scrub_error_label,
+    ErrorCodeField, JsonErrorFormat, NativeCall, NativeCallIdFault, ResponseBody, SseBodyError,
+    check_native_call_ids, read_sse_body, scrub_error_label, store_verified_payload,
 };
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,10 @@ use tokio::sync::mpsc;
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{MalformedCorrelationKind, OpenAiError},
+    replay::{
+        ReplayPayloadStore, SignedReasoningPayload, encrypted_content, frame_item,
+        response_output_items,
+    },
 };
 
 /// Error values of Responses API responses.
@@ -35,6 +41,8 @@ pub struct ParseContext {
     pub covered_entries: Vec<u64>,
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
+    /// Injection IDs of the contributions that the server has after the request.
+    pub delivered_injection_ids: BTreeSet<String>,
     pub now_unix_ms: u64,
     pub continuation_ttl_ms: Option<u64>,
 }
@@ -76,6 +84,8 @@ enum OutputItemState {
     Reasoning {
         text: String,
         signature: Option<String>,
+        /// Exact JSON text of the complete item, when it has encrypted content.
+        signed_item: Option<String>,
     },
     FunctionCall(PendingFunctionCall),
     ProviderCall {
@@ -113,6 +123,8 @@ struct StreamAccumulator {
     had_refusal: bool,
     refusal_emitted: bool,
     seen_any_event: bool,
+    /// The server did not store the response, so no request can continue it.
+    is_unstored: bool,
 }
 
 impl StreamAccumulator {
@@ -126,6 +138,57 @@ impl StreamAccumulator {
         }
         item_id.and_then(|id| self.item_id_to_index.get(id).copied())
     }
+
+    /// Keep the exact text of a complete reasoning item with encrypted content.
+    ///
+    /// Its content replaces the one from an earlier event, which can be incomplete.
+    fn keep_signed_item(&mut self, output_index: usize, item_json: &str) {
+        if let Some(OutputItemState::Reasoning {
+            signature,
+            signed_item,
+            ..
+        }) = self.items.get_mut(&output_index)
+        {
+            if let Some(content) = encrypted_content(item_json) {
+                *signature = Some(content);
+                *signed_item = Some(item_json.to_owned());
+            }
+        }
+    }
+}
+
+/// Read a successful response, as a stream when it is one, and store its replay payloads in
+/// `replay_store`. Events are sent as the frames arrive.
+pub(crate) async fn parse_response(
+    mut body: ResponseBody,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    replay_store: &dyn ReplayPayloadStore,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    if !body.is_sse().await? {
+        let json_bytes = body.read_to_end().await?;
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, event_tx).await?;
+        return finalize_turn(acc, ctx, event_tx, Some(replay_store)).await;
+    }
+
+    let mut frames = body.into_frames();
+    let mut acc = StreamAccumulator::default();
+    while let Some(frame) = frames.next_frame().await? {
+        if process_sse_frame(
+            frame.event.as_deref(),
+            &frame.data,
+            &mut acc,
+            ctx,
+            id_alloc,
+            event_tx,
+        )
+        .await?
+        {
+            break;
+        }
+    }
+    finalize_stream(acc, ctx, event_tx, Some(replay_store)).await
 }
 
 /// Parse an `OpenAI` Responses Server-Sent Events (`text/event-stream`) byte payload,
@@ -155,15 +218,24 @@ pub async fn parse_responses_stream(
         }
     }
 
+    finalize_stream(acc, ctx, event_tx, None).await
+}
+
+async fn finalize_stream(
+    acc: StreamAccumulator,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+) -> Result<ProviderTurnResult, OpenAiError> {
     if !acc.seen_any_event {
         return Err(OpenAiError::MalformedResponse(
             "SSE stream contained zero response events".to_owned(),
         ));
     }
-
-    finalize_turn(acc, ctx, event_tx).await
+    finalize_turn(acc, ctx, event_tx, replay_store).await
 }
 
+/// Apply one frame. Returns `true` when the response is complete.
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
     data: &str,
@@ -286,6 +358,7 @@ async fn process_sse_frame(
                         vac.insert(OutputItemState::Reasoning {
                             text: delta.to_owned(),
                             signature: None,
+                            signed_item: None,
                         });
                     }
                 }
@@ -401,12 +474,16 @@ async fn process_sse_frame(
                 .unwrap_or_else(|| acc.next_free_index());
             if let Some(item) = payload.get("item") {
                 ingest_output_item(acc, output_index, item, id_alloc, true)?;
+                if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
+                    acc.keep_signed_item(output_index, item_json);
+                }
             }
         }
 
         "response.completed" | "response.incomplete" => {
             let response = payload.get("response").unwrap_or(&payload);
-            ingest_response_object(acc, response, ctx, id_alloc, event_tx, false).await?;
+            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_tx, false).await?;
+            return Ok(true);
         }
 
         "response.failed" => {
@@ -439,6 +516,16 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    let acc = read_response_body(json_bytes, ctx, id_alloc, event_tx).await?;
+    finalize_turn(acc, ctx, event_tx, None).await
+}
+
+async fn read_response_body(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<StreamAccumulator, OpenAiError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(OpenAiError::MalformedResponse(format!(
             "JSON response body length {} exceeds maximum allowed {} bytes",
@@ -468,13 +555,21 @@ pub async fn parse_responses_body(
         ..StreamAccumulator::default()
     };
 
-    ingest_response_object(&mut acc, &payload, ctx, id_alloc, event_tx, true).await?;
-    finalize_turn(acc, ctx, event_tx).await
+    let json = std::str::from_utf8(json_bytes).unwrap_or_default();
+    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_tx, true).await?;
+    Ok(acc)
 }
 
+/// The item itself when it is a reasoning item.
+fn reasoning_item(item: &Value) -> Option<&Value> {
+    (item.get("type").and_then(Value::as_str) == Some("reasoning")).then_some(item)
+}
+
+/// Read a complete response. `json` is its text, or the text of the stream frame that has it.
 async fn ingest_response_object(
     acc: &mut StreamAccumulator,
     response: &Value,
+    json: &str,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
@@ -508,8 +603,14 @@ async fn ingest_response_object(
     if let Some(usage) = response.get("usage").and_then(parse_token_usage) {
         acc.usage = Some(usage);
     }
+    acc.is_unstored = response.get("store").and_then(Value::as_bool) == Some(false);
 
     if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
+        let item_texts = if output_arr.iter().any(|item| reasoning_item(item).is_some()) {
+            response_output_items(json)
+        } else {
+            Vec::new()
+        };
         let preexisting_indices: HashSet<usize> = acc.items.keys().copied().collect();
         let mut claimed_indices: HashSet<usize> = HashSet::new();
 
@@ -591,6 +692,9 @@ async fn ingest_response_object(
             claimed_indices.insert(target_idx);
             let existed_before = acc.items.contains_key(&target_idx);
             ingest_output_item(acc, target_idx, item, id_alloc, true)?;
+            if let Some(item_json) = item_texts.get(idx) {
+                acc.keep_signed_item(target_idx, item_json);
+            }
 
             if emit_text_deltas && !existed_before {
                 if let Some(OutputItemState::Text { text }) = acc.items.get(&target_idx) {
@@ -771,6 +875,7 @@ fn ingest_output_item(
                     if let OutputItemState::Reasoning {
                         text,
                         signature: existing_sig,
+                        ..
                     } = occ.get_mut()
                     {
                         if text.is_empty() && !reasoning_text.is_empty() {
@@ -785,6 +890,7 @@ fn ingest_output_item(
                     vac.insert(OutputItemState::Reasoning {
                         text: reasoning_text,
                         signature,
+                        signed_item: None,
                     });
                 }
             }
@@ -839,6 +945,7 @@ async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -915,6 +1022,7 @@ async fn finalize_turn(
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
     let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
+    let mut signed_items: Vec<String> = Vec::new();
     let mut has_host_tool_calls = false;
 
     for (_output_index, item_state) in acc.items {
@@ -924,7 +1032,12 @@ async fn finalize_turn(
                     assistant_content.push(ContentBlock::Text { text });
                 }
             }
-            OutputItemState::Reasoning { text, signature } => {
+            OutputItemState::Reasoning {
+                text,
+                signature,
+                signed_item,
+            } => {
+                signed_items.extend(signed_item);
                 if !text.is_empty() || signature.is_some() {
                     assistant_content.push(ContentBlock::Reasoning { text, signature });
                 }
@@ -1038,8 +1151,13 @@ async fn finalize_turn(
     }
 
     // Build durable ReplayAttachment(s) with full ReplayCompatibilityKey.
-    let replay_attachments =
-        build_replay_attachments(ctx, acc.response_id.as_deref(), &tool_calls)?;
+    let replay_attachments = build_replay_attachments(
+        ctx,
+        acc.response_id.as_deref(),
+        &tool_calls,
+        signed_items,
+        replay_store,
+    )?;
     for att in &replay_attachments {
         send_event(
             event_tx,
@@ -1048,13 +1166,15 @@ async fn finalize_turn(
         .await?;
     }
 
-    // Build ephemeral Continuation handle when response_id is present.
-    let continuation = acc.response_id.as_ref().map(|resp_id| Continuation {
+    // Build ephemeral Continuation handle when the server stored the response.
+    let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
+    let continuation = stored_response_id.map(|resp_id| Continuation {
         connection_epoch: ctx.connection_epoch,
         remote_conversation_id: None,
         previous_response_id: Some(resp_id.clone()),
         acknowledged_input: ctx.covered_entries.clone(),
         projection_digest: ctx.base_projection_digest.clone(),
+        delivered_injection_ids: Some(ctx.delivered_injection_ids.clone()),
         expires_at_unix_ms: ctx
             .continuation_ttl_ms
             .map(|ttl| ctx.now_unix_ms.saturating_add(ttl)),
@@ -1139,16 +1259,33 @@ fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<
     })
 }
 
-/// Build deterministic durable [`ReplayAttachment`]s (`AppendDelta` and, when tool calls
-/// are present, `CorrelationMetadata`) carrying the full [`ReplayCompatibilityKey`].
+/// Build deterministic durable [`ReplayAttachment`]s carrying the full
+/// [`ReplayCompatibilityKey`], and put their payloads in `replay_store`: `AppendDelta` and, when
+/// there are any, `CorrelationMetadata` for the tool calls and `SignedBlock` for the encrypted
+/// reasoning items.
 pub fn build_replay_attachments(
     ctx: &ParseContext,
     response_id: Option<&str>,
     tool_calls: &[ToolCallSpec],
+    signed_items: Vec<String>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<Vec<ReplayAttachment>, OpenAiError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
         .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
+    let attachment =
+        |scope: &str, payload: Vec<u8>, replay_mode| -> Result<ReplayAttachment, OpenAiError> {
+            Ok(ReplayAttachment {
+                owner: owner.clone(),
+                format_version: format_version.clone(),
+                scope: format!("turn:{}:{scope}", ctx.turn_id.as_u64()),
+                covered_entries: ctx.covered_entries.clone(),
+                base_projection_digest: ctx.base_projection_digest.clone(),
+                compatibility_key: ctx.compatibility_key.clone(),
+                payload_ref: store_verified_payload(replay_store, payload)?,
+                replay_mode,
+            })
+        };
 
     let correlations: Vec<OpenAiCallCorrelation> = tool_calls
         .iter()
@@ -1173,19 +1310,7 @@ pub fn build_replay_attachments(
         };
         let bytes = serde_json::to_vec(&delta_payload)
             .map_err(|error| OpenAiError::Json(error.to_string()))?;
-        let digest = ContentDigest::sha256_of(&bytes);
-        let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
-
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:append_delta", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::AppendDelta,
-        });
+        attachments.push(attachment("append_delta", bytes, ReplayMode::AppendDelta)?);
     }
 
     if !correlations.is_empty() {
@@ -1198,19 +1323,27 @@ pub fn build_replay_attachments(
         };
         let bytes = serde_json::to_vec(&corr_payload)
             .map_err(|error| OpenAiError::Json(error.to_string()))?;
-        let digest = ContentDigest::sha256_of(&bytes);
-        let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
+        attachments.push(attachment(
+            "correlation_metadata",
+            bytes,
+            ReplayMode::CorrelationMetadata,
+        )?);
+    }
 
-        attachments.push(ReplayAttachment {
-            owner,
-            format_version,
-            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
+    if !signed_items.is_empty() {
+        let signed_payload = SignedReasoningPayload {
+            response_id: response_id.map(ToOwned::to_owned),
+            turn_id: ctx.turn_id,
             covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::CorrelationMetadata,
-        });
+            items: signed_items,
+        };
+        let bytes = serde_json::to_vec(&signed_payload)
+            .map_err(|error| OpenAiError::Json(error.to_string()))?;
+        attachments.push(attachment(
+            "signed_reasoning",
+            bytes,
+            ReplayMode::SignedBlock,
+        )?);
     }
 
     Ok(attachments)

@@ -29,17 +29,47 @@ pub const DEFAULT_OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/r
 pub const DEFAULT_CODEX_RESPONSES_ENDPOINT: &str =
     "https://chatgpt.com/backend-api/codex/responses";
 
-/// Default model compatibility class for [`ReplayCompatibilityKey`].
+/// Default prefix of the model compatibility class in [`ReplayCompatibilityKey`]. The
+/// [`model_family`] follows it.
 pub const DEFAULT_COMPAT_CLASS: &str = "openai-responses-v1";
 
 /// Default request/response encoding revision for [`ReplayCompatibilityKey`].
 pub const DEFAULT_ENCODING_REV: &str = "responses-v1";
 
-/// Default per-request HTTP timeout in milliseconds.
+/// Default limit in milliseconds for the response headers and for each pause in the response body.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Default ephemeral continuation TTL in milliseconds (1 hour).
 pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
+
+/// Family of a model for [`ReplayCompatibilityKey`]: its name without the date of a snapshot, such
+/// as `gpt-5.4` for `gpt-5.4-2026-03-05`.
+///
+/// Models with different names are different families, because encrypted reasoning of one model
+/// need not be readable for another.
+pub fn model_family(model: &str) -> String {
+    const SNAPSHOT_DATE: &[u8] = b"-dddd-dd-dd";
+
+    let mut family = model.trim().to_ascii_lowercase();
+    if let Some((name, date)) = family
+        .len()
+        .checked_sub(SNAPSHOT_DATE.len())
+        .and_then(|start| family.split_at_checked(start))
+    {
+        let is_date = date.bytes().zip(SNAPSHOT_DATE).all(|(byte, shape)| {
+            if *shape == b'd' {
+                byte.is_ascii_digit()
+            } else {
+                byte == *shape
+            }
+        });
+        if is_date && !name.is_empty() {
+            let family_len = name.len();
+            family.truncate(family_len);
+        }
+    }
+    family
+}
 
 /// Configuration for [`crate::OpenAiResponsesProvider`].
 ///
@@ -55,7 +85,8 @@ pub struct OpenAiResponsesConfig {
     pub account_affinity: ProviderAccountAffinity,
     /// Opaque host-brokered secret handle (NEVER raw API key bytes!).
     pub secret_handle: SecretHandleId,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Prefix of the model compatibility class in [`ReplayCompatibilityKey`]. The
+    /// [`model_family`] follows it.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -69,7 +100,7 @@ pub struct OpenAiResponsesConfig {
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed).
     #[serde(default)]
     pub redirect_policy: RedirectPolicy,
-    /// Request timeout in milliseconds passed to the HTTP broker.
+    /// Limit in milliseconds for the response headers and for each pause in the response body.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Optional TTL in milliseconds for ephemeral [`oms_contracts::Continuation`] handles.
@@ -228,14 +259,19 @@ impl OpenAiResponsesConfig {
     }
 
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s
-    /// and ephemeral `Continuation` validity (RFC-0001 §4.4 Slot 1).
+    /// and ephemeral `Continuation` validity (RFC-0001 §4.4 Slot 1), for the default model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for(&self.model)
+    }
+
+    /// The [`ReplayCompatibilityKey`] of requests to `model`.
+    pub fn compatibility_key_for(&self, model: &str) -> ReplayCompatibilityKey {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: OPENAI_RESPONSES_API_FAMILY.to_owned(),
             endpoint: self.endpoint_url.clone(),
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}/{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }

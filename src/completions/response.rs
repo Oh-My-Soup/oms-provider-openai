@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderTurnResult, ReplayAttachment, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
 use oms_provider_support::{
     ErrorCodeField, JsonErrorFormat, MAX_SSE_BODY_BYTES, NativeCall, NativeCallIdFault,
-    SseBodyError, ThinkTagStreamSplitter, ThinkingCallback, check_native_call_ids,
-    parse_chat_token_usage, read_sse_body, scrub_error_label,
+    ResponseBody, SseBodyError, ThinkTagStreamSplitter, ThinkingCallback, check_native_call_ids,
+    parse_chat_token_usage, read_sse_body, scrub_error_label, store_verified_payload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{MalformedCorrelationKind, OpenAiError},
     parse::{OpenAiCallCorrelation, ParseContext, wire_index},
+    replay::ReplayPayloadStore,
 };
 
 /// Error values of Chat Completions responses.
@@ -62,6 +63,35 @@ struct ChatStreamAccumulator {
     seen_any_frame: bool,
 }
 
+/// Read a successful response, as a stream when it is one, and store its replay payload in
+/// `replay_store`. Events are sent as the frames arrive.
+pub(super) async fn parse_chat_response(
+    mut body: ResponseBody,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+    replay_store: &dyn ReplayPayloadStore,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    if !body.is_sse().await? {
+        let json_bytes = body.read_to_end().await?;
+        let acc =
+            read_chat_response_body(&json_bytes, ctx, id_alloc, event_tx, thinking_cb).await?;
+        return finalize_chat_turn(acc, ctx, event_tx, thinking_cb, Some(replay_store)).await;
+    }
+
+    let mut frames = body.into_frames();
+    let mut acc = ChatStreamAccumulator::default();
+    while let Some(frame) = frames.next_frame().await? {
+        if process_chat_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
+            .await?
+        {
+            break;
+        }
+    }
+    finalize_chat_stream(acc, ctx, event_tx, thinking_cb, Some(replay_store)).await
+}
+
 /// Parse an `OpenAI` Chat Completions SSE (`text/event-stream`) byte payload, separating
 /// `reasoning_content`/`reasoning` and `<think>...</think>` tags from user-visible `TextDelta`s,
 /// reassembling streamed `delta.tool_calls` by `index`, and enforcing RFC-0001 B4 correlation.
@@ -94,13 +124,22 @@ pub async fn parse_chat_completions_stream_with_callback(
         }
     }
 
+    finalize_chat_stream(acc, ctx, event_tx, thinking_cb, None).await
+}
+
+async fn finalize_chat_stream(
+    acc: ChatStreamAccumulator,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+) -> Result<ProviderTurnResult, OpenAiError> {
     if !acc.seen_any_frame {
         return Err(OpenAiError::MalformedResponse(
             "Chat Completions SSE stream contained zero data frames".to_owned(),
         ));
     }
-
-    finalize_chat_turn(acc, ctx, event_tx, thinking_cb).await
+    finalize_chat_turn(acc, ctx, event_tx, thinking_cb, replay_store).await
 }
 
 async fn process_chat_sse_frame(
@@ -182,6 +221,17 @@ pub async fn parse_chat_completions_body_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    let acc = read_chat_response_body(json_bytes, ctx, id_alloc, event_tx, thinking_cb).await?;
+    finalize_chat_turn(acc, ctx, event_tx, thinking_cb, None).await
+}
+
+async fn read_chat_response_body(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<ChatStreamAccumulator, OpenAiError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(OpenAiError::MalformedResponse(format!(
             "Chat Completions JSON response body length {} exceeds maximum allowed {} bytes",
@@ -243,7 +293,7 @@ pub async fn parse_chat_completions_body_with_callback(
         }
     }
 
-    finalize_chat_turn(acc, ctx, event_tx, thinking_cb).await
+    Ok(acc)
 }
 
 async fn ingest_chat_delta_or_message(
@@ -478,6 +528,7 @@ async fn finalize_chat_turn(
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     // Flush any trailing bytes held in `<think>` tag lookahead buffer.
     let flushed = acc.think_splitter.finish();
@@ -645,6 +696,7 @@ async fn finalize_chat_turn(
         acc.response_id.as_deref(),
         &acc.reasoning_buf,
         &tool_calls,
+        replay_store,
     )?;
     for att in &replay_attachments {
         send_chat_event(
@@ -732,6 +784,7 @@ fn build_chat_replay_attachments(
     response_id: Option<&str>,
     reasoning_text: &str,
     tool_calls: &[ToolCallSpec],
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<Vec<ReplayAttachment>, OpenAiError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
@@ -768,8 +821,7 @@ fn build_chat_replay_attachments(
         };
         let bytes = serde_json::to_vec(&corr_payload)
             .map_err(|error| OpenAiError::Json(error.to_string()))?;
-        let digest = ContentDigest::sha256_of(&bytes);
-        let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
+        let payload_ref = store_verified_payload(replay_store, bytes)?;
 
         let scope = if has_thinking {
             format!(

@@ -8,7 +8,7 @@ use oms_contracts::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID},
+    config::{DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID, model_family},
     endpoint::resolve_chat_completions_endpoint,
     error::OpenAiError,
 };
@@ -20,7 +20,8 @@ pub const OPENAI_CHAT_COMPLETIONS_API_FAMILY: &str = "openai_chat_completions";
 pub const DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT: &str =
     "https://api.openai.com/v1/chat/completions";
 
-/// Default model compatibility class for [`OpenAiChatCompletionsConfig`].
+/// Default prefix of the model compatibility class for [`OpenAiChatCompletionsConfig`]. The
+/// [`model_family`] follows it.
 pub const DEFAULT_CHAT_COMPAT_CLASS: &str = "openai-completions-v1";
 
 /// Default encoding revision for [`OpenAiChatCompletionsConfig`].
@@ -239,7 +240,8 @@ pub struct OpenAiChatCompletionsConfig {
     /// Dialect compatibility settings.
     #[serde(default)]
     pub compat: ChatCompletionsCompat,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Prefix of the model compatibility class in [`ReplayCompatibilityKey`]. The
+    /// [`model_family`] follows it.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -256,7 +258,7 @@ pub struct OpenAiChatCompletionsConfig {
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed).
     #[serde(default)]
     pub redirect_policy: RedirectPolicy,
-    /// Request timeout in milliseconds passed to the HTTP broker.
+    /// Limit in milliseconds for the response headers and for each pause in the response body.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Whether to request SSE streaming (`"stream": true`).
@@ -417,14 +419,20 @@ impl OpenAiChatCompletionsConfig {
         Ok(())
     }
 
-    /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s.
+    /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s, for the
+    /// default model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for(&self.model)
+    }
+
+    /// The [`ReplayCompatibilityKey`] of requests to `model`.
+    pub fn compatibility_key_for(&self, model: &str) -> ReplayCompatibilityKey {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: OPENAI_CHAT_COMPLETIONS_API_FAMILY.to_owned(),
             endpoint: self.endpoint_url.clone(),
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}/{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }

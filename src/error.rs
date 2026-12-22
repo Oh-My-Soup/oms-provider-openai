@@ -1,8 +1,11 @@
 //! Error definitions for `oms-provider-openai` (RFC-0001 §4.4 Slot 1, B4, R19).
 
 use oms_contracts::{ContractError, LogicalCallId};
-use oms_provider_support::LogicalCallIdsExhausted;
 pub use oms_provider_support::MalformedCorrelationKind;
+use oms_provider_support::{
+    LogicalCallIdsExhausted, ResponseFrameError, UnresolvedContribution, WireCallIdConflict,
+    scrub_error_label,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -55,6 +58,10 @@ pub enum OpenAiError {
     #[error("JSON codec error: {0}")]
     Json(String),
 
+    /// The request must contain a prompt contribution whose text is gone.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
+
     /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
     #[error("provider event stream receiver dropped")]
     StreamReceiverClosed,
@@ -72,6 +79,77 @@ impl OpenAiError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Whether the server no longer has the response that the request continues.
+    ///
+    /// The server rejects such a request before it generates anything, so sending the full
+    /// history instead does not repeat work.
+    pub fn is_lost_response(&self) -> bool {
+        let is_lost_code = |code: Option<&str>| {
+            code.is_some_and(|code| {
+                code.eq_ignore_ascii_case("previous_response_not_found")
+                    || code.eq_ignore_ascii_case("response_not_found")
+            })
+        };
+        match self {
+            Self::HttpStatus {
+                status: status @ (400 | 404),
+                provider_code,
+                body_excerpt,
+            } => {
+                let message = body_excerpt.to_ascii_lowercase();
+                is_lost_code(provider_code.as_deref())
+                    || message.contains("previous_response_not_found")
+                    || message.contains("previous_response_id")
+                    || message.contains("previous response")
+                    || (*status == 404
+                        && (message.contains("not found") || message.contains("expired")))
+            }
+            Self::ProviderResponseFailed { code, .. } => is_lost_code(code.as_deref()),
+            _ => false,
+        }
+    }
+
+    /// Whether the server refused encrypted reasoning: it cannot read an item, it wants the
+    /// output that followed one, or the model or server does not support them.
+    pub(crate) fn is_rejected_reasoning(&self) -> bool {
+        const INVALID_CONTENT: &str = "invalid_encrypted_content";
+        match self {
+            Self::HttpStatus {
+                status: 400,
+                provider_code,
+                body_excerpt,
+            } => {
+                let message = body_excerpt.to_ascii_lowercase();
+                provider_code.as_deref() == Some(INVALID_CONTENT)
+                    || message.contains("encrypted")
+                    || message.contains("required following item")
+                    || message.contains("include")
+            }
+            Self::ProviderResponseFailed { code, .. } => code.as_deref() == Some(INVALID_CONTENT),
+            _ => false,
+        }
+    }
+}
+
+impl From<ResponseFrameError> for OpenAiError {
+    fn from(error: ResponseFrameError) -> Self {
+        match error {
+            ResponseFrameError::Transport(sdk_error) => Self::Broker(sdk_error),
+            ResponseFrameError::Utf8(utf8_error) => Self::MalformedResponse(utf8_error.to_string()),
+        }
+    }
+}
+
+impl From<WireCallIdConflict> for OpenAiError {
+    fn from(error: WireCallIdConflict) -> Self {
+        Self::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            logical_call_ids: vec![error.logical_call_id],
+            native_call_id: Some(scrub_error_label(error.call_id.as_str())),
+            detail: error.to_string(),
+        }
     }
 }
 

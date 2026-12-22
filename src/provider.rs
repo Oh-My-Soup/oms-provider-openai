@@ -6,16 +6,16 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
 };
-use oms_provider_support::{ProjectionOutline, estimate_plan_tokens};
+use oms_provider_support::{ProjectionOutline, ResponseBody, estimate_plan_tokens};
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
@@ -25,13 +25,12 @@ use crate::{
         StaticEpochProvider, SystemClock,
     },
     encode::{
-        ContributionResolver, EncodeOptions, EncodedResponsesRequest,
-        encode_responses_request_with_options,
+        ContributionResolver, EncodeOptions, EncodedResponsesRequest, RequestReplayStrategy,
+        effective_model, encode_responses_request_with_options,
     },
     error::OpenAiError,
-    parse::{
-        ERROR_FORMAT, ParseContext, is_sse_response, parse_responses_body, parse_responses_stream,
-    },
+    parse::{ERROR_FORMAT, ParseContext, parse_response},
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
 
 /// `OpenAI` Responses API provider (OMS v2 Slot 1).
@@ -47,6 +46,9 @@ pub struct OpenAiResponsesProvider {
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    replay_store: Arc<dyn ReplayPayloadStore>,
+    /// The server refused to return encrypted reasoning, so later requests do not ask for it.
+    no_encrypted_reasoning: AtomicBool,
     connection_epoch: AtomicU64,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -65,6 +67,8 @@ impl OpenAiResponsesProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            no_encrypted_reasoning: AtomicBool::new(false),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -86,6 +90,13 @@ impl OpenAiResponsesProvider {
     /// stored outside `CanonicalMessage` bodies.
     pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply the store for replay payloads, such as encrypted reasoning items. The default store
+    /// is in memory.
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        self.replay_store = store;
         self
     }
 
@@ -141,8 +152,7 @@ impl OpenAiResponsesProvider {
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
-        let body_bytes = serde_json::to_vec(&encoded.body)
-            .map_err(|error| OpenAiError::Json(error.to_string()))?;
+        let body_bytes = encoded.body_bytes()?;
 
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -171,6 +181,10 @@ impl OpenAiResponsesProvider {
             secret_handle: Some(self.config.secret_handle.clone()),
             credential_header: Some("authorization".to_owned()),
             credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
@@ -185,16 +199,16 @@ impl OpenAiResponsesProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> ProjectionConstraints {
-        let compat_key = self.config.compatibility_key();
+        let compat_key = self
+            .config
+            .compatibility_key_for(effective_model(&self.config, plan));
 
         let mut outline = ProjectionOutline::new(&plan.messages);
-        // Protect compatible SignedBlock / NativeCompaction ReplayAttachments.
+        // Protect compatible NativeCompaction ReplayAttachments. A SignedBlock attachment covers
+        // the whole input of its turn, and its reasoning is only sent with the assistant message
+        // that it belongs to, so it does not keep any message from compaction.
         outline.protect_attachments(plan.replay_attachments.iter().filter(|att| {
-            att.compatibility_key == compat_key
-                && matches!(
-                    att.replay_mode,
-                    ReplayMode::SignedBlock | ReplayMode::NativeCompaction
-                )
+            att.compatibility_key == compat_key && att.replay_mode == ReplayMode::NativeCompaction
         }));
         outline.mark_exchange_ends();
         if let Some(continuation) = &plan.continuation {
@@ -212,64 +226,96 @@ impl OpenAiResponsesProvider {
     }
 
     /// Execute a streaming provider turn returning the strongly typed [`OpenAiError`].
+    ///
+    /// Events are sent as the response arrives. When the server lost the response that the plan
+    /// continues, the full history is sent once instead (RFC-0001 Scenario 12). When it refuses
+    /// encrypted reasoning, the request is sent once more without it.
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, OpenAiError> {
-        let now_unix_ms = self.clock.now_unix_ms();
-        let conn_epoch = self.connection_epoch();
+        let connection_epoch = self.connection_epoch();
+        let mut lost_response = false;
+        let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
+        let mut include_was_rejected = false;
 
-        let mut encode_opts = EncodeOptions::new(now_unix_ms).with_connection_epoch(conn_epoch);
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        loop {
+            let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+                .with_connection_epoch(connection_epoch)
+                .with_force_full_history_fallback(lost_response);
+            if !omit_reasoning {
+                options = options.with_replay_store(self.replay_store.as_ref());
+            }
+            if let Some(resolver) = &self.contribution_resolver {
+                options = options.with_contribution_resolver(resolver.as_ref());
+            }
+            let encoded = encode_responses_request_with_options(&self.config, &plan, &options)?;
+
+            let error = match self
+                .send_encoded(&encoded, &plan, connection_epoch, &event_tx)
+                .await
+            {
+                Ok(result) => {
+                    if include_was_rejected {
+                        self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(result);
+                }
+                Err(error) => error,
+            };
+
+            // Each case changes the next request so that the case cannot occur again.
+            if encoded.strategy == RequestReplayStrategy::Continuation && error.is_lost_response() {
+                lost_response = true;
+            } else if encoded.uses_encrypted_reasoning() && error.is_rejected_reasoning() {
+                omit_reasoning = true;
+                include_was_rejected = encoded.verbatim_input.is_empty();
+            } else {
+                return Err(error);
+            }
         }
+    }
 
-        let encoded = encode_responses_request_with_options(&self.config, &plan, &encode_opts)?;
-        let http_req = self.build_http_request(&encoded, &plan)?;
+    async fn send_encoded(
+        &self,
+        encoded: &EncodedResponsesRequest,
+        plan: &ProviderRequestPlan,
+        connection_epoch: ConnectionEpoch,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, OpenAiError> {
+        let http_req = self.build_http_request(encoded, plan)?;
+        let body = ResponseBody::new(self.http_broker.execute_http_stream(http_req).await?);
 
-        let http_resp = self
-            .http_broker
-            .execute_http(http_req)
-            .await
-            .map_err(OpenAiError::Broker)?;
-
-        if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
+        let status = body.status();
+        if !(200..300).contains(&status) {
+            let (provider_code, body_excerpt) =
+                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
             return Err(OpenAiError::HttpStatus {
-                status: http_resp.status,
+                status,
                 provider_code,
                 body_excerpt,
             });
         }
 
         let parse_ctx = ParseContext {
-            connection_epoch: conn_epoch,
+            connection_epoch,
             turn_id: plan.turn_id,
-            covered_entries: encoded.covered_entries,
-            base_projection_digest: encoded.next_projection_digest,
-            compatibility_key: encoded.compatibility_key,
+            covered_entries: encoded.covered_entries.clone(),
+            base_projection_digest: encoded.next_projection_digest.clone(),
+            compatibility_key: encoded.compatibility_key.clone(),
+            delivered_injection_ids: encoded.delivered_injection_ids.clone(),
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
-
-        if is_sse_response(&http_resp.headers, &http_resp.body) {
-            parse_responses_stream(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                &event_tx,
-            )
-            .await
-        } else {
-            parse_responses_body(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                &event_tx,
-            )
-            .await
-        }
+        parse_response(
+            body,
+            &parse_ctx,
+            &self.logical_call_ids,
+            event_tx,
+            self.replay_store.as_ref(),
+        )
+        .await
     }
 }
 

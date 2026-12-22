@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     completions::OpenAiChatCompletionsProvider, endpoint::OpenAiApiKind, error::OpenAiError,
-    provider::OpenAiResponsesProvider,
+    provider::OpenAiResponsesProvider, replay::ReplayPayloadStore,
 };
 
 /// Unified polymorphic `OpenAI` provider enum driving either `/v1/responses`
@@ -41,6 +41,16 @@ impl AnyOpenAiProvider {
         match self {
             Self::Responses(provider) => &provider.config().model,
             Self::ChatCompletions(provider) => &provider.config().model,
+        }
+    }
+
+    /// Supply the store for replay payloads. The default store is in memory.
+    pub fn with_replay_store(self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        match self {
+            Self::Responses(provider) => Self::Responses(provider.with_replay_store(store)),
+            Self::ChatCompletions(provider) => {
+                Self::ChatCompletions(provider.with_replay_store(store))
+            }
         }
     }
 

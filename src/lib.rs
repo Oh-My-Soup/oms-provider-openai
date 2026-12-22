@@ -15,7 +15,11 @@
 //!   `previous_response_id` + delta items when continuation is unexpired and matches
 //!   the prefix projection digest; cleanly drops `previous_response_id` and falls back
 //!   to full canonical replay with zero duplication and zero plaintext downgrade of
-//!   encrypted/signed payloads when expired or invalidated.
+//!   encrypted/signed payloads when expired, invalidated or lost by the server.
+//! - **Encrypted reasoning**: Reasoning items with `encrypted_content` are kept in a
+//!   [`ReplayPayloadStore`] and sent back as the text that arrived, but only for the same
+//!   endpoint, account and model family.
+//! - **Streaming**: Events are sent as the response arrives, for both APIs.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +31,7 @@ pub mod endpoint;
 pub mod error;
 pub mod parse;
 pub mod provider;
+pub mod replay;
 
 pub use any_provider::AnyOpenAiProvider;
 pub use completions::{
@@ -45,7 +50,7 @@ pub use config::{
     DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     OPENAI_RESPONSES_API_FAMILY, OpenAiResponsesConfig, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    StaticEpochProvider, SystemClock,
+    StaticEpochProvider, SystemClock, model_family,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
@@ -63,3 +68,4 @@ pub use parse::{
     parse_responses_stream,
 };
 pub use provider::OpenAiResponsesProvider;
+pub use replay::{InMemoryReplayPayloadStore, ReplayPayloadStore, SignedReasoningPayload};
