@@ -958,3 +958,37 @@ async fn a_stream_that_ends_too_early_is_an_error() {
     let (result, _) = run_chat(&chat_frame(&text_delta, Some("stop"))).await;
     assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
 }
+
+#[tokio::test]
+async fn a_call_that_the_token_limit_cut_off_does_not_run() {
+    for arguments in ["", "{\"path\":"] {
+        let call = json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+            "arguments": arguments
+        });
+        let response = json!({
+            "id": "resp_1", "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"}, "output": [call]
+        });
+        let (result, events) = run_responses(&response.to_string()).await;
+        assert!(malformed(result).contains("inside the arguments"));
+        assert!(!has_finished(&events));
+
+        let chat_call = json!({"tool_calls": [{
+            "index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": arguments}
+        }]});
+        let (result, events) = run_chat(&chat_frame(&chat_call, Some("length"))).await;
+        assert!(malformed(result).contains("inside the arguments"));
+        assert!(!has_finished(&events));
+    }
+
+    // The limit came after the last call was complete.
+    let complete = json!({"tool_calls": [{
+        "index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": "{\"n\":1}"}
+    }]});
+    let (result, _) = run_chat(&chat_frame(&complete, Some("length"))).await;
+    assert_eq!(
+        result.unwrap().tool_calls[0].arguments_json,
+        json!({"n": 1})
+    );
+}

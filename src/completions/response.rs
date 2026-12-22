@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{MalformedCorrelationKind, OpenAiError},
-    parse::{OpenAiCallCorrelation, ParseContext, wire_index},
+    parse::{OpenAiCallCorrelation, ParseContext, reject_cut_off_call, wire_index},
     replay::ReplayPayloadStore,
 };
 
@@ -618,6 +618,14 @@ async fn finalize_chat_turn(
     // Enforce RFC-0001 B4 correlation invariants across the ENTIRE tool call batch
     // BEFORE emitting ANY `ToolCallProposed` or `Completed` events!
     validate_chat_tool_call_batch(&acc.tool_calls)?;
+    if matches!(
+        acc.finish_reason_raw.as_deref(),
+        Some("length" | "max_tokens")
+    ) {
+        if let Some(pending) = acc.tool_calls.values().next_back() {
+            reject_cut_off_call(&pending.tool_name, &pending.arguments_buf)?;
+        }
+    }
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
     if !acc.reasoning_buf.is_empty() {
