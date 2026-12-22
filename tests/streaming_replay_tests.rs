@@ -1040,3 +1040,31 @@ async fn an_item_after_the_largest_index_is_an_error() {
     .concat();
     malformed(run_responses(&body).await.0);
 }
+
+#[tokio::test]
+async fn chat_calls_without_an_index_are_told_apart_by_their_id() {
+    let call = |id: Option<&str>, name: Option<&str>, arguments: &str| {
+        let call = json!({"id": id, "function": {"name": name, "arguments": arguments}});
+        chat_frame(&json!({"tool_calls": [call]}), None)
+    };
+    let body = [
+        call(Some("call_1"), Some("read_file"), "{\"path\":"),
+        call(Some("call_1"), None, "\"a.rs\"}"),
+        call(Some("call_2"), Some("list_dir"), "{\"path\":"),
+        call(None, None, "\"src\"}"),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    let calls = run_chat(&body).await.0.unwrap().tool_calls;
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|call| (call.tool_name.as_str(), &call.arguments_json))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("read_file", &json!({"path": "a.rs"})),
+            ("list_dir", &json!({"path": "src"}))
+        ]
+    );
+}

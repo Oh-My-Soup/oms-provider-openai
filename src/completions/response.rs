@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{MalformedCorrelationKind, OpenAiError},
-    parse::{OpenAiCallCorrelation, ParseContext, reject_cut_off_call, wire_index},
+    parse::{OpenAiCallCorrelation, ParseContext, index_after, reject_cut_off_call, wire_index},
     replay::ReplayPayloadStore,
 };
 
@@ -413,16 +413,17 @@ async fn ingest_chat_delta_or_message(
     // 3. Streamed or complete `tool_calls` reassembled by `index`.
     if let Some(tc_arr) = obj.get("tool_calls").and_then(Value::as_array) {
         for (arr_pos, tc_item) in tc_arr.iter().enumerate() {
-            let index = tc_item
-                .get("index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?
-                .unwrap_or(arr_pos);
             let raw_id = tc_item
                 .get("id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let index = match tc_item.get("index").and_then(Value::as_u64) {
+                Some(raw_index) => wire_index(raw_index)?,
+                None if tc_arr.len() == 1 => {
+                    index_of_single_call(&acc.tool_calls, raw_id.as_deref())?
+                }
+                None => arr_pos,
+            };
             let fn_obj = tc_item.get("function");
             let fn_name = fn_obj
                 .and_then(|function| function.get("name"))
@@ -511,6 +512,34 @@ async fn ingest_chat_delta_or_message(
     }
 
     Ok(())
+}
+
+/// Index of a call that arrived alone and without the `index` field, which some compatible servers
+/// leave out. An ID that no call has yet starts a new call. Without an ID, the last call goes on.
+fn index_of_single_call(
+    tool_calls: &BTreeMap<usize, PendingChatToolCall>,
+    raw_id: Option<&str>,
+) -> Result<usize, OpenAiError> {
+    let non_blank = |id: &str| !id.trim().is_empty();
+    let Some((&last, last_call)) = tool_calls.last_key_value() else {
+        return Ok(0);
+    };
+    let Some(id) = raw_id.filter(|id| non_blank(id)) else {
+        return Ok(last);
+    };
+    let has_same_id = |call: &PendingChatToolCall| {
+        call.raw_call_id
+            .as_deref()
+            .is_some_and(|known| known.trim() == id.trim())
+    };
+    if let Some((&index, _)) = tool_calls.iter().find(|(_, call)| has_same_id(call)) {
+        return Ok(index);
+    }
+    if last_call.raw_call_id.as_deref().is_some_and(non_blank) {
+        index_after(tool_calls)
+    } else {
+        Ok(last)
+    }
 }
 
 async fn emit_thinking_delta(
