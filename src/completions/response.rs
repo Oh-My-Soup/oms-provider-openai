@@ -709,7 +709,8 @@ async fn finalize_chat_turn(
             serde_json::from_str(raw_args).map_err(|error| {
                 OpenAiError::MalformedResponse(format!(
                     "invalid JSON arguments for tool `{}` ({}): {error}",
-                    pending.tool_name, pending.logical_call_id
+                    scrub_error_label(&pending.tool_name),
+                    pending.logical_call_id
                 ))
             })?
         };

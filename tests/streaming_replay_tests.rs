@@ -1068,3 +1068,38 @@ async fn chat_calls_without_an_index_are_told_apart_by_their_id() {
         ]
     );
 }
+
+#[tokio::test]
+async fn an_error_about_arguments_has_a_scrubbed_tool_name() {
+    let name = format!("sk-in-name {}", "n ".repeat(400));
+    let call = json!({"tool_calls": [{
+        "index": 0, "id": "call_1", "function": {"name": name, "arguments": "{"}
+    }]});
+    let chat = run_chat(&chat_frame(&call, Some("tool_calls"))).await.0;
+    let response = json!({"id": "resp_1", "status": "completed", "output": [
+        {"type": "function_call", "call_id": "call_1", "name": name, "arguments": "{"}
+    ]});
+    let responses = run_responses(&response.to_string()).await.0;
+    for message in [malformed(chat), malformed(responses)] {
+        assert!(message.contains("`[REDACTED] n"), "{message}");
+        assert!(message.len() < 400, "{}", message.len());
+    }
+}
+
+#[test]
+fn an_endpoint_error_does_not_show_the_endpoint() {
+    let mut responses = config();
+    responses.endpoint_url = "user:hunter2@llm.example.com".to_owned();
+    let mut chat = OpenAiChatCompletionsConfig::new(
+        "https://llm.example.com/v1",
+        "gpt-5.4",
+        ProviderAccountAffinity::new("account-a").unwrap(),
+        SecretHandleId::new("key").unwrap(),
+    );
+    chat.endpoint_url = responses.endpoint_url.clone();
+    for error in [responses.validate(), chat.validate()] {
+        let message = error.unwrap_err().to_string();
+        assert!(message.contains("must start with https://"), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+    }
+}

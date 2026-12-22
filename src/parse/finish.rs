@@ -168,7 +168,8 @@ pub(super) async fn finalize_turn(
                     serde_json::from_str(raw_args).map_err(|error| {
                         OpenAiError::MalformedResponse(format!(
                             "invalid JSON arguments for tool `{}` ({}): {error}",
-                            fc.tool_name, fc.logical_call_id
+                            scrub_error_label(&fc.tool_name),
+                            fc.logical_call_id
                         ))
                     })?
                 };
