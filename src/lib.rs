@@ -28,43 +28,43 @@ pub mod parse;
 pub mod provider;
 
 pub use completions::{
-    compute_chat_projection_digest, effective_chat_model, encode_chat_completions_request,
-    encode_chat_completions_request_with_options, encode_chat_tool_descriptor,
-    parse_chat_completions_body, parse_chat_completions_body_with_callback,
-    parse_chat_completions_stream, parse_chat_completions_stream_with_callback,
-    resolve_chat_completions_endpoint, resolve_responses_endpoint, strip_leading_think_tags,
     AnyOpenAiProvider, ChatCompletionsCompat, ChatCompletionsReplayPayload, CompatOptions,
-    EncodedChatCompletionsRequest, MaxTokensField, OpenAiApiKind, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback,
     DEFAULT_CHAT_COMPAT_CLASS, DEFAULT_CHAT_ENCODING_REV, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
-    OPENAI_CHAT_COMPLETIONS_API_FAMILY,
+    EncodedChatCompletionsRequest, MaxTokensField, OPENAI_CHAT_COMPLETIONS_API_FAMILY,
+    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, ThinkSplitChunk,
+    ThinkTagStreamSplitter, ThinkingCallback, compute_chat_projection_digest, effective_chat_model,
+    encode_chat_completions_request, encode_chat_completions_request_with_options,
+    encode_chat_tool_descriptor, parse_chat_completions_body,
+    parse_chat_completions_body_with_callback, parse_chat_completions_stream,
+    parse_chat_completions_stream_with_callback, resolve_chat_completions_endpoint,
+    resolve_responses_endpoint, strip_leading_think_tags,
 };
 pub use config::{
-    AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    OpenAiResponsesConfig, StaticEpochProvider, SystemClock, DEFAULT_CODEX_RESPONSES_ENDPOINT,
-    DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
-    DEFAULT_OPENAI_RESPONSES_ENDPOINT, DEFAULT_TIMEOUT_MS, OPENAI_RESPONSES_API_FAMILY,
-    PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    AtomicEpochProvider, Clock, DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_COMPAT_CLASS,
+    DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+    DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
+    OPENAI_RESPONSES_API_FAMILY, OpenAiResponsesConfig, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    StaticEpochProvider, SystemClock,
 };
 pub use encode::{
-    compute_projection_digest, effective_model, encode_responses_request,
-    encode_responses_request_with_options, encode_tool_descriptor, encode_tool_outcome,
-    normalize_responses_reasoning_effort, ContributionResolver, EncodeOptions,
-    EncodedResponsesRequest, FallbackReason, InMemoryContributionResolver, RequestReplayStrategy,
+    ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
+    InMemoryContributionResolver, RequestReplayStrategy, compute_projection_digest,
+    effective_model, encode_responses_request, encode_responses_request_with_options,
+    encode_tool_descriptor, encode_tool_outcome, normalize_responses_reasoning_effort,
 };
 pub use error::{MalformedCorrelationKind, OpenAiError};
 pub use oms_catalog::{
-    default_oms_agent_dir, load_default_oms_live_model, load_live_model_from_agent_dir,
-    load_live_model_from_agent_dir_with_env, load_live_model_from_files,
-    load_live_model_from_yaml_strs, parse_yaml_to_json, LoadedLiveModelProfile,
-    ResolvedLiveModelProfile, DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_CATALOG_MAX_OUTPUT_TOKENS, DEFAULT_ENV_MODEL_SPEC, DEFAULT_ENV_OPENAI_BASE_URL,
+    DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS,
+    DEFAULT_ENV_MODEL_SPEC, DEFAULT_ENV_OPENAI_BASE_URL, LoadedLiveModelProfile,
+    ResolvedLiveModelProfile, default_oms_agent_dir, load_default_oms_live_model,
+    load_live_model_from_agent_dir, load_live_model_from_agent_dir_with_env,
+    load_live_model_from_files, load_live_model_from_yaml_strs, parse_yaml_to_json,
 };
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    build_replay_attachments, is_sse_response, parse_responses_body, parse_responses_stream,
-    OpenAiCallCorrelation, OpenAiReplayPayload, ParseContext, MAX_SSE_BODY_BYTES,
-    MAX_SSE_LINE_BYTES,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation, OpenAiReplayPayload,
+    ParseContext, build_replay_attachments, is_sse_response, parse_responses_body,
+    parse_responses_stream,
 };
 pub use provider::OpenAiResponsesProvider;

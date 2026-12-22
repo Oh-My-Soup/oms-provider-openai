@@ -12,29 +12,34 @@
 //! - YAML parse diagnostics report line numbers and structural errors only, never echoing raw
 //!   source lines that might contain credentials.
 
-use crate::completions::{
-    resolve_chat_completions_endpoint, resolve_responses_endpoint, AnyOpenAiProvider,
-    ChatCompletionsCompat, MaxTokensField, OpenAiApiKind, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider,
+use std::{
+    fmt, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
 };
-use crate::config::{EpochProvider, EpochSnapshot, OpenAiResponsesConfig};
-use crate::error::OpenAiError;
-use crate::provider::OpenAiResponsesProvider;
+
 use oms_contracts::{ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
 use oms_sdk::HttpCredentialBroker;
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor, DEFAULT_MAX_PATTERN_BYTES,
+    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, ProtectedSecret,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
-use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::Arc;
 use url::Url;
+
+use crate::{
+    completions::{
+        AnyOpenAiProvider, ChatCompletionsCompat, MaxTokensField, OpenAiApiKind,
+        OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
+        resolve_chat_completions_endpoint, resolve_responses_endpoint,
+    },
+    config::{EpochProvider, EpochSnapshot, OpenAiResponsesConfig},
+    error::OpenAiError,
+    provider::OpenAiResponsesProvider,
+};
 
 /// Default context window (tokens) when omitted from `models.yml` or discovered via env vars.
 pub const DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
@@ -332,9 +337,13 @@ pub fn load_live_model_from_yaml_strs(
     role_or_spec_override: Option<&str>,
     epochs: Option<LiveEpochFence>,
 ) -> Result<LoadedLiveModelProfile, OpenAiError> {
-    load_live_model_from_yaml_with_env(config_yaml, models_yaml, role_or_spec_override, epochs, &|k| {
-        std::env::var(k).ok()
-    })
+    load_live_model_from_yaml_with_env(
+        config_yaml,
+        models_yaml,
+        role_or_spec_override,
+        epochs,
+        &|k| std::env::var(k).ok(),
+    )
 }
 
 fn read_optional_regular_file(path: &Path) -> Result<Option<String>, OpenAiError> {
@@ -345,7 +354,7 @@ fn read_optional_regular_file(path: &Path) -> Result<Option<String>, OpenAiError
             return Err(OpenAiError::InvalidConfig(format!(
                 "failed to stat `{}`: {e}",
                 path.display()
-            )))
+            )));
         }
     };
     if meta.file_type().is_symlink() {
@@ -401,7 +410,8 @@ where
     // 2. `config.yml` `modelRoles.default`
     // 3. `OMS_MODEL` environment variable
     // 4. First provider / first model in `models.yml`.
-    let raw_selector = resolve_target_selector(config_doc.as_ref(), role_or_spec_override, env_lookup);
+    let raw_selector =
+        resolve_target_selector(config_doc.as_ref(), role_or_spec_override, env_lookup);
 
     let (provider_id, provider_val, model_val, explicit_effort) = match raw_selector {
         Some(ref spec) => select_provider_and_model(providers_obj, spec)?,
@@ -592,7 +602,10 @@ fn register_brokered_profile(
     }
 
     let parsed_url = Url::parse(&meta.endpoint_url).map_err(|e| {
-        OpenAiError::InvalidConfig(format!("invalid resolved endpoint URL `{}`: {e}", meta.endpoint_url))
+        OpenAiError::InvalidConfig(format!(
+            "invalid resolved endpoint URL `{}`: {e}",
+            meta.endpoint_url
+        ))
     })?;
     let origin = canonical_origin(&parsed_url)?;
     let allowed_paths = if parsed_url.path().starts_with('/') && !parsed_url.path().is_empty() {
@@ -611,7 +624,9 @@ fn register_brokered_profile(
     );
     let max_pattern_bytes = DEFAULT_MAX_PATTERN_BYTES.max(api_key.len());
     let redactor = StreamingLiteralRedactor::new(vec![protected_secret.clone()], max_pattern_bytes)
-        .map_err(|e| OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {e}")))?;
+        .map_err(|e| {
+            OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {e}"))
+        })?;
 
     let fence = epochs.unwrap_or_default();
     let broker = ScopedHttpCredentialBroker::new(fence.clone())?.with_redactor(redactor.clone());
@@ -656,7 +671,10 @@ where
         .and_then(|doc| doc.get("modelRoles"))
         .and_then(Value::as_object);
 
-    if let Some(ov) = role_or_spec_override.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ov) = role_or_spec_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         // Check if override names a role in `config.yml` `modelRoles.<role>` first!
         if let Some(mapped) = roles_map
             .and_then(|m| m.get(ov))
@@ -811,7 +829,11 @@ fn parse_api_kind(api_str: Option<&str>, base_url: &str) -> Result<OpenAiApiKind
             "unsupported OpenAI catalog `api` value `{other}`; expected `openai-completions` or `openai-responses`"
         ))),
         None => {
-            if base_url.trim().trim_end_matches('/').ends_with("/responses") {
+            if base_url
+                .trim()
+                .trim_end_matches('/')
+                .ends_with("/responses")
+            {
                 Ok(OpenAiApiKind::Responses)
             } else {
                 Ok(OpenAiApiKind::ChatCompletions)
@@ -883,7 +905,10 @@ where
             .or_else(|| trimmed.strip_prefix('$'))
         {
             let var_name = env_var.trim();
-            if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            if !var_name.is_empty()
+                && var_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 if let Some(resolved) = env_lookup(var_name)
                     .map(|v| v.trim().to_owned())
@@ -1145,8 +1170,7 @@ fn parse_yaml_sequence(
 
         if let Some((first_key, first_val_str)) = split_yaml_mapping_line(&rest_owned, line_no)? {
             let mut item_map = Map::new();
-            let first_val =
-                resolve_yaml_rhs_value(lines, pos, item_col, first_val_str, line_no)?;
+            let first_val = resolve_yaml_rhs_value(lines, pos, item_col, first_val_str, line_no)?;
             item_map.insert(first_key, first_val);
 
             if *pos < lines.len() && lines[*pos].indent > seq_indent {
@@ -1349,11 +1373,14 @@ fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiE
     }
 
     if s.starts_with('[') {
-        let inner = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')).ok_or_else(|| {
-            OpenAiError::InvalidConfig(format!(
-                "unclosed YAML flow sequence `[...]` at line {line_no}"
-            ))
-        })?;
+        let inner = s
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .ok_or_else(|| {
+                OpenAiError::InvalidConfig(format!(
+                    "unclosed YAML flow sequence `[...]` at line {line_no}"
+                ))
+            })?;
         let parts = split_top_level_commas(inner, line_no)?;
         let mut items = Vec::with_capacity(parts.len());
         for part in parts {
@@ -1367,11 +1394,14 @@ fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiE
     }
 
     if s.starts_with('{') {
-        let inner = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')).ok_or_else(|| {
-            OpenAiError::InvalidConfig(format!(
-                "unclosed YAML flow mapping `{{...}}` at line {line_no}"
-            ))
-        })?;
+        let inner = s
+            .strip_prefix('{')
+            .and_then(|r| r.strip_suffix('}'))
+            .ok_or_else(|| {
+                OpenAiError::InvalidConfig(format!(
+                    "unclosed YAML flow mapping `{{...}}` at line {line_no}"
+                ))
+            })?;
         let parts = split_top_level_commas(inner, line_no)?;
         let mut obj = Map::new();
         for part in parts {

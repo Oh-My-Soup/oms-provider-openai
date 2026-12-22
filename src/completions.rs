@@ -3,37 +3,44 @@
 //! splitter, and unified [`AnyOpenAiProvider`] wrapper (RFC-0001 §4.3, §4.4 Slot 1, R9–R11,
 //! R19, B4, B5).
 
-use crate::config::{
-    Clock, EpochProvider, LogicalCallIdAllocator, StaticEpochProvider, SystemClock,
-    DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID,
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use crate::encode::{encode_tool_outcome, ContributionResolver, EncodeOptions};
-use crate::error::{
-    scrub_and_truncate_excerpt, scrub_credentials, MalformedCorrelationKind, OpenAiError,
-};
-use crate::parse::{
-    is_sse_response, OpenAiCallCorrelation, ParseContext, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
-};
-use crate::provider::OpenAiResponsesProvider;
+
 use async_trait::async_trait;
 use oms_contracts::{
     BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
     HttpBrokerRequest, InjectionReceipt, LogicalCallId, MessageRole, ModuleId,
-    ProjectionConstraints, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, RedirectPolicy,
-    ReplayAttachment, ReplayCompatibilityKey, ReplayMode, SecretHandleId, SpanRange, TokenUsage,
-    ToolCallSpec, ToolDescriptor, ToolResultBlock, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    PROVIDER_ATTACHMENT_VERSION, ProjectionConstraints, PromptRegion, ProviderAccountAffinity,
+    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult,
+    RedirectPolicy, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, SecretHandleId,
+    SpanRange, TokenUsage, ToolCallSpec, ToolDescriptor, ToolResultBlock, TurnId,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, DEFAULT_TIMEOUT_MS, EpochProvider, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock,
+    },
+    encode::{ContributionResolver, EncodeOptions, encode_tool_outcome},
+    error::{MalformedCorrelationKind, OpenAiError, scrub_and_truncate_excerpt, scrub_credentials},
+    parse::{
+        MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation, ParseContext,
+        is_sse_response,
+    },
+    provider::OpenAiResponsesProvider,
+};
 
 /// API family tag embedded in [`ReplayCompatibilityKey`] for `/v1/chat/completions`.
 pub const OPENAI_CHAT_COMPLETIONS_API_FAMILY: &str = "openai_chat_completions";
@@ -836,11 +843,16 @@ pub fn compute_chat_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -918,11 +930,8 @@ pub fn encode_chat_completions_request_with_options(
         }
     }
 
-    let (system_contributions, developer_contributions) = collect_chat_contributions(
-        plan,
-        &embedded_injection_ids,
-        options.contribution_resolver,
-    );
+    let (system_contributions, developer_contributions) =
+        collect_chat_contributions(plan, &embedded_injection_ids, options.contribution_resolver);
 
     let dev_or_sys_role = if config.compat.supports_developer_role {
         "developer"
@@ -992,11 +1001,8 @@ pub fn encode_chat_completions_request_with_options(
     encode_reasoning_compat_fields(config, &mut body);
 
     if !plan.tools.is_empty() {
-        let encoded_tools: Vec<Value> = plan
-            .tools
-            .iter()
-            .map(encode_chat_tool_descriptor)
-            .collect();
+        let encoded_tools: Vec<Value> =
+            plan.tools.iter().map(encode_chat_tool_descriptor).collect();
         body.insert("tools".to_owned(), Value::Array(encoded_tools));
     }
 
@@ -1018,12 +1024,8 @@ fn encode_reasoning_compat_fields(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let is_disabled = raw_effort.is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "none" | "off" | "disabled"
-        )
-    });
+    let is_disabled = raw_effort
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "none" | "off" | "disabled"));
 
     match compat.thinking_format.as_deref() {
         Some("qwen-chat-template" | "chat-template") => {
@@ -1044,10 +1046,7 @@ fn encode_reasoning_compat_fields(
                         || raw_effort.is_some())
                 {
                     if let Some(eff) = raw_effort {
-                        kwargs.insert(
-                            "reasoning_effort".to_owned(),
-                            Value::String(eff.to_owned()),
-                        );
+                        kwargs.insert("reasoning_effort".to_owned(), Value::String(eff.to_owned()));
                     }
                 }
             }
@@ -1068,18 +1067,12 @@ fn encode_reasoning_compat_fields(
                 body.insert("enable_thinking".to_owned(), Value::Bool(true));
                 if compat.qwen_template_reasoning_effort {
                     if let Some(eff) = raw_effort {
-                        body.insert(
-                            "reasoning_effort".to_owned(),
-                            Value::String(eff.to_owned()),
-                        );
+                        body.insert("reasoning_effort".to_owned(), Value::String(eff.to_owned()));
                         let mut kwargs = Map::new();
                         if compat.qwen_preserve_thinking {
                             kwargs.insert("preserve_thinking".to_owned(), Value::Bool(true));
                         }
-                        kwargs.insert(
-                            "reasoning_effort".to_owned(),
-                            Value::String(eff.to_owned()),
-                        );
+                        kwargs.insert("reasoning_effort".to_owned(), Value::String(eff.to_owned()));
                         body.insert("chat_template_kwargs".to_owned(), Value::Object(kwargs));
                     }
                 }
@@ -1120,11 +1113,16 @@ fn collect_chat_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
@@ -1368,8 +1366,7 @@ fn encode_chat_message_slice(
                         );
                     }
                     if !encoded_tool_calls.is_empty() {
-                        asst_obj
-                            .insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
+                        asst_obj.insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
                     }
                     out_messages.push(Value::Object(asst_obj));
                 }
@@ -1658,14 +1655,7 @@ async fn process_chat_sse_frame(
             }
 
             if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
-                ingest_chat_delta_or_message(
-                    acc,
-                    delta,
-                    id_alloc,
-                    event_tx,
-                    thinking_cb,
-                )
-                .await?;
+                ingest_chat_delta_or_message(acc, delta, id_alloc, event_tx, thinking_cb).await?;
             }
         }
     }
@@ -1742,14 +1732,8 @@ pub async fn parse_chat_completions_body_with_callback(
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
             if let Some(msg) = choice.get("message").or_else(|| choice.get("delta")) {
-                ingest_chat_delta_or_message(
-                    &mut acc,
-                    msg,
-                    id_alloc,
-                    event_tx,
-                    thinking_cb,
-                )
-                .await?;
+                ingest_chat_delta_or_message(&mut acc, msg, id_alloc, event_tx, thinking_cb)
+                    .await?;
             }
         }
     }
@@ -1888,10 +1872,7 @@ async fn ingest_chat_delta_or_message(
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let incoming_id = raw_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                    let incoming_id = raw_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                     match (existing_id, incoming_id) {
                         (Some(ex), Some(inc)) if ex != inc => {
                             return Err(OpenAiError::MalformedNativeCorrelation {
@@ -2157,7 +2138,11 @@ async fn finalize_chat_turn(
         &tool_calls,
     )?;
     for att in &replay_attachments {
-        send_chat_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_chat_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     let finish_reason = determine_chat_finish_reason(
@@ -2286,13 +2271,16 @@ fn build_chat_replay_attachments(
             thinking_digest,
             correlations,
         };
-        let bytes = serde_json::to_vec(&corr_payload)
-            .map_err(|e| OpenAiError::Json(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&corr_payload).map_err(|e| OpenAiError::Json(e.to_string()))?;
         let digest = ContentDigest::sha256_of(&bytes);
         let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
         let scope = if has_thinking {
-            format!("turn:{}:thinking_and_correlation_metadata", ctx.turn_id.as_u64())
+            format!(
+                "turn:{}:thinking_and_correlation_metadata",
+                ctx.turn_id.as_u64()
+            )
         } else {
             format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64())
         };
@@ -2358,8 +2346,8 @@ fn parse_chat_token_usage(val: &Value) -> Option<TokenUsage> {
     }
 
     let input_tokens = prompt_opt.unwrap_or(0);
-    let output_tokens = completion_opt
-        .unwrap_or_else(|| total_opt.unwrap_or(0).saturating_sub(input_tokens));
+    let output_tokens =
+        completion_opt.unwrap_or_else(|| total_opt.unwrap_or(0).saturating_sub(input_tokens));
     let cached_input_tokens = val
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| val.pointer("/input_tokens_details/cached_tokens"))
@@ -2389,13 +2377,11 @@ fn extract_chat_error_fields(
     if let Some(s) = val.as_str() {
         return (None, scrub_credentials(s));
     }
-    let code = val
-        .get("code")
-        .and_then(|c| {
-            c.as_str()
-                .map(scrub_credentials)
-                .or_else(|| c.as_i64().map(|n| n.to_string()))
-        });
+    let code = val.get("code").and_then(|c| {
+        c.as_str()
+            .map(scrub_credentials)
+            .or_else(|| c.as_i64().map(|n| n.to_string()))
+    });
     let message = val
         .get("message")
         .and_then(Value::as_str)

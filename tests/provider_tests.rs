@@ -3,6 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId,
@@ -17,18 +22,15 @@ use oms_contracts::{
     TrustClass, TurnId,
 };
 use oms_provider_openai::{
-    compute_projection_digest, encode_responses_request, encode_responses_request_with_options,
-    parse_responses_body, parse_responses_stream, AtomicEpochProvider, EncodeOptions,
-    EpochSnapshot, FallbackReason, FixedClock, InMemoryContributionResolver,
-    LogicalCallIdAllocator, MalformedCorrelationKind, OpenAiError, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, ParseContext, RequestReplayStrategy,
-    DEFAULT_OPENAI_RESPONSES_ENDPOINT, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
-    OPENAI_RESPONSES_API_FAMILY, PROVIDER_MODULE_ID,
+    AtomicEpochProvider, DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, EpochSnapshot,
+    FallbackReason, FixedClock, InMemoryContributionResolver, LogicalCallIdAllocator,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, OPENAI_RESPONSES_API_FAMILY,
+    OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID, ParseContext,
+    RequestReplayStrategy, compute_projection_digest, encode_responses_request,
+    encode_responses_request_with_options, parse_responses_body, parse_responses_stream,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 // ============================================================================
@@ -280,7 +282,11 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
             acknowledged_at_unix_ms: 1_700_000_100_000,
         } if id == "resp_turn1_001"
     )));
-    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Completed(_))));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::Completed(_)))
+    );
 
     // Verify strict LogicalCallId / ProviderCallId / ProviderItemId / ExecutionOwner separation.
     assert_eq!(result.response_id.as_deref(), Some("resp_turn1_001"));
@@ -321,7 +327,10 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
     assert_eq!(result.replay_attachments.len(), 2);
     let expected_compat = config.compatibility_key();
     let expected_digest = compute_projection_digest(&config, &plan, &[1]);
-    assert_eq!(result.replay_attachments[0].replay_mode, ReplayMode::AppendDelta);
+    assert_eq!(
+        result.replay_attachments[0].replay_mode,
+        ReplayMode::AppendDelta
+    );
     assert_eq!(
         result.replay_attachments[1].replay_mode,
         ReplayMode::CorrelationMetadata
@@ -331,11 +340,16 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
         assert_eq!(att.covered_entries, vec![1]);
         assert_eq!(att.base_projection_digest, expected_digest);
         assert_eq!(att.compatibility_key, expected_compat);
-        assert_eq!(att.compatibility_key.api_family, OPENAI_RESPONSES_API_FAMILY);
+        assert_eq!(
+            att.compatibility_key.api_family,
+            OPENAI_RESPONSES_API_FAMILY
+        );
     }
 
     // Verify ephemeral Continuation.
-    let cont = result.continuation.expect("expected ephemeral Continuation");
+    let cont = result
+        .continuation
+        .expect("expected ephemeral Continuation");
     assert_eq!(cont.connection_epoch, ConnectionEpoch::initial());
     assert_eq!(cont.previous_response_id.as_deref(), Some("resp_turn1_001"));
     assert_eq!(cont.acknowledged_input, vec![1]);
@@ -426,14 +440,22 @@ async fn test_2_parallel_multi_tool_calls_and_ordered_function_call_output_repla
     // Canonical output_index order preserved despite call_second finishing first!
     assert_eq!(res1.tool_calls[0].logical_call_id, LogicalCallId::new(1));
     assert_eq!(
-        res1.tool_calls[0].provider_call_id.as_ref().unwrap().as_str(),
+        res1.tool_calls[0]
+            .provider_call_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
         "call_first"
     );
     assert_eq!(res1.tool_calls[0].tool_name, "read_file");
 
     assert_eq!(res1.tool_calls[1].logical_call_id, LogicalCallId::new(2));
     assert_eq!(
-        res1.tool_calls[1].provider_call_id.as_ref().unwrap().as_str(),
+        res1.tool_calls[1]
+            .provider_call_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
         "call_second"
     );
     assert_eq!(res1.tool_calls[1].tool_name, "list_dir");
@@ -451,7 +473,13 @@ async fn test_2_parallel_multi_tool_calls_and_ordered_function_call_output_repla
 
     // Turn 2: Feed ToolResultBlocks in REVERSE execution order (call_second before call_first).
     // Verify provider reorders `function_call_output` strictly into canonical call order!
-    let asst_msg = msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content);
+    let asst_msg = msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        res1.assistant_content,
+    );
     let tool_msg_second_first = msg(
         3,
         Some(2),
@@ -487,7 +515,12 @@ async fn test_2_parallel_multi_tool_calls_and_ordered_function_call_output_repla
     clock.advance_ms(5_000); // Still well within 60_000ms TTL.
     let mut plan2 = base_plan(
         2,
-        vec![user_msg, asst_msg, tool_msg_second_first, tool_msg_first_second],
+        vec![
+            user_msg,
+            asst_msg,
+            tool_msg_second_first,
+            tool_msg_first_second,
+        ],
         tools,
     );
     plan2.continuation = res1.continuation;
@@ -573,9 +606,10 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         other => panic!("expected MalformedNativeCorrelation(DuplicateCallId), got {other:?}"),
     }
     assert!(
-        !events_dup
-            .iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))),
+        !events_dup.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )),
         "ZERO ToolCallProposed or Completed events may be emitted for a malformed batch"
     );
 
@@ -605,9 +639,10 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         sdk_err.to_string().contains("MalformedNativeCorrelation"),
         "expected MalformedNativeCorrelation in SdkError, got: {sdk_err}"
     );
-    assert!(!events_p
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events_p.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // 3B: Missing native `call_id` on host-owned function_call -> rejected BEFORE execution,
     //     never fabricating a synthetic native call_id!
@@ -641,9 +676,10 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         }
         other => panic!("expected MalformedNativeCorrelation(MissingOrEmptyCallId), got {other:?}"),
     }
-    assert!(!events_miss
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events_miss.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // 3C: Empty/whitespace native `call_id` in non-streaming JSON body -> also rejected!
     let empty_json = serde_json::to_vec(&json!({
@@ -673,9 +709,10 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
             ..
         }
     ));
-    assert!(!events_emp
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events_emp.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 }
 
 // ============================================================================
@@ -696,7 +733,9 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
         placement: PromptRegion::SessionStartMemory,
         ordering_key: "0001".to_owned(),
         rendered_content_ref: mem_blob.clone(),
-        rendered_content_digest: ContentDigest::sha256_of(b"Remember: workspace uses rustc 1.100.1"),
+        rendered_content_digest: ContentDigest::sha256_of(
+            b"Remember: workspace uses rustc 1.100.1",
+        ),
         visibility_scope: ExecutionContextScope::UserGlobal,
         delivery_state: DeliveryState::Submitted,
         delivered_at_unix_ms: None,
@@ -796,11 +835,7 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
         replay_mode: ReplayMode::SignedBlock,
     };
 
-    let mut plan2 = base_plan(
-        2,
-        vec![user_msg, asst_msg, tool_msg],
-        tools,
-    );
+    let mut plan2 = base_plan(2, vec![user_msg, asst_msg, tool_msg], tools);
     plan2.rendered_contributions = vec![adopted_receipt];
     plan2.continuation = Some(active_cont.clone());
     plan2.replay_attachments = res1.replay_attachments;
@@ -883,7 +918,10 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
         json!("Remember: workspace uses rustc 1.100.1")
     );
     assert_eq!(fallback_inputs[1]["role"], json!("user"));
-    assert_eq!(fallback_inputs[1]["content"][0]["text"], json!("Read README.md"));
+    assert_eq!(
+        fallback_inputs[1]["content"][0]["text"],
+        json!("Read README.md")
+    );
     assert_eq!(fallback_inputs[2]["type"], json!("function_call"));
     assert_eq!(fallback_inputs[2]["call_id"], json!("call_readme"));
     assert_eq!(fallback_inputs[3]["type"], json!("function_call_output"));
@@ -892,11 +930,14 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
     // 4C: Invalidated continuation (mismatched projection_digest OR stale connection_epoch) ->
     //     also cleanly falls back with zero previous_response_id and zero duplicates!
     let mut invalidated_plan = plan2.clone();
-    invalidated_plan.continuation.as_mut().unwrap().projection_digest =
-        ContentDigest::sha256_of(b"stale-invalidated-digest");
+    invalidated_plan
+        .continuation
+        .as_mut()
+        .unwrap()
+        .projection_digest = ContentDigest::sha256_of(b"stale-invalidated-digest");
 
-    let inv_encoded = encode_responses_request(&config, &invalidated_plan, 1_700_000_510_000)
-        .unwrap();
+    let inv_encoded =
+        encode_responses_request(&config, &invalidated_plan, 1_700_000_510_000).unwrap();
     assert_eq!(
         inv_encoded.strategy,
         RequestReplayStrategy::CanonicalFullHistoryFallback {
@@ -920,10 +961,12 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
             reason: FallbackReason::ConnectionEpochMismatch
         }
     );
-    assert!(epoch_mismatch_encoded
-        .body
-        .get("previous_response_id")
-        .is_none());
+    assert!(
+        epoch_mismatch_encoded
+            .body
+            .get("previous_response_id")
+            .is_none()
+    );
 }
 
 // ============================================================================
@@ -1029,13 +1072,18 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         manifest.module_id,
         ModuleId::new(PROVIDER_MODULE_ID).unwrap()
     );
-    assert_eq!(manifest.module_package_version, semver::Version::new(0, 1, 0));
+    assert_eq!(
+        manifest.module_package_version,
+        semver::Version::new(0, 1, 0)
+    );
     assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
     assert_eq!(manifest.interfaces.len(), 1);
     assert_eq!(manifest.interfaces[0].slot, ContractSlot::Provider);
-    assert!(manifest.interfaces[0]
-        .version_range
-        .matches(&semver::Version::new(0, 1, 0)));
+    assert!(
+        manifest.interfaces[0]
+            .version_range
+            .matches(&semver::Version::new(0, 1, 0))
+    );
 
     let has_network_connect = manifest.interfaces[0].capabilities.iter().any(|c| {
         matches!(
@@ -1129,7 +1177,13 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
 
     let plan = base_plan(
         3,
-        vec![sys_msg, user_msg, asst_tool_msg, tool_res_msg, follow_up_msg],
+        vec![
+            sys_msg,
+            user_msg,
+            asst_tool_msg,
+            tool_res_msg,
+            follow_up_msg,
+        ],
         vec![sample_read_file_tool()],
     );
     let constraints = provider.projection_constraints(&plan).await.unwrap();
@@ -1152,7 +1206,10 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
     let broker_ref = Arc::new(MockHttpBroker::new(vec![sse_ok(refusal_sse)]));
     let provider_ref = OpenAiResponsesProvider::new(default_config(), broker_ref).unwrap();
     let (tx_ref, rx_ref) = mpsc::channel(16);
-    let res_ref = provider_ref.stream_turn(plan.clone(), tx_ref).await.unwrap();
+    let res_ref = provider_ref
+        .stream_turn(plan.clone(), tx_ref)
+        .await
+        .unwrap();
     let ev_ref = drain_events(rx_ref).await;
     assert_eq!(res_ref.finish_reason, ProviderFinishReason::Refusal);
     assert!(
@@ -1367,12 +1424,16 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
     let res1 = provider.stream_turn(plan.clone(), tx1).await.unwrap();
     let ev1 = drain_events(rx1).await;
     assert_eq!(res1.finish_reason, ProviderFinishReason::Refusal);
-    assert!(res1.tool_calls.is_empty(), "refused turn MUST clear tool_calls");
+    assert!(
+        res1.tool_calls.is_empty(),
+        "refused turn MUST clear tool_calls"
+    );
     assert!(res1.assistant_content.is_empty());
     assert!(res1.replay_attachments.is_empty());
     assert!(res1.continuation.is_none());
     assert!(
-        !ev1.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+        !ev1.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
         "refused turn MUST NOT emit ToolCallProposed"
     );
     assert!(ev1.iter().any(|e| matches!(
@@ -1385,10 +1446,14 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
     let res2 = provider.stream_turn(plan.clone(), tx2).await.unwrap();
     let ev2 = drain_events(rx2).await;
     assert_eq!(res2.finish_reason, ProviderFinishReason::ContentFilter);
-    assert!(res2.tool_calls.is_empty(), "content_filter turn MUST clear tool_calls");
+    assert!(
+        res2.tool_calls.is_empty(),
+        "content_filter turn MUST clear tool_calls"
+    );
     assert!(res2.assistant_content.is_empty());
     assert!(
-        !ev2.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+        !ev2.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
         "content_filter turn MUST NOT emit ToolCallProposed"
     );
     assert!(ev2.iter().any(|e| matches!(
@@ -1406,7 +1471,10 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
     assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
     assert!(res3.tool_calls.is_empty());
     assert!(res3.assistant_content.is_empty());
-    assert!(!ev3.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(
+        !ev3.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
 }
 
 // ============================================================================
@@ -1536,7 +1604,9 @@ async fn test_9_m4_responses_output_item_added_none_id_merges_with_completed_id(
     let (tx1, rx1) = mpsc::channel(32);
     let res1 = parse_responses_stream(merge_sse.as_bytes(), &ctx, &alloc, &tx1)
         .await
-        .expect("output_item.added (id: None) + response.completed (id: Some(fc_1)) MUST merge cleanly");
+        .expect(
+            "output_item.added (id: None) + response.completed (id: Some(fc_1)) MUST merge cleanly",
+        );
     drop(tx1);
     let _ = drain_events(rx1).await;
 

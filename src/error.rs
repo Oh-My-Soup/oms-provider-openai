@@ -1,8 +1,9 @@
 //! Error definitions for `oms-provider-openai` (RFC-0001 §4.4 Slot 1, B4, R19).
 
+use std::fmt;
+
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
-use std::fmt;
 use thiserror::Error;
 
 /// Classification of a B4 malformed native correlation failure (RFC-0001 Scenario 2).

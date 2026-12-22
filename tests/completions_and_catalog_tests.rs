@@ -4,6 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ConnectionEpoch,
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, MountMode,
@@ -13,26 +21,26 @@ use oms_contracts::{
     ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
-    encode_chat_completions_request, encode_responses_request, load_live_model_from_agent_dir,
+    AnyOpenAiProvider, ChatCompletionsCompat, LogicalCallIdAllocator, MAX_SSE_BODY_BYTES,
+    MAX_SSE_LINE_BYTES, MalformedCorrelationKind, MaxTokensField, ModelProvider,
+    OPENAI_CHAT_COMPLETIONS_API_FAMILY, OpenAiApiKind, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    PROVIDER_MODULE_ID, ParseContext, ThinkTagStreamSplitter, encode_chat_completions_request,
+    encode_responses_request, load_live_model_from_agent_dir,
     load_live_model_from_agent_dir_with_env, load_live_model_from_yaml_strs,
     parse_chat_completions_body, parse_chat_completions_stream, parse_yaml_to_json,
-    resolve_chat_completions_endpoint, AnyOpenAiProvider, ChatCompletionsCompat,
-    LogicalCallIdAllocator, MalformedCorrelationKind, MaxTokensField, ModelProvider,
-    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError,
-    OpenAiResponsesConfig, OpenAiResponsesProvider, ParseContext, ThinkTagStreamSplitter,
-    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OPENAI_CHAT_COMPLETIONS_API_FAMILY, PROVIDER_MODULE_ID,
+    resolve_chat_completions_endpoint,
 };
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -329,8 +337,16 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
     server_task.await.unwrap();
 
     // Verify broker injected `Authorization: Bearer <secret>` at the transport boundary.
-    let seen_req = captured_req.lock().unwrap().clone().expect("captured HTTP req");
-    assert!(seen_req.request_line.starts_with("POST /v1/chat/completions "));
+    let seen_req = captured_req
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured HTTP req");
+    assert!(
+        seen_req
+            .request_line
+            .starts_with("POST /v1/chat/completions ")
+    );
     assert_eq!(
         seen_req.headers.get("authorization").map(String::as_str),
         Some("Bearer sk-synthetic-test1-bearer-token-445566")
@@ -346,7 +362,10 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
         })
         .collect();
     assert_eq!(streamed_reasoning, expected_thinking);
-    assert_eq!(callback_thinking.lock().unwrap().as_str(), expected_thinking);
+    assert_eq!(
+        callback_thinking.lock().unwrap().as_str(),
+        expected_thinking
+    );
 
     // Verify user-visible text has ZERO raw `<think>` or `</think>` tags!
     let streamed_text: String = events
@@ -510,7 +529,10 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
     );
     assert_eq!(res1.tool_calls[0].execution_owner, ExecutionOwner::Host);
     assert_eq!(res1.tool_calls[0].tool_name, "read_file");
-    assert_eq!(res1.tool_calls[0].arguments_json, json!({"path": "Cargo.toml"}));
+    assert_eq!(
+        res1.tool_calls[0].arguments_json,
+        json!({"path": "Cargo.toml"})
+    );
 
     assert_eq!(res1.tool_calls[1].logical_call_id, LogicalCallId::new(2));
     assert_eq!(
@@ -528,7 +550,13 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
 
     // Turn 2: Feed tool results in REVERSE order (`call_qwen_02` before `call_qwen_01`)
     // and verify canonical `role: "tool"` reordering!
-    let asst_msg = mk_msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content);
+    let asst_msg = mk_msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        res1.assistant_content,
+    );
     let tool_msg_2 = mk_msg(
         3,
         Some(2),
@@ -724,9 +752,10 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
         other => panic!("expected MalformedNativeCorrelation(DuplicateCallId), got {other:?}"),
     }
     assert!(
-        !ev_dup
-            .iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))),
+        !ev_dup.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )),
         "ZERO ToolCallProposed or Completed events may be emitted for malformed B4 batch"
     );
 
@@ -744,9 +773,10 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
             ..
         }
     ));
-    assert!(!ev_miss
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_miss.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Verify 3C: Malformed JSON arguments rejected fail-closed
     let (tx_bad, rx_bad) = mpsc::channel(32);
@@ -756,9 +786,10 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
         .expect_err("invalid JSON tool arguments MUST fail closed");
     let ev_bad = drain_events(rx_bad).await;
     assert!(matches!(err_bad, OpenAiError::MalformedResponse(_)));
-    assert!(!ev_bad
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_bad.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     server_task.await.unwrap();
 }
@@ -1023,7 +1054,10 @@ fn test_5_compat_flags_developer_role_max_tokens_reasoning_and_strip_thinking_hi
         "strict OpenAI reasoning_effort normalizes xhigh -> high"
     );
     assert!(encoded_strict.body.get("chat_template_kwargs").is_none());
-    assert_eq!(encoded_strict.body["messages"][0]["role"], json!("developer"));
+    assert_eq!(
+        encoded_strict.body["messages"][0]["role"],
+        json!("developer")
+    );
 }
 
 // ============================================================================
@@ -1095,10 +1129,7 @@ fn test_6_oms_agent_catalog_loader_local_vllm_fixture_redaction_and_env_fallback
 
     assert_eq!(profile.provider_id, "local-vllm");
     assert_eq!(profile.model_id, "qwen3-32b-fp8");
-    assert_eq!(
-        profile.display_name,
-        "Qwen3-32B FP8 (local-vllm)"
-    );
+    assert_eq!(profile.display_name, "Qwen3-32B FP8 (local-vllm)");
     assert_eq!(profile.thinking_effort, "high");
     assert_eq!(profile.context_window_tokens, 131_072);
     assert_eq!(profile.max_output_tokens, 65_536);
@@ -1303,10 +1334,8 @@ async fn test_7_any_openai_provider_unified_polymorphism_and_json_fallback() {
     assert_eq!(any_chat.api_kind(), OpenAiApiKind::ChatCompletions);
 
     // Drive BOTH seamlessly through unified `Arc<dyn ModelProvider>`!
-    let providers: Vec<Arc<dyn ModelProvider>> = vec![
-        any_resp.into_arc_provider(),
-        any_chat.into_arc_provider(),
-    ];
+    let providers: Vec<Arc<dyn ModelProvider>> =
+        vec![any_resp.into_arc_provider(), any_chat.into_arc_provider()];
 
     let plan = mk_plan(
         1,
@@ -1421,19 +1450,15 @@ async fn test_8_catalog_build_provider_end_to_end_live_epochs_and_unclosed_think
     epochs.bump_policy().unwrap();
 
     let env_token = "sk-synthetic-env-indirection-token-314159";
-    let loaded = load_live_model_from_agent_dir_with_env(
-        tmp.path(),
-        None,
-        Some(epochs.clone()),
-        |k| {
+    let loaded =
+        load_live_model_from_agent_dir_with_env(tmp.path(), None, Some(epochs.clone()), |k| {
             if k == "LOCAL_VLLM_TEST_TOKEN" {
                 Some(env_token.to_owned())
             } else {
                 None
             }
-        },
-    )
-    .expect("load catalog with ${VAR} apiKey indirection");
+        })
+        .expect("load catalog with ${VAR} apiKey indirection");
 
     assert_eq!(loaded.profile.thinking_effort, "xhigh");
     let unified_provider = loaded.build_provider().expect("build unified provider");
@@ -1522,10 +1547,16 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
     drop(tx1);
     let ev1 = drain_events(rx1).await;
     assert_eq!(res1.finish_reason, ProviderFinishReason::Refusal);
-    assert!(res1.tool_calls.is_empty(), "refused chat turn MUST clear tool_calls");
+    assert!(
+        res1.tool_calls.is_empty(),
+        "refused chat turn MUST clear tool_calls"
+    );
     assert!(res1.assistant_content.is_empty());
     assert!(res1.replay_attachments.is_empty());
-    assert!(!ev1.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(
+        !ev1.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
     assert!(ev1.iter().any(|e| matches!(
         e,
         ProviderEvent::RefusalDiagnostic { message, .. } if message.contains("sensitive system files")
@@ -1543,9 +1574,15 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
     drop(tx2);
     let ev2 = drain_events(rx2).await;
     assert_eq!(res2.finish_reason, ProviderFinishReason::ContentFilter);
-    assert!(res2.tool_calls.is_empty(), "content_filter chat turn MUST clear tool_calls");
+    assert!(
+        res2.tool_calls.is_empty(),
+        "content_filter chat turn MUST clear tool_calls"
+    );
     assert!(res2.assistant_content.is_empty());
-    assert!(!ev2.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(
+        !ev2.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
     assert!(ev2.iter().any(|e| matches!(
         e,
         ProviderEvent::RefusalDiagnostic {
@@ -1584,7 +1621,10 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
     assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
     assert!(res3.tool_calls.is_empty());
     assert!(res3.assistant_content.is_empty());
-    assert!(!ev3.iter().any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(
+        !ev3.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
 }
 
 // ============================================================================
@@ -1699,11 +1739,8 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
         let _ = socket.shutdown().await;
     });
 
-    let (secret_handle, broker) = build_scoped_broker_for_url(
-        &endpoint,
-        "test11-handle",
-        "sk-chat-secret999888",
-    );
+    let (secret_handle, broker) =
+        build_scoped_broker_for_url(&endpoint, "test11-handle", "sk-chat-secret999888");
     let cfg = OpenAiChatCompletionsConfig::new(
         &endpoint,
         "qwen3-32b-fp8",
@@ -1866,13 +1903,9 @@ fn test_12_h31_chat_completions_reasoning_effort_and_catalog_opt_out() {
         "        name: Plain Model\n",
         "        reasoning: true\n",
     );
-    let loaded_chat = load_live_model_from_yaml_strs(
-        Some(catalog_config_yml),
-        catalog_models_yml,
-        None,
-        None,
-    )
-    .expect("load catalog with supportsReasoningEffort: false");
+    let loaded_chat =
+        load_live_model_from_yaml_strs(Some(catalog_config_yml), catalog_models_yml, None, None)
+            .expect("load catalog with supportsReasoningEffort: false");
     let cat_chat_cfg = loaded_chat.profile.to_chat_completions_config().unwrap();
     assert!(!cat_chat_cfg.compat.supports_reasoning_effort);
     let cat_encoded =

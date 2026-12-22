@@ -2,16 +2,14 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5, Scenarios 2 & 12).
 
-use crate::config::{
-    Clock, EpochProvider, LogicalCallIdAllocator, OpenAiResponsesConfig, StaticEpochProvider,
-    SystemClock, PROVIDER_MODULE_ID,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use crate::encode::{
-    encode_responses_request_with_options, ContributionResolver, EncodeOptions,
-    EncodedResponsesRequest,
-};
-use crate::error::OpenAiError;
-use crate::parse::{is_sse_response, parse_responses_body, parse_responses_stream, ParseContext};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -20,10 +18,20 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, EpochProvider, LogicalCallIdAllocator, OpenAiResponsesConfig, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedResponsesRequest,
+        encode_responses_request_with_options,
+    },
+    error::OpenAiError,
+    parse::{ParseContext, is_sse_response, parse_responses_body, parse_responses_stream},
+};
 
 /// OpenAI Responses API provider (OMS v2 Slot 1).
 ///
@@ -348,7 +356,8 @@ impl OpenAiResponsesProvider {
         }
         // Mark acknowledged continuation prefix boundary as a warm prefix boundary.
         if let Some(ref cont) = plan.continuation {
-            if !cont.acknowledged_input.is_empty() && cont.acknowledged_input.len() <= messages.len()
+            if !cont.acknowledged_input.is_empty()
+                && cont.acknowledged_input.len() <= messages.len()
             {
                 let is_prefix = cont
                     .acknowledged_input
@@ -454,11 +463,21 @@ impl OpenAiResponsesProvider {
         };
 
         if is_sse_response(&http_resp.headers, &http_resp.body) {
-            parse_responses_stream(&http_resp.body, &parse_ctx, &self.logical_call_ids, &event_tx)
-                .await
+            parse_responses_stream(
+                &http_resp.body,
+                &parse_ctx,
+                &self.logical_call_ids,
+                &event_tx,
+            )
+            .await
         } else {
-            parse_responses_body(&http_resp.body, &parse_ctx, &self.logical_call_ids, &event_tx)
-                .await
+            parse_responses_body(
+                &http_resp.body,
+                &parse_ctx,
+                &self.logical_call_ids,
+                &event_tx,
+            )
+            .await
         }
     }
 }

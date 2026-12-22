@@ -1,14 +1,18 @@
 //! Configuration, epoch fencing, clock abstraction, and checked `LogicalCallId`
 //! allocation for `oms-provider-openai` (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19).
 
-use crate::error::OpenAiError;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
     RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::OpenAiError;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-openai";

@@ -1,19 +1,25 @@
 //! OpenAI Responses SSE streaming parser, non-streaming JSON fallback parser,
 //! and RFC-0001 B4 malformed native correlation enforcement (Scenario 2).
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
-use crate::error::{MalformedCorrelationKind, OpenAiError};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
+
 use oms_contracts::{
     BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
-    LogicalCallId, ModuleId, ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderItemId,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    LogicalCallId, ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderItemId, ProviderTurnResult, ReplayAttachment,
+    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{MalformedCorrelationKind, OpenAiError},
+};
 
 /// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
 pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -732,7 +738,13 @@ fn ingest_output_item(
                         }
                         _ => {}
                     }
-                    if existing.raw_item_id.as_deref().unwrap_or("").trim().is_empty() {
+                    if existing
+                        .raw_item_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    {
                         if let Some(iid) = raw_item_id {
                             existing.raw_item_id = Some(iid);
                         }
@@ -1075,7 +1087,11 @@ async fn finalize_turn(
     let replay_attachments =
         build_replay_attachments(ctx, acc.response_id.as_deref(), &tool_calls)?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     // Build ephemeral Continuation handle when response_id is present.
@@ -1217,8 +1233,8 @@ pub fn build_replay_attachments(
             encoding_rev: ctx.compatibility_key.encoding_rev.clone(),
             correlations: Vec::new(),
         };
-        let bytes = serde_json::to_vec(&delta_payload)
-            .map_err(|e| OpenAiError::Json(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&delta_payload).map_err(|e| OpenAiError::Json(e.to_string()))?;
         let digest = ContentDigest::sha256_of(&bytes);
         let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
@@ -1242,8 +1258,8 @@ pub fn build_replay_attachments(
             encoding_rev: ctx.compatibility_key.encoding_rev.clone(),
             correlations,
         };
-        let bytes = serde_json::to_vec(&corr_payload)
-            .map_err(|e| OpenAiError::Json(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&corr_payload).map_err(|e| OpenAiError::Json(e.to_string()))?;
         let digest = ContentDigest::sha256_of(&bytes);
         let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 

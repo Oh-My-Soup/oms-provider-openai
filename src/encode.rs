@@ -9,16 +9,20 @@
 //! - Host-owned `function_call_output` items are emitted strictly in canonical call order
 //!   correlated by native [`ProviderCallId`].
 
-use crate::config::{OpenAiResponsesConfig, PROVIDER_MODULE_ID};
-use crate::error::{MalformedCorrelationKind, OpenAiError};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner,
     InjectionReceipt, LogicalCallId, MessageRole, PromptRegion, ProviderCallId,
     ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome,
     ToolResultBlock,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{OpenAiResponsesConfig, PROVIDER_MODULE_ID},
+    error::{MalformedCorrelationKind, OpenAiError},
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -212,11 +216,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -297,7 +306,11 @@ pub fn encode_responses_request_with_options(
     let continuation_decision = evaluate_continuation(config, plan, &compat_key, options);
 
     let (strategy, previous_response_id, delta_start) = match continuation_decision {
-        Ok((prev_id, start_idx)) => (RequestReplayStrategy::Continuation, Some(prev_id), start_idx),
+        Ok((prev_id, start_idx)) => (
+            RequestReplayStrategy::Continuation,
+            Some(prev_id),
+            start_idx,
+        ),
         Err(reason) => (
             RequestReplayStrategy::CanonicalFullHistoryFallback { reason },
             None,
@@ -322,7 +335,10 @@ pub fn encode_responses_request_with_options(
     );
 
     // Assemble top-level instructions from config override + SystemInstructions contributions.
-    let instructions = build_instructions(config.instructions_override.as_deref(), &system_contributions);
+    let instructions = build_instructions(
+        config.instructions_override.as_deref(),
+        &system_contributions,
+    );
 
     // Seed canonical tool-call ordering from the assistant message immediately preceding `delta_start`
     // (critical in Continuation Mode where that assistant message lives on the server under
@@ -361,7 +377,10 @@ pub fn encode_responses_request_with_options(
 
     // Build OpenAI Responses request body.
     let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(effective_model(config, plan).to_owned()));
+    body.insert(
+        "model".to_owned(),
+        Value::String(effective_model(config, plan).to_owned()),
+    );
     body.insert("stream".to_owned(), Value::Bool(config.stream));
     body.insert("input".to_owned(), Value::Array(input_items));
 
@@ -446,7 +465,8 @@ fn evaluate_continuation(
 
     // Check any provider-owned ReplayAttachment covering this exact prefix for compatibility.
     for att in &plan.replay_attachments {
-        if att.owner.as_str() == PROVIDER_MODULE_ID && att.covered_entries == cont.acknowledged_input
+        if att.owner.as_str() == PROVIDER_MODULE_ID
+            && att.covered_entries == cont.acknowledged_input
         {
             if &att.compatibility_key != compat_key {
                 return Err(FallbackReason::IncompatibleReplayAttachment);
@@ -505,11 +525,16 @@ fn collect_extra_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
@@ -557,7 +582,10 @@ fn collect_extra_contributions(
     (system_parts, developer_parts)
 }
 
-fn build_instructions(override_str: Option<&str>, system_contributions: &[String]) -> Option<String> {
+fn build_instructions(
+    override_str: Option<&str>,
+    system_contributions: &[String],
+) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     if let Some(s) = override_str.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(s);
