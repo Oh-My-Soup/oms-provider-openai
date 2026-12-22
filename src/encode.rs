@@ -503,6 +503,8 @@ pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
         "name": desc.tool_id,
         "description": desc.description,
         "parameters": desc.input_schema_json,
+        // Without this field the API makes every parameter required.
+        "strict": false,
     })
 }
 

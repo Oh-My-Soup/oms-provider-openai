@@ -370,7 +370,8 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
                 "required": ["path"]
-            }
+            },
+            "strict": false
         }])
     );
 }
