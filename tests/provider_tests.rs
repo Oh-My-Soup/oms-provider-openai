@@ -1247,18 +1247,7 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         } if code == "rate_limit_exceeded"
     ));
 
-    // 6E: Checked non-wrapping LogicalCallIdAllocator rejects overflow at u64::MAX.
-    let overflow_alloc = LogicalCallIdAllocator::new(LogicalCallId::new(u64::MAX));
-    assert_eq!(
-        overflow_alloc.allocate().unwrap(),
-        LogicalCallId::new(u64::MAX)
-    );
-    assert!(matches!(
-        overflow_alloc.allocate(),
-        Err(OpenAiError::IdOverflow(_))
-    ));
-
-    // 6F: Embedded InjectionReceipt in CanonicalMessage is never duplicated when also
+    // 6E: Embedded InjectionReceipt in CanonicalMessage is never duplicated when also
     //     listed in plan.rendered_contributions.
     let dup_blob = BlobRef::new("blob:sha256:embedded-mem").unwrap();
     let dup_receipt = InjectionReceipt {
@@ -1316,7 +1305,7 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         "embedded InjectionReceipt must appear exactly once"
     );
 
-    // 6G: HTTP non-2xx error from broker returns structured OpenAiError::HttpStatus.
+    // 6F: HTTP non-2xx error from broker returns structured OpenAiError::HttpStatus.
     let err_broker = Arc::new(MockHttpBroker::new(vec![Ok(HttpBrokerResponse {
         status: 429,
         headers: BTreeMap::new(),
@@ -1345,7 +1334,7 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         } if code == "rate_limit_exceeded"
     ));
 
-    // 6H: SameOriginOnly redirect policy is also accepted by config validation.
+    // 6G: SameOriginOnly redirect policy is also accepted by config validation.
     let same_origin_cfg = default_config().with_redirect_policy(RedirectPolicy::SameOriginOnly);
     assert!(same_origin_cfg.validate().is_ok());
 }

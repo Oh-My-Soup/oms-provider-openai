@@ -1,0 +1,555 @@
+//! Request encoding for `/v1/chat/completions`.
+
+use std::collections::{HashMap, HashSet};
+
+use oms_contracts::{
+    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
+    ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor,
+    ToolResultBlock,
+};
+use oms_provider_support::{
+    MissingNativeCallId, collect_contributions, compute_projection_digest, encode_tool_outcome,
+    extract_host_call_order, join_instructions, order_tool_results, scrub_error_label,
+    strip_leading_think_tags,
+};
+use serde_json::{Map, Value, json};
+
+use super::config::{ChatCompletionsCompat, OpenAiChatCompletionsConfig};
+use crate::{
+    encode::EncodeOptions,
+    error::{MalformedCorrelationKind, OpenAiError},
+};
+
+/// Output of [`encode_chat_completions_request`] / [`encode_chat_completions_request_with_options`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedChatCompletionsRequest {
+    /// Serialized `/v1/chat/completions` JSON request body.
+    pub body: Value,
+    /// Projection digest covering all canonical messages in `plan.messages`.
+    pub next_projection_digest: ContentDigest,
+    /// Ordered canonical entry IDs covered by `plan.messages`.
+    pub covered_entries: Vec<u64>,
+    /// Compatibility key scoping this projection.
+    pub compatibility_key: ReplayCompatibilityKey,
+}
+
+/// Resolve the effective model name for a Chat Completions request (`plan.model` falls back to `config.model`).
+pub fn effective_chat_model<'a>(
+    config: &'a OpenAiChatCompletionsConfig,
+    plan: &'a ProviderRequestPlan,
+) -> &'a str {
+    let plan_model = plan.model.trim();
+    if plan_model.is_empty() {
+        config.model.trim()
+    } else {
+        plan_model
+    }
+}
+
+/// Map a canonical [`ToolDescriptor`] to an `OpenAI` Chat Completions function tool definition:
+/// `{ "type": "function", "function": { "name", "description", "parameters" } }`.
+pub fn encode_chat_tool_descriptor(desc: &ToolDescriptor) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": desc.tool_id,
+            "description": desc.description,
+            "parameters": desc.input_schema_json,
+        }
+    })
+}
+
+/// Deterministically compute the projection digest for `covered_entries` under
+/// [`OpenAiChatCompletionsConfig`].
+pub fn compute_chat_projection_digest(
+    config: &OpenAiChatCompletionsConfig,
+    plan: &ProviderRequestPlan,
+    covered_entries: &[u64],
+) -> ContentDigest {
+    compute_projection_digest(
+        plan,
+        covered_entries,
+        &config.compatibility_key(),
+        [
+            ("model", json!(effective_chat_model(config, plan))),
+            ("instructions_override", json!(config.instructions_override)),
+            ("compat", json!(config.compat)),
+        ],
+    )
+}
+
+/// Encode a frozen [`ProviderRequestPlan`] into an `OpenAI` Chat Completions JSON request.
+pub fn encode_chat_completions_request(
+    config: &OpenAiChatCompletionsConfig,
+    plan: &ProviderRequestPlan,
+    now_unix_ms: u64,
+) -> Result<EncodedChatCompletionsRequest, OpenAiError> {
+    encode_chat_completions_request_with_options(config, plan, &EncodeOptions::new(now_unix_ms))
+}
+
+/// Encode a frozen [`ProviderRequestPlan`] into an `OpenAI` Chat Completions JSON request
+/// with explicit encoding options (optional contribution resolver).
+pub fn encode_chat_completions_request_with_options(
+    config: &OpenAiChatCompletionsConfig,
+    plan: &ProviderRequestPlan,
+    options: &EncodeOptions<'_>,
+) -> Result<EncodedChatCompletionsRequest, OpenAiError> {
+    config.validate()?;
+
+    let compat_key = config.compatibility_key();
+    let covered_entries: Vec<u64> = plan
+        .messages
+        .iter()
+        .map(|message| message.entry_id)
+        .collect();
+    let next_projection_digest = compute_chat_projection_digest(config, plan, &covered_entries);
+
+    // Build global lookup of host-owned LogicalCallId -> ProviderCallId across canonical history.
+    let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
+    for msg in &plan.messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolCall(spec) = block {
+                if spec.execution_owner == ExecutionOwner::Host {
+                    if let Some(ref native_id) = spec.provider_call_id {
+                        call_id_by_logical.insert(spec.logical_call_id, native_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect embedded injection IDs so frozen contributions are never duplicated.
+    let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
+    for msg in &plan.messages {
+        for receipt in &msg.injection_receipts {
+            embedded_injection_ids.insert(receipt.injection_id.as_str());
+        }
+    }
+
+    let (system_contributions, developer_contributions) = collect_contributions(
+        plan,
+        &embedded_injection_ids,
+        options.contribution_resolver,
+        false,
+    );
+
+    let dev_or_sys_role = if config.compat.supports_developer_role {
+        "developer"
+    } else {
+        "system"
+    };
+
+    let mut wire_messages: Vec<Value> = Vec::new();
+
+    // Prepend instructions_override + SystemInstructions contributions.
+    if let Some(instr) = join_instructions(
+        config.instructions_override.as_deref(),
+        &system_contributions,
+    ) {
+        wire_messages.push(json!({
+            "role": dev_or_sys_role,
+            "content": instr,
+        }));
+    }
+
+    // Prepend non-embedded developer/memory prompt contributions.
+    for contribution_text in developer_contributions {
+        if !contribution_text.is_empty() {
+            wire_messages.push(json!({
+                "role": dev_or_sys_role,
+                "content": contribution_text,
+            }));
+        }
+    }
+
+    // Encode full canonical transcript.
+    encode_chat_message_slice(
+        &plan.messages,
+        &config.compat,
+        &call_id_by_logical,
+        &mut wire_messages,
+    )?;
+
+    let mut body = Map::new();
+    body.insert(
+        "model".to_owned(),
+        Value::String(effective_chat_model(config, plan).to_owned()),
+    );
+    body.insert("messages".to_owned(), Value::Array(wire_messages));
+    body.insert("stream".to_owned(), Value::Bool(config.stream));
+
+    if config.stream && config.include_stream_usage {
+        body.insert(
+            "stream_options".to_owned(),
+            json!({ "include_usage": true }),
+        );
+    }
+
+    if let Some(max_tokens) = config.max_output_tokens {
+        body.insert(
+            config.compat.max_tokens_field.as_str().to_owned(),
+            json!(max_tokens),
+        );
+    }
+
+    if config.compat.supports_store {
+        if let Some(store) = config.store_completions {
+            body.insert("store".to_owned(), Value::Bool(store));
+        }
+    }
+
+    encode_reasoning_compat_fields(config, &mut body);
+
+    if !plan.tools.is_empty() {
+        let encoded_tools: Vec<Value> =
+            plan.tools.iter().map(encode_chat_tool_descriptor).collect();
+        body.insert("tools".to_owned(), Value::Array(encoded_tools));
+    }
+
+    Ok(EncodedChatCompletionsRequest {
+        body: Value::Object(body),
+        next_projection_digest,
+        covered_entries,
+        compatibility_key: compat_key,
+    })
+}
+
+fn encode_reasoning_compat_fields(
+    config: &OpenAiChatCompletionsConfig,
+    body: &mut Map<String, Value>,
+) {
+    let compat = &config.compat;
+    let raw_effort = config
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let is_disabled = raw_effort.is_some_and(|effort| {
+        matches!(
+            effort.to_ascii_lowercase().as_str(),
+            "none" | "off" | "disabled"
+        )
+    });
+
+    match compat.thinking_format.as_deref() {
+        Some("qwen-chat-template" | "chat-template") => {
+            let mut kwargs = Map::new();
+            if compat.qwen_preserve_thinking {
+                kwargs.insert("preserve_thinking".to_owned(), Value::Bool(true));
+            }
+            if is_disabled {
+                kwargs.insert("enable_thinking".to_owned(), Value::Bool(false));
+            } else if raw_effort.is_some()
+                || compat.supports_reasoning_effort
+                || compat.include_reasoning_effort
+            {
+                kwargs.insert("enable_thinking".to_owned(), Value::Bool(true));
+                if compat.qwen_template_reasoning_effort
+                    && (compat.include_reasoning_effort
+                        || compat.supports_reasoning_effort
+                        || raw_effort.is_some())
+                {
+                    if let Some(eff) = raw_effort {
+                        kwargs.insert("reasoning_effort".to_owned(), Value::String(eff.to_owned()));
+                    }
+                }
+            }
+            if !kwargs.is_empty() {
+                body.insert("chat_template_kwargs".to_owned(), Value::Object(kwargs));
+            }
+        }
+        Some("qwen") => {
+            if compat.qwen_preserve_thinking {
+                body.insert("preserve_thinking".to_owned(), Value::Bool(true));
+            }
+            if is_disabled {
+                body.insert("enable_thinking".to_owned(), Value::Bool(false));
+            } else if raw_effort.is_some()
+                || compat.supports_reasoning_effort
+                || compat.include_reasoning_effort
+            {
+                body.insert("enable_thinking".to_owned(), Value::Bool(true));
+                if compat.qwen_template_reasoning_effort {
+                    if let Some(eff) = raw_effort {
+                        body.insert("reasoning_effort".to_owned(), Value::String(eff.to_owned()));
+                        let mut kwargs = Map::new();
+                        if compat.qwen_preserve_thinking {
+                            kwargs.insert("preserve_thinking".to_owned(), Value::Bool(true));
+                        }
+                        kwargs.insert("reasoning_effort".to_owned(), Value::String(eff.to_owned()));
+                        body.insert("chat_template_kwargs".to_owned(), Value::Object(kwargs));
+                    }
+                }
+            }
+        }
+        _ => {
+            if (compat.include_reasoning_effort || compat.supports_reasoning_effort) && !is_disabled
+            {
+                if let Some(eff) = raw_effort {
+                    let normalized = normalize_openai_reasoning_effort(eff);
+                    body.insert(
+                        "reasoning_effort".to_owned(),
+                        Value::String(normalized.to_owned()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn normalize_openai_reasoning_effort(effort: &str) -> &'static str {
+    match effort.to_ascii_lowercase().as_str() {
+        "minimal" | "low" => "low",
+        "high" | "xhigh" | "max" => "high",
+        _ => "medium",
+    }
+}
+
+fn encode_chat_message_slice(
+    messages: &[CanonicalMessage],
+    compat: &ChatCompletionsCompat,
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    out_messages: &mut Vec<Value>,
+) -> Result<(), OpenAiError> {
+    let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
+    let mut idx = 0;
+
+    while let Some(msg) = messages.get(idx) {
+        match msg.role {
+            MessageRole::System | MessageRole::Developer | MessageRole::User => {
+                #[expect(
+                    clippy::unreachable,
+                    reason = "the enclosing match arm admits only the three roles listed here"
+                )]
+                let role_str = match msg.role {
+                    MessageRole::System => "system",
+                    MessageRole::Developer => {
+                        if compat.supports_developer_role {
+                            "developer"
+                        } else {
+                            "system"
+                        }
+                    }
+                    MessageRole::User => "user",
+                    _ => unreachable!(),
+                };
+
+                let mut text_segments: Vec<String> = Vec::new();
+                let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
+
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            text_segments.push(text.clone());
+                        }
+                        ContentBlock::ImageRef {
+                            blob_ref,
+                            media_type,
+                        } => {
+                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                        }
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
+                            text_segments
+                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            text_segments.push(format!("[redacted: {reason}]"));
+                        }
+                        ContentBlock::ToolResult(result) => {
+                            inline_tool_results.push(result);
+                        }
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ToolCall(_) => {}
+                    }
+                }
+
+                if !text_segments.is_empty() || inline_tool_results.is_empty() {
+                    out_messages.push(json!({
+                        "role": role_str,
+                        "content": text_segments.join("\n"),
+                    }));
+                }
+
+                if !inline_tool_results.is_empty() {
+                    emit_ordered_chat_tool_results(
+                        &inline_tool_results,
+                        call_id_by_logical,
+                        &expected_call_order,
+                        out_messages,
+                    )?;
+                }
+                idx += 1;
+            }
+
+            MessageRole::Assistant => {
+                expected_call_order = extract_host_call_order(msg);
+                let mut text_segments: Vec<String> = Vec::new();
+                let mut reasoning_segments: Vec<String> = Vec::new();
+                let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
+
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            let cleaned = if compat.strip_thinking_history {
+                                strip_leading_think_tags(text)
+                            } else {
+                                text.clone()
+                            };
+                            if !cleaned.is_empty() {
+                                text_segments.push(cleaned);
+                            }
+                        }
+                        ContentBlock::Reasoning { text, signature } => {
+                            // Never downgrade encrypted/signed payloads to plain text.
+                            // When strip_thinking_history is false, preserve unsigned plaintext
+                            // reasoning under `reasoning_content`.
+                            if !compat.strip_thinking_history
+                                && signature.is_none()
+                                && !text.is_empty()
+                            {
+                                reasoning_segments.push(text.clone());
+                            }
+                        }
+                        ContentBlock::ToolCall(spec) => {
+                            if spec.execution_owner == ExecutionOwner::Host {
+                                function_calls.push(spec);
+                            }
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            text_segments.push(format!("[redacted: {reason}]"));
+                        }
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
+                            text_segments
+                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                        }
+                        ContentBlock::Text { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
+                    }
+                }
+
+                let mut encoded_tool_calls: Vec<Value> = Vec::with_capacity(function_calls.len());
+                for spec in function_calls {
+                    let native_call_id = spec
+                        .provider_call_id
+                        .as_ref()
+                        .map(|id| id.as_str().trim())
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| OpenAiError::MalformedNativeCorrelation {
+                            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+                            logical_call_ids: vec![spec.logical_call_id],
+                            native_call_id: None,
+                            detail: format!(
+                                "cannot replay host tool call `{}` ({}) without native ProviderCallId",
+                                scrub_error_label(&spec.tool_name),
+                                spec.logical_call_id
+                            ),
+                        })?;
+
+                    let arguments_str = serde_json::to_string(&spec.arguments_json)
+                        .map_err(|error| OpenAiError::Json(error.to_string()))?;
+
+                    encoded_tool_calls.push(json!({
+                        "id": native_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": spec.tool_name,
+                            "arguments": arguments_str,
+                        }
+                    }));
+                }
+
+                let joined_text = text_segments.join("\n");
+                if !joined_text.is_empty()
+                    || !encoded_tool_calls.is_empty()
+                    || !reasoning_segments.is_empty()
+                {
+                    let mut asst_obj = Map::new();
+                    asst_obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                    if joined_text.is_empty() && !encoded_tool_calls.is_empty() {
+                        asst_obj.insert("content".to_owned(), Value::Null);
+                    } else {
+                        asst_obj.insert("content".to_owned(), Value::String(joined_text));
+                    }
+                    if !reasoning_segments.is_empty() {
+                        asst_obj.insert(
+                            "reasoning_content".to_owned(),
+                            Value::String(reasoning_segments.join("\n")),
+                        );
+                    }
+                    if !encoded_tool_calls.is_empty() {
+                        asst_obj.insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
+                    }
+                    out_messages.push(Value::Object(asst_obj));
+                }
+
+                idx += 1;
+            }
+
+            MessageRole::Tool => {
+                let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
+                while let Some(tool_msg) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
+                        if let ContentBlock::ToolResult(result) = block {
+                            grouped_results.push(result);
+                        }
+                    }
+                    idx += 1;
+                }
+                emit_ordered_chat_tool_results(
+                    &grouped_results,
+                    call_id_by_logical,
+                    &expected_call_order,
+                    out_messages,
+                )?;
+                expected_call_order.clear();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_ordered_chat_tool_results(
+    results: &[&ToolResultBlock],
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
+    out_messages: &mut Vec<Value>,
+) -> Result<(), OpenAiError> {
+    let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
+        |MissingNativeCallId { result }| OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+            logical_call_ids: vec![result.logical_call_id],
+            native_call_id: None,
+            detail: format!(
+                "cannot encode tool message for `{}` ({}) without native ProviderCallId",
+                scrub_error_label(&result.tool_name),
+                result.logical_call_id
+            ),
+        },
+    )?;
+
+    for (native_id, result) in ordered {
+        out_messages.push(json!({
+            "role": "tool",
+            "tool_call_id": native_id,
+            "content": encode_tool_outcome(&result.outcome),
+        }));
+    }
+
+    Ok(())
+}

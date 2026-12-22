@@ -19,26 +19,26 @@
 
 #![forbid(unsafe_code)]
 
+pub mod any_provider;
 pub mod completions;
 pub mod config;
 pub mod encode;
+pub mod endpoint;
 pub mod error;
-pub mod oms_catalog;
 pub mod parse;
 pub mod provider;
-mod scrub;
 
+pub use any_provider::AnyOpenAiProvider;
 pub use completions::{
-    AnyOpenAiProvider, ChatCompletionsCompat, ChatCompletionsReplayPayload, CompatOptions,
-    DEFAULT_CHAT_COMPAT_CLASS, DEFAULT_CHAT_ENCODING_REV, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
+    ChatCompletionsCompat, ChatCompletionsReplayPayload, CompatOptions, DEFAULT_CHAT_COMPAT_CLASS,
+    DEFAULT_CHAT_ENCODING_REV, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
     EncodedChatCompletionsRequest, MaxTokensField, OPENAI_CHAT_COMPLETIONS_API_FAMILY,
-    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, ThinkSplitChunk,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, ThinkSplitChunk,
     ThinkTagStreamSplitter, ThinkingCallback, compute_chat_projection_digest, effective_chat_model,
     encode_chat_completions_request, encode_chat_completions_request_with_options,
     encode_chat_tool_descriptor, parse_chat_completions_body,
     parse_chat_completions_body_with_callback, parse_chat_completions_stream,
-    parse_chat_completions_stream_with_callback, resolve_chat_completions_endpoint,
-    resolve_responses_endpoint, strip_leading_think_tags,
+    parse_chat_completions_stream_with_callback, strip_leading_think_tags,
 };
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_COMPAT_CLASS,
@@ -53,14 +53,8 @@ pub use encode::{
     effective_model, encode_responses_request, encode_responses_request_with_options,
     encode_tool_descriptor, encode_tool_outcome, normalize_responses_reasoning_effort,
 };
+pub use endpoint::{OpenAiApiKind, resolve_chat_completions_endpoint, resolve_responses_endpoint};
 pub use error::{MalformedCorrelationKind, OpenAiError};
-pub use oms_catalog::{
-    DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS,
-    DEFAULT_ENV_MODEL_SPEC, DEFAULT_ENV_OPENAI_BASE_URL, LoadedLiveModelProfile,
-    ResolvedLiveModelProfile, default_oms_agent_dir, load_default_oms_live_model,
-    load_live_model_from_agent_dir, load_live_model_from_agent_dir_with_env,
-    load_live_model_from_files, load_live_model_from_yaml_strs, parse_yaml_to_json,
-};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{

@@ -1,25 +1,21 @@
-//! Comprehensive live-socket, B4/B5 security, `compat` dialect, `<think>` splitter,
-//! `~/.oms/agent/{config.yml, models.yml}` catalog loader, and unified [`AnyOpenAiProvider`]
-//! integration tests for `oms-provider-openai`.
+//! Comprehensive brokered turn, B4 security, `compat` dialect, `<think>` splitter, and unified
+//! [`AnyOpenAiProvider`] integration tests for `oms-provider-openai`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
 };
 
+use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ConnectionEpoch,
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, MountMode,
-    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SchedulingClass,
-    SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput,
-    ToolResultBlock, TurnId,
+    ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
+    LogicalCallId, MessageRole, MountMode, PromptCacheRoutingKey, ProviderAccountAffinity,
+    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RunId,
+    SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome,
+    ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, LogicalCallIdAllocator, MAX_SSE_BODY_BYTES,
@@ -27,116 +23,92 @@ use oms_provider_openai::{
     OPENAI_CHAT_COMPLETIONS_API_FAMILY, OpenAiApiKind, OpenAiChatCompletionsConfig,
     OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
     PROVIDER_MODULE_ID, ParseContext, ThinkTagStreamSplitter, encode_chat_completions_request,
-    encode_responses_request, load_live_model_from_agent_dir,
-    load_live_model_from_agent_dir_with_env, load_live_model_from_yaml_strs,
-    parse_chat_completions_body, parse_chat_completions_stream, parse_yaml_to_json,
-    resolve_chat_completions_endpoint,
+    parse_chat_completions_body, parse_chat_completions_stream, resolve_chat_completions_endpoint,
 };
-use oms_security_runtime::{
-    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
-    StreamingLiteralRedactor, canonical_origin,
-};
+use oms_sdk::{HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-};
-use url::Url;
+use tokio::sync::mpsc;
 
 // ============================================================================
-// Pure-Tokio Local HTTP/1.1 Mock Server Utilities
+// Test Credential Broker
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct CapturedHttpRequest {
-    request_line: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+/// Broker that holds one secret for one endpoint and answers with queued responses.
+///
+/// It records each request as the endpoint would receive it, with the credential injected.
+struct TestHttpBroker {
+    endpoint_url: String,
+    secret_handle: SecretHandleId,
+    secret_literal: String,
+    sent_requests: Mutex<Vec<HttpBrokerRequest>>,
+    queued_responses: Mutex<VecDeque<HttpBrokerResponse>>,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
-    let mut buf = Vec::with_capacity(4096);
-    let header_end = loop {
-        let mut tmp = [0u8; 1024];
-        let n = stream.read(&mut tmp).await.expect("read HTTP request");
-        if n == 0 {
-            break buf.len();
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-
-    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let mut lines = header_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("").to_owned();
-    let mut headers = BTreeMap::new();
-    let mut content_length = 0usize;
-
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let key = name.trim().to_ascii_lowercase();
-            let val = value.trim().to_owned();
-            if key == "content-length" {
-                content_length = val.parse::<usize>().unwrap_or(0);
-            }
-            headers.insert(key, val);
-        }
-    }
-
-    let already_read_body = buf.len().saturating_sub(header_end);
-    let mut body = buf[header_end..].to_vec();
-    if content_length > already_read_body {
-        let remaining = content_length - already_read_body;
-        let mut rest = vec![0u8; remaining];
-        stream
-            .read_exact(&mut rest)
-            .await
-            .expect("read HTTP request body");
-        body.extend_from_slice(&rest);
-    }
-
-    CapturedHttpRequest {
-        request_line,
-        headers,
-        body,
+impl TestHttpBroker {
+    fn sent(&self) -> Vec<HttpBrokerRequest> {
+        self.sent_requests.lock().unwrap().clone()
     }
 }
 
-fn build_scoped_broker_for_url(
+#[async_trait]
+impl HttpCredentialBroker for TestHttpBroker {
+    async fn execute_http(
+        &self,
+        mut req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        if req.url != self.endpoint_url || req.secret_handle.as_ref() != Some(&self.secret_handle) {
+            return Err(SdkError::CapabilityDenied(
+                "the secret is not registered for this endpoint".to_owned(),
+            ));
+        }
+        let header = req.credential_header.clone().expect("credential header");
+        let prefix = req.credential_prefix.as_deref().unwrap_or_default();
+        let credential = format!("{prefix}{}", self.secret_literal);
+        assert_eq!(
+            req.headers.insert(header, credential),
+            None,
+            "the provider must not set the credential header"
+        );
+        self.sent_requests.lock().unwrap().push(req);
+        Ok(self
+            .queued_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("TestHttpBroker ran out of queued responses"))
+    }
+}
+
+fn build_test_broker(
     endpoint_url: &str,
     handle_name: &str,
     secret_literal: &str,
-) -> (SecretHandleId, Arc<ScopedHttpCredentialBroker>) {
-    let parsed = Url::parse(endpoint_url).expect("valid URL");
-    let origin = canonical_origin(&parsed).expect("canonical origin");
+    responses: Vec<HttpBrokerResponse>,
+) -> (SecretHandleId, Arc<TestHttpBroker>) {
     let handle = SecretHandleId::new(handle_name).expect("valid handle");
-
-    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
-        handle_name,
-        secret_literal.as_bytes().to_vec(),
-        b"[REDACTED]".to_vec(),
-    )])
-    .expect("redactor");
-
-    let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
-        .expect("broker")
-        .with_redactor(redactor);
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                handle.clone(),
-                secret_literal,
-                vec![origin],
-                vec![parsed.path().to_owned()],
-            )
-            .expect("secret entry"),
-        )
-        .expect("register secret");
-
+    let broker = TestHttpBroker {
+        endpoint_url: endpoint_url.to_owned(),
+        secret_handle: handle.clone(),
+        secret_literal: secret_literal.to_owned(),
+        sent_requests: Mutex::new(Vec::new()),
+        queued_responses: Mutex::new(responses.into()),
+    };
     (handle, Arc::new(broker))
+}
+
+fn http_response(
+    endpoint_url: &str,
+    status: u16,
+    content_type: &str,
+    body: impl Into<Vec<u8>>,
+) -> HttpBrokerResponse {
+    HttpBrokerResponse {
+        status,
+        headers: BTreeMap::from([("content-type".to_owned(), content_type.to_owned())]),
+        body: body.into(),
+        final_url: endpoint_url.to_owned(),
+        redirect_count: 0,
+    }
 }
 
 fn sample_read_file_tool() -> ToolDescriptor {
@@ -228,18 +200,13 @@ async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEven
 }
 
 // ============================================================================
-// TEST 1: Live Local Tokio HTTP SSE Server + `reasoning_content` + Split `<think>`
+// TEST 1: Brokered SSE Turn + `reasoning_content` + Split `<think>`
 // ============================================================================
 
 #[tokio::test]
-async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}/v1");
-    let expected_endpoint = format!("http://{addr}/v1/chat/completions");
-
-    let captured_req = Arc::new(Mutex::new(None));
-    let captured_req_srv = Arc::clone(&captured_req);
+async fn test_1_sse_turn_reasoning_content_and_split_think_tags() {
+    let base_url = "http://127.0.0.1:8000/v1";
+    let expected_endpoint = "http://127.0.0.1:8000/v1/chat/completions";
 
     // Construct SSE frames where:
     // - Frame 1 & 2 carry `reasoning_content` and `reasoning`
@@ -276,32 +243,21 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
     }
     raw_sse.push_str("data: [DONE]\n\n");
 
-    let server_task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let req = read_http_request(&mut socket).await;
-        *captured_req_srv.lock().unwrap() = Some(req);
-
-        let headers = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream\r\n",
-            "Cache-Control: no-cache\r\n",
-            "Connection: close\r\n\r\n"
-        );
-        socket.write_all(headers.as_bytes()).await.unwrap();
-        // Fragment TCP writes into tiny 3-byte chunks to exercise transport + SSE framing!
-        for tcp_chunk in raw_sse.as_bytes().chunks(3) {
-            socket.write_all(tcp_chunk).await.unwrap();
-            socket.flush().await.unwrap();
-        }
-        let _ = socket.shutdown().await;
-    });
-
     let test_secret = "sk-synthetic-test1-bearer-token-445566";
-    let (secret_handle, broker) =
-        build_scoped_broker_for_url(&expected_endpoint, "test1-handle", test_secret);
+    let (secret_handle, broker) = build_test_broker(
+        expected_endpoint,
+        "test1-handle",
+        test_secret,
+        vec![http_response(
+            expected_endpoint,
+            200,
+            "text/event-stream",
+            raw_sse,
+        )],
+    );
 
     let cfg = OpenAiChatCompletionsConfig::new(
-        &base_url,
+        base_url,
         "qwen3-32b-fp8",
         ProviderAccountAffinity::new("acct-local-vllm").unwrap(),
         secret_handle,
@@ -311,7 +267,7 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
     let callback_thinking = Arc::new(Mutex::new(String::new()));
     let cb_clone = Arc::clone(&callback_thinking);
 
-    let provider = OpenAiChatCompletionsProvider::new(cfg, broker)
+    let provider = OpenAiChatCompletionsProvider::new(cfg, Arc::clone(&broker) as _)
         .unwrap()
         .with_thinking_callback(Arc::new(move |delta: &str| {
             cb_clone.lock().unwrap().push_str(delta);
@@ -335,19 +291,13 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
     let (tx, rx) = mpsc::channel(64);
     let result = provider.stream_turn_typed(plan, tx).await.unwrap();
     let events = drain_events(rx).await;
-    server_task.await.unwrap();
 
-    // Verify broker injected `Authorization: Bearer <secret>` at the transport boundary.
-    let seen_req = captured_req
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("captured HTTP req");
-    assert!(
-        seen_req
-            .request_line
-            .starts_with("POST /v1/chat/completions ")
-    );
+    // Verify the request lets the broker inject `Authorization: Bearer <secret>`.
+    let sent_requests = broker.sent();
+    assert_eq!(sent_requests.len(), 1);
+    let seen_req = &sent_requests[0];
+    assert_eq!(seen_req.method, "POST");
+    assert_eq!(seen_req.url, expected_endpoint);
     assert_eq!(
         seen_req.headers.get("authorization").map(String::as_str),
         Some("Bearer sk-synthetic-test1-bearer-token-445566")
@@ -437,12 +387,7 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
 
 #[tokio::test]
 async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let endpoint = format!("http://{addr}/v1/chat/completions");
-
-    let captured_requests: Arc<Mutex<Vec<CapturedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_srv = Arc::clone(&captured_requests);
+    let endpoint = "http://127.0.0.1:8000/v1/chat/completions";
 
     // 6 SSE chunks interleaving index 0 (`read_file`) and index 1 (`list_dir`) + usage + [DONE].
     let turn1_chunks: Vec<Value> = vec![
@@ -471,35 +416,24 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
     let turn2_sse = concat!(
         "data: {\"id\":\"chatcmpl-tc-2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Both workspace tools succeeded.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":260,\"completion_tokens\":9,\"total_tokens\":269}}\n\n",
         "data: [DONE]\n\n"
-    )
-    .to_owned();
+    );
 
-    let server_task = tokio::spawn(async move {
-        for resp_body in [turn1_sse, turn2_sse] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let req = read_http_request(&mut socket).await;
-            captured_srv.lock().unwrap().push(req);
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{resp_body}"
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
-            let _ = socket.shutdown().await;
-        }
-    });
-
-    let (secret_handle, broker) = build_scoped_broker_for_url(
-        &endpoint,
+    let (secret_handle, broker) = build_test_broker(
+        endpoint,
         "test2-handle",
         "sk-synthetic-test2-secret-778899",
+        vec![
+            http_response(endpoint, 200, "text/event-stream", turn1_sse),
+            http_response(endpoint, 200, "text/event-stream", turn2_sse),
+        ],
     );
     let cfg = OpenAiChatCompletionsConfig::new(
-        &endpoint,
+        endpoint,
         "qwen3-32b-fp8",
         ProviderAccountAffinity::new("acct-rain").unwrap(),
         secret_handle,
     );
-    let provider = OpenAiChatCompletionsProvider::new(cfg, broker).unwrap();
+    let provider = OpenAiChatCompletionsProvider::new(cfg, Arc::clone(&broker) as _).unwrap();
 
     let tools = vec![sample_read_file_tool(), sample_list_dir_tool()];
     let user_msg = mk_msg(
@@ -597,7 +531,6 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
     );
     let (tx2, _rx2) = mpsc::channel(32);
     let res2 = provider.stream_turn_typed(plan2, tx2).await.unwrap();
-    server_task.await.unwrap();
 
     assert_eq!(res2.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(
@@ -607,7 +540,7 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
         }]
     );
 
-    let reqs = captured_requests.lock().unwrap();
+    let reqs = broker.sent();
     assert_eq!(reqs.len(), 2);
 
     // Inspect Turn 1 encoded `tools` format
@@ -669,9 +602,7 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
 
 #[tokio::test]
 async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejected_fail_closed() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let endpoint = format!("http://{addr}/v1/chat/completions");
+    let endpoint = "http://127.0.0.1:8000/v1/chat/completions";
 
     // 3A: Duplicate native `tool_calls[].id` across index 0 and index 1
     let dup_sse = concat!(
@@ -691,25 +622,16 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
         "data: [DONE]\n\n"
     );
 
-    let server_task = tokio::spawn(async move {
-        for body in [dup_sse, missing_id_sse, bad_json_sse] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _ = read_http_request(&mut socket).await;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
-            let _ = socket.shutdown().await;
-        }
-    });
-
-    let (secret_handle, broker) = build_scoped_broker_for_url(
-        &endpoint,
+    let (secret_handle, broker) = build_test_broker(
+        endpoint,
         "test3-handle",
         "sk-synthetic-test3-secret-112233",
+        [dup_sse, missing_id_sse, bad_json_sse]
+            .map(|body| http_response(endpoint, 200, "text/event-stream", body))
+            .into(),
     );
     let cfg = OpenAiChatCompletionsConfig::new(
-        &endpoint,
+        endpoint,
         "qwen3-32b-fp8",
         ProviderAccountAffinity::new("acct-b4").unwrap(),
         secret_handle,
@@ -791,115 +713,6 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
         event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
-
-    server_task.await.unwrap();
-}
-
-// ============================================================================
-// TEST 4 (B5): Cross-Origin HTTP 302 Redirect Rejected Fail-Closed Without Credential Leak
-// ============================================================================
-
-#[tokio::test]
-async fn test_4_b5_cross_origin_http_302_redirect_rejected_fail_closed_by_broker() {
-    let canary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let canary_addr = canary_listener.local_addr().unwrap();
-    let canary_hits = Arc::new(AtomicUsize::new(0));
-    let canary_hits_srv = Arc::clone(&canary_hits);
-
-    let _canary_task = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = canary_listener.accept().await {
-            canary_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let _ = sock.shutdown().await;
-        }
-    });
-
-    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin_listener.local_addr().unwrap();
-    let origin_endpoint = format!("http://{origin_addr}/v1/chat/completions");
-    let cross_origin_target = format!("http://{canary_addr}/v1/chat/completions");
-
-    let origin_task = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (mut socket, _) = origin_listener.accept().await.unwrap();
-            let _ = read_http_request(&mut socket).await;
-            let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: {cross_origin_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
-            let _ = socket.shutdown().await;
-        }
-    });
-
-    let secret_value = "sk-synthetic-b5-top-secret-never-exfiltrate-999111";
-    let (secret_handle, broker) =
-        build_scoped_broker_for_url(&origin_endpoint, "test4-b5-handle", secret_value);
-
-    let plan = mk_plan(
-        1,
-        "qwen3-32b-fp8",
-        vec![mk_msg(
-            1,
-            None,
-            1,
-            MessageRole::User,
-            vec![ContentBlock::Text {
-                text: "Ping".to_owned(),
-            }],
-        )],
-        Vec::new(),
-    );
-
-    // 4A: Default `RedirectPolicy::DenyAll` rejects 302 immediately
-    let cfg_deny = OpenAiChatCompletionsConfig::new(
-        &origin_endpoint,
-        "qwen3-32b-fp8",
-        ProviderAccountAffinity::new("acct-b5").unwrap(),
-        secret_handle.clone(),
-    );
-    assert_eq!(cfg_deny.redirect_policy, RedirectPolicy::DenyAll);
-    let provider_deny =
-        OpenAiChatCompletionsProvider::new(cfg_deny, Arc::clone(&broker) as _).unwrap();
-    let (tx1, _rx1) = mpsc::channel(16);
-    let err1 = provider_deny
-        .stream_turn_typed(plan.clone(), tx1)
-        .await
-        .expect_err("302 redirect MUST be denied by RedirectPolicy::DenyAll");
-    assert!(
-        err1.to_string().contains("RedirectPolicy::DenyAll"),
-        "unexpected error: {err1}"
-    );
-    assert!(
-        !err1.to_string().contains(secret_value),
-        "error message MUST NEVER contain raw secret"
-    );
-
-    // 4B: Even under `RedirectPolicy::SameOriginOnly`, cross-origin 302 redirect is denied before following!
-    let cfg_same = OpenAiChatCompletionsConfig::new(
-        &origin_endpoint,
-        "qwen3-32b-fp8",
-        ProviderAccountAffinity::new("acct-b5").unwrap(),
-        secret_handle,
-    )
-    .with_redirect_policy(RedirectPolicy::SameOriginOnly);
-    let provider_same =
-        OpenAiChatCompletionsProvider::new(cfg_same, Arc::clone(&broker) as _).unwrap();
-    let (tx2, _rx2) = mpsc::channel(16);
-    let err2 = provider_same
-        .stream_turn_typed(plan, tx2)
-        .await
-        .expect_err("cross-origin 302 redirect MUST be denied by SameOriginOnly");
-    assert!(
-        err2.to_string().contains("cross-origin redirect denied"),
-        "unexpected error: {err2}"
-    );
-    assert!(!err2.to_string().contains(secret_value));
-
-    origin_task.await.unwrap();
-    assert_eq!(
-        canary_hits.load(Ordering::SeqCst),
-        0,
-        "cross-origin redirect target MUST receive ZERO requests and ZERO credentials"
-    );
 }
 
 // ============================================================================
@@ -1064,301 +877,66 @@ fn test_5_compat_flags_developer_role_max_tokens_reasoning_and_strip_thinking_hi
 }
 
 // ============================================================================
-// TEST 6: `~/.oms/agent/{config.yml, models.yml}` Loader, Debug Redaction & Env Fallback
-// ============================================================================
-
-#[test]
-fn catalog_key_shorter_than_eight_bytes_is_not_a_redaction_rule() {
-    let load = |api_key: &str| {
-        let models_yml = format!(
-            "providers:\n  local:\n    baseUrl: https://llm.example.com/v1\n    api: openai-completions\n    apiKey: \"{api_key}\"\n    models:\n      - id: mock\n        name: Mock\n"
-        );
-        load_live_model_from_yaml_strs(
-            Some("modelRoles:\n  default: local/mock\n"),
-            &models_yml,
-            None,
-            None,
-        )
-        .expect("load catalog")
-    };
-
-    let short = load("localxx");
-    assert_eq!(
-        short.redactor.redact_bytes(b"fix src/localxx.rs"),
-        b"fix src/localxx.rs"
-    );
-    assert_eq!(short.protected_secret.literal, b"localxx");
-    assert!(
-        !short
-            .http_broker
-            .scrub_diagnostic("rejected key localxx")
-            .contains("localxx"),
-        "the broker must still hold the key"
-    );
-
-    let long = load("localxxx");
-    assert_eq!(
-        long.redactor.redact_bytes(b"key localxxx"),
-        b"key [REDACTED]"
-    );
-}
-
-#[test]
-fn test_6_oms_agent_catalog_loader_local_vllm_fixture_redaction_and_env_fallback() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-
-    let synthetic_secret = "sk-synthetic-local-vllm-fixture-key-do-not-leak-864209";
-
-    let config_yml = concat!(
-        "update:\n",
-        "  auto: true\n",
-        "setupVersion: 3\n",
-        "recap:\n",
-        "  enabled: false\n",
-        "extendedContext: true\n",
-        "modelRoles:\n",
-        "  default: local-vllm/qwen3-32b-fp8:high\n",
-        "dev:\n",
-        "  autoqaConsent: denied\n",
-        "model:\n",
-        "  toolCallLoopGuard:\n",
-        "    threshold: 2\n",
-    );
-
-    let models_yml = format!(
-        concat!(
-            "providers:\n",
-            "  local-vllm:\n",
-            "    baseUrl: https://llm.example.com/v1\n",
-            "    api: openai-completions\n",
-            "    apiKey: \"{secret}\"\n",
-            "    compat:\n",
-            "      thinkingFormat: qwen-chat-template\n",
-            "      qwenPreserveThinking: false\n",
-            "      stripThinkingHistory: true\n",
-            "      qwenTemplateReasoningEffort: true\n",
-            "      supportsDeveloperRole: false\n",
-            "      supportsReasoningEffort: true\n",
-            "      supportsStore: false\n",
-            "      maxTokensField: max_tokens\n",
-            "    models:\n",
-            "      - id: qwen3-32b-fp8\n",
-            "        name: Qwen3-32B FP8 (local-vllm)\n",
-            "        reasoning: true\n",
-            "        input:\n",
-            "          - text\n",
-            "        contextWindow: 131072\n",
-            "        maxTokens: 65536\n",
-            "        thinking:\n",
-            "          mode: effort\n",
-            "          efforts:\n",
-            "            - low\n",
-            "            - high\n",
-            "            - xhigh\n",
-        ),
-        secret = synthetic_secret
-    );
-
-    std::fs::write(tmp.path().join("config.yml"), config_yml).unwrap();
-    std::fs::write(tmp.path().join("models.yml"), &models_yml).unwrap();
-
-    let loaded = load_live_model_from_agent_dir(tmp.path(), None, None)
-        .expect("load synthetic ~/.oms/agent catalog");
-    let profile = &loaded.profile;
-
-    assert_eq!(profile.provider_id, "local-vllm");
-    assert_eq!(profile.model_id, "qwen3-32b-fp8");
-    assert_eq!(profile.display_name, "Qwen3-32B FP8 (local-vllm)");
-    assert_eq!(profile.thinking_effort, "high");
-    assert_eq!(profile.context_window_tokens, 131_072);
-    assert_eq!(profile.max_output_tokens, 65_536);
-    assert_eq!(profile.api_kind, OpenAiApiKind::ChatCompletions);
-    assert_eq!(
-        profile.endpoint_url,
-        "https://llm.example.com/v1/chat/completions"
-    );
-    assert!(!profile.compat.supports_developer_role);
-    assert!(profile.compat.strip_thinking_history);
-    assert!(profile.compat.qwen_template_reasoning_effort);
-    assert!(profile.compat.supports_reasoning_effort);
-    assert!(profile.compat.include_reasoning_effort);
-    assert_eq!(profile.compat.max_tokens_field, MaxTokensField::MaxTokens);
-    assert_eq!(
-        profile.compat.thinking_format.as_deref(),
-        Some("qwen-chat-template")
-    );
-
-    // Verify Debug output prints `<redacted>` and contains ZERO bytes of the fixture `apiKey`!
-    let profile_dbg = format!("{profile:?}");
-    let bundle_dbg = format!("{loaded:?}");
-    assert!(profile_dbg.contains("<redacted>"));
-    assert!(bundle_dbg.contains("<redacted>"));
-    assert!(
-        !profile_dbg.contains(synthetic_secret),
-        "ResolvedLiveModelProfile Debug MUST NEVER leak apiKey"
-    );
-    assert!(
-        !bundle_dbg.contains(synthetic_secret),
-        "LoadedLiveModelProfile Debug MUST NEVER leak apiKey"
-    );
-
-    // Verify `StreamingLiteralRedactor` scrubs the fixture `apiKey` across arbitrary 3-byte chunks!
-    let diagnostic_leak = format!("Upstream failed with token {synthetic_secret} on retry");
-    let mut stream_redactor = loaded.redactor.clone();
-    let mut scrubbed_stream = Vec::new();
-    for chunk in diagnostic_leak.as_bytes().chunks(3) {
-        scrubbed_stream.extend_from_slice(&stream_redactor.push_chunk(chunk));
-    }
-    scrubbed_stream.extend_from_slice(&stream_redactor.finish());
-    let scrubbed_str = String::from_utf8(scrubbed_stream).unwrap();
-    assert_eq!(
-        scrubbed_str,
-        "Upstream failed with token [REDACTED] on retry"
-    );
-    assert!(!scrubbed_str.contains(synthetic_secret));
-
-    // Also verify `ScopedHttpCredentialBroker::scrub_diagnostic` scrubs the registered secret.
-    let broker_scrubbed = loaded.http_broker.scrub_diagnostic(&diagnostic_leak);
-    assert!(!broker_scrubbed.contains(synthetic_secret));
-    assert!(broker_scrubbed.contains("[REDACTED]"));
-
-    // Verify flow-style YAML (`{ default: ... }` and `efforts: ["low", "high", "xhigh"]`) also parses identically!
-    let flow_doc = parse_yaml_to_json(
-        r#"
-modelRoles: { default: "local-vllm/qwen3-32b-fp8:xhigh" }
-efforts: ["low", "high", "xhigh"]
-"#,
-    )
-    .unwrap();
-    assert_eq!(
-        flow_doc["modelRoles"]["default"],
-        json!("local-vllm/qwen3-32b-fp8:xhigh")
-    );
-    assert_eq!(flow_doc["efforts"], json!(["low", "high", "xhigh"]));
-
-    // Block scalars keep the relative indentation of deeper lines.
-    assert_eq!(
-        parse_yaml_to_json("k: |\n  a\n    b\n  c\n").unwrap(),
-        json!({ "k": "a\n  b\nc\n" })
-    );
-    // Folding joins lines at the base indentation, but not around a deeper line.
-    assert_eq!(
-        parse_yaml_to_json("k: >-\n  a\n  b\n    c\n  d\n  e\nnext: 1\n").unwrap(),
-        json!({ "k": "a b\n  c\nd e", "next": 1 })
-    );
-
-    // Verify fallback discovery from `OPENAI_API_KEY` + `OPENAI_BASE_URL` + `OMS_MODEL`
-    // when `~/.oms/agent/models.yml` is absent!
-    let empty_agent_dir = tempfile::tempdir().expect("empty agent dir");
-    let env_secret = "sk-synthetic-env-fallback-key-55443322";
-    let env_loaded = load_live_model_from_agent_dir_with_env(
-        empty_agent_dir.path(),
-        None,
-        None,
-        |var| match var {
-            "OPENAI_API_KEY" => Some(env_secret.to_owned()),
-            "OPENAI_BASE_URL" => Some("http://127.0.0.1:11434/v1".to_owned()),
-            "OMS_MODEL" => Some("ollama/qwen3-coder:low".to_owned()),
-            _ => None,
-        },
-    )
-    .expect("env fallback discovery");
-
-    assert_eq!(env_loaded.profile.provider_id, "ollama");
-    assert_eq!(env_loaded.profile.model_id, "qwen3-coder");
-    assert_eq!(env_loaded.profile.thinking_effort, "low");
-    assert_eq!(env_loaded.profile.api_kind, OpenAiApiKind::ChatCompletions);
-    assert_eq!(
-        env_loaded.profile.endpoint_url,
-        "http://127.0.0.1:11434/v1/chat/completions"
-    );
-    assert!(!format!("{env_loaded:?}").contains(env_secret));
-    assert_eq!(
-        String::from_utf8(env_loaded.redactor.redact_bytes(env_secret.as_bytes())).unwrap(),
-        "[REDACTED]"
-    );
-}
-
-// ============================================================================
 // TEST 7: `AnyOpenAiProvider` Unified Polymorphism (`Responses` + `ChatCompletions`)
 // ============================================================================
 
 #[tokio::test]
 async fn test_7_any_openai_provider_unified_polymorphism_and_json_fallback() {
-    // Server 1: OpenAI Responses (`/v1/responses`) SSE endpoint
-    let resp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let resp_addr = resp_listener.local_addr().unwrap();
-    let resp_endpoint = format!("http://{resp_addr}/v1/responses");
+    // Endpoint 1: OpenAI Responses (`/v1/responses`) SSE endpoint
+    let resp_endpoint = "http://127.0.0.1:8001/v1/responses";
+    let sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_poly_01\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello from Responses API.\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_poly_01\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":6}}}\n\n",
+        "data: [DONE]\n\n"
+    );
 
-    let resp_task = tokio::spawn(async move {
-        let (mut socket, _) = resp_listener.accept().await.unwrap();
-        let _ = read_http_request(&mut socket).await;
-        let sse = concat!(
-            "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_poly_01\",\"status\":\"in_progress\"}}\n\n",
-            "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello from Responses API.\"}\n\n",
-            "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_poly_01\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":6}}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
-        );
-        socket.write_all(http.as_bytes()).await.unwrap();
-        let _ = socket.shutdown().await;
-    });
-
-    // Server 2: OpenAI Chat Completions (`/v1/chat/completions`) returning non-streaming `application/json`
+    // Endpoint 2: OpenAI Chat Completions (`/v1/chat/completions`) returning non-streaming `application/json`
     // containing `<think>...</think>` inside `message.content`!
-    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let chat_addr = chat_listener.local_addr().unwrap();
-    let chat_endpoint = format!("http://{chat_addr}/v1/chat/completions");
+    let chat_endpoint = "http://127.0.0.1:8002/v1/chat/completions";
+    let json_body = serde_json::to_vec(&json!({
+        "id": "chatcmpl_poly_02",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "<think>Quick JSON fallback check.</think>\nHello from Chat Completions API."
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 25,
+            "completion_tokens": 11,
+            "total_tokens": 36
+        }
+    }))
+    .unwrap();
 
-    let chat_task = tokio::spawn(async move {
-        let (mut socket, _) = chat_listener.accept().await.unwrap();
-        let _ = read_http_request(&mut socket).await;
-        let json_body = serde_json::to_string(&json!({
-            "id": "chatcmpl_poly_02",
-            "object": "chat.completion",
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "<think>Quick JSON fallback check.</think>\nHello from Chat Completions API."
-                },
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": 25,
-                "completion_tokens": 11,
-                "total_tokens": 36
-            }
-        }))
-        .unwrap();
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            json_body.len(),
-            json_body
-        );
-        socket.write_all(http.as_bytes()).await.unwrap();
-        let _ = socket.shutdown().await;
-    });
-
-    let (resp_handle, resp_broker) = build_scoped_broker_for_url(
-        &resp_endpoint,
+    let (resp_handle, resp_broker) = build_test_broker(
+        resp_endpoint,
         "poly-resp-handle",
         "sk-synthetic-poly-resp-111",
+        vec![http_response(resp_endpoint, 200, "text/event-stream", sse)],
     );
-    let (chat_handle, chat_broker) = build_scoped_broker_for_url(
-        &chat_endpoint,
+    let (chat_handle, chat_broker) = build_test_broker(
+        chat_endpoint,
         "poly-chat-handle",
         "sk-synthetic-poly-chat-222",
+        vec![http_response(
+            chat_endpoint,
+            200,
+            "application/json",
+            json_body,
+        )],
     );
 
     let responses_provider = OpenAiResponsesProvider::new(
         OpenAiResponsesConfig::new(
-            &resp_endpoint,
+            resp_endpoint,
             "gpt-5.4",
             ProviderAccountAffinity::new("acct-poly-1").unwrap(),
             resp_handle,
@@ -1369,7 +947,7 @@ async fn test_7_any_openai_provider_unified_polymorphism_and_json_fallback() {
 
     let chat_provider = OpenAiChatCompletionsProvider::new(
         OpenAiChatCompletionsConfig::new(
-            &chat_endpoint,
+            chat_endpoint,
             "qwen3-32b-fp8",
             ProviderAccountAffinity::new("acct-poly-2").unwrap(),
             chat_handle,
@@ -1423,141 +1001,12 @@ async fn test_7_any_openai_provider_unified_polymorphism_and_json_fallback() {
         collected_texts.push(visible);
     }
 
-    resp_task.await.unwrap();
-    chat_task.await.unwrap();
-
     assert_eq!(
         collected_texts,
         vec![
             "Hello from Responses API.".to_owned(),
             "Hello from Chat Completions API.".to_owned(),
         ]
-    );
-}
-
-// ============================================================================
-// TEST 8: End-to-End Catalog `build_provider()` + Live Epoch Bump + Unclosed `<think>` EOF
-// ============================================================================
-
-#[tokio::test]
-async fn test_8_catalog_build_provider_end_to_end_live_epochs_and_unclosed_think_eof() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let captured_auth = Arc::new(Mutex::new(None));
-    let captured_auth_srv = Arc::clone(&captured_auth);
-
-    // Server streams an unclosed `<think>` block truncated by `finish_reason: "length"` (max_tokens)
-    // to verify EOF inside `<think>` routes remaining text to reasoning and NEVER leaks `<think>`!
-    let server_task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let req = read_http_request(&mut socket).await;
-        *captured_auth_srv.lock().unwrap() = req.headers.get("authorization").cloned();
-
-        let sse = concat!(
-            "data: {\"id\":\"chatcmpl-e2e-8\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<thi\"}}]}\n\n",
-            "data: {\"id\":\"chatcmpl-e2e-8\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"nk>Deep reasoning cut off at max_tokens\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":16,\"total_tokens\":46}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
-        );
-        socket.write_all(http.as_bytes()).await.unwrap();
-        let _ = socket.shutdown().await;
-    });
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let config_yml = "modelRoles:\n  default: local-vllm/qwen3-32b-fp8:xhigh\n";
-    let models_yml = format!(
-        concat!(
-            "providers:\n",
-            "  local-vllm:\n",
-            "    baseUrl: http://{addr}/v1\n",
-            "    api: openai-completions\n",
-            "    apiKey: \"${{LOCAL_VLLM_TEST_TOKEN}}\"\n",
-            "    compat:\n",
-            "      thinkingFormat: qwen-chat-template\n",
-            "      qwenTemplateReasoningEffort: true\n",
-            "      supportsDeveloperRole: false\n",
-            "      supportsReasoningEffort: true\n",
-            "      stripThinkingHistory: true\n",
-            "      maxTokensField: max_tokens\n",
-            "    models:\n",
-            "      - id: qwen3-32b-fp8\n",
-            "        name: Qwen3-32B FP8 (local-vllm)\n",
-            "        reasoning: true\n",
-            "        contextWindow: 131072\n",
-            "        maxTokens: 65536\n",
-        ),
-        addr = addr
-    );
-    std::fs::write(tmp.path().join("config.yml"), config_yml).unwrap();
-    std::fs::write(tmp.path().join("models.yml"), models_yml).unwrap();
-
-    let epochs = LiveEpochFence::initial();
-    // Bump lease & policy epochs before building provider, and bump capability epoch AFTER building!
-    epochs.bump_lease().unwrap();
-    epochs.bump_policy().unwrap();
-
-    let env_token = "sk-synthetic-env-indirection-token-314159";
-    let loaded =
-        load_live_model_from_agent_dir_with_env(tmp.path(), None, Some(epochs.clone()), |name| {
-            if name == "LOCAL_VLLM_TEST_TOKEN" {
-                Some(env_token.to_owned())
-            } else {
-                None
-            }
-        })
-        .expect("load catalog with ${VAR} apiKey indirection");
-
-    assert_eq!(loaded.profile.thinking_effort, "xhigh");
-    let unified_provider = loaded.build_provider().expect("build unified provider");
-    assert_eq!(unified_provider.api_kind(), OpenAiApiKind::ChatCompletions);
-    assert_eq!(unified_provider.model(), "qwen3-32b-fp8");
-
-    // Advance capability epoch live — `LiveFenceEpochBridge` must propagate the new epoch seamlessly!
-    epochs.bump_capability().unwrap();
-
-    let plan = mk_plan(
-        1,
-        "",
-        vec![mk_msg(
-            1,
-            None,
-            1,
-            MessageRole::User,
-            vec![ContentBlock::Text {
-                text: "Think deeply".to_owned(),
-            }],
-        )],
-        Vec::new(),
-    );
-
-    let (tx, rx) = mpsc::channel(32);
-    let res = unified_provider
-        .stream_turn_typed(plan, tx)
-        .await
-        .expect("live brokered turn succeeds with synchronized epochs");
-    let events = drain_events(rx).await;
-    server_task.await.unwrap();
-
-    assert_eq!(
-        captured_auth.lock().unwrap().as_deref(),
-        Some("Bearer sk-synthetic-env-indirection-token-314159")
-    );
-    assert_eq!(res.finish_reason, ProviderFinishReason::Length);
-    assert_eq!(
-        res.assistant_content,
-        vec![ContentBlock::Reasoning {
-            text: "Deep reasoning cut off at max_tokens".to_owned(),
-            signature: None,
-        }]
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, ProviderEvent::TextDelta { .. })),
-        "unclosed <think> block at EOF MUST NOT leak into visible TextDelta"
     );
 }
 
@@ -1768,34 +1217,24 @@ async fn test_10_m4_chat_completions_conflicting_tool_call_id_and_fn_name_accumu
 
 #[tokio::test]
 async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
-    // 11A: Live HTTP 401 error excerpt scrubbing
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let endpoint = format!("http://{addr}/v1/chat/completions");
+    // 11A: HTTP 401 error excerpt scrubbing
+    let endpoint = "http://127.0.0.1:8000/v1/chat/completions";
+    let err_json = serde_json::to_vec(&json!({
+        "error": {
+            "code": "invalid_api_key",
+            "message": "Incorrect API key provided: sk-chat-secret999888. Header Authorization: Bearer tok_secret_abc, x-api-key: raw_key_xyz, api_key=my_api_key_42."
+        }
+    }))
+    .unwrap();
 
-    let server_task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let _ = read_http_request(&mut socket).await;
-        let err_json = serde_json::to_string(&json!({
-            "error": {
-                "code": "invalid_api_key",
-                "message": "Incorrect API key provided: sk-chat-secret999888. Header Authorization: Bearer tok_secret_abc, x-api-key: raw_key_xyz, api_key=my_api_key_42."
-            }
-        }))
-        .unwrap();
-        let resp = format!(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            err_json.len(),
-            err_json
-        );
-        socket.write_all(resp.as_bytes()).await.unwrap();
-        let _ = socket.shutdown().await;
-    });
-
-    let (secret_handle, broker) =
-        build_scoped_broker_for_url(&endpoint, "test11-handle", "sk-chat-secret999888");
+    let (secret_handle, broker) = build_test_broker(
+        endpoint,
+        "test11-handle",
+        "sk-chat-secret999888",
+        vec![http_response(endpoint, 401, "application/json", err_json)],
+    );
     let cfg = OpenAiChatCompletionsConfig::new(
-        &endpoint,
+        endpoint,
         "qwen3-32b-fp8",
         ProviderAccountAffinity::new("acct-scrub").unwrap(),
         secret_handle,
@@ -1821,7 +1260,6 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
         .stream_turn_typed(plan, tx)
         .await
         .expect_err("HTTP 401 must fail");
-    server_task.await.unwrap();
 
     match err {
         OpenAiError::HttpStatus {
@@ -1900,11 +1338,11 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
 }
 
 // ============================================================================
-// TEST 12 (H31): Chat Completions Explicit `reasoning_effort` & Catalog Respect
+// TEST 12 (H31): Chat Completions Explicit `reasoning_effort` & Opt-Out
 // ============================================================================
 
 #[test]
-fn test_12_h31_chat_completions_reasoning_effort_and_catalog_opt_out() {
+fn test_12_h31_chat_completions_reasoning_effort_and_opt_out() {
     let plan = mk_plan(
         1,
         "o4-mini",
@@ -1965,56 +1403,4 @@ fn test_12_h31_chat_completions_reasoning_effort_and_catalog_opt_out() {
         opt_out_encoded.body.get("reasoning_effort").is_none(),
         "explicit with_supports_reasoning_effort(false) must suppress reasoning_effort"
     );
-
-    // 12D: Catalog `models.yml` with `supportsReasoningEffort: false` keeps `"reasoning_effort"`
-    // omitted even when a role specifies `:high` (and even if `with_reasoning_effort` is called later).
-    let catalog_config_yml = "modelRoles:\n  default: legacy-chat/plain-model:high\n";
-    let catalog_models_yml = concat!(
-        "providers:\n",
-        "  legacy-chat:\n",
-        "    baseUrl: https://legacy.example.com/v1\n",
-        "    api: openai-completions\n",
-        "    apiKey: \"sk-synthetic-h31-catalog-optout\"\n",
-        "    compat:\n",
-        "      supportsReasoningEffort: false\n",
-        "    models:\n",
-        "      - id: plain-model\n",
-        "        name: Plain Model\n",
-        "        reasoning: true\n",
-    );
-    let loaded_chat =
-        load_live_model_from_yaml_strs(Some(catalog_config_yml), catalog_models_yml, None, None)
-            .expect("load catalog with supportsReasoningEffort: false");
-    let cat_chat_cfg = loaded_chat.profile.to_chat_completions_config().unwrap();
-    assert!(!cat_chat_cfg.compat.supports_reasoning_effort);
-    let cat_encoded =
-        encode_chat_completions_request(&cat_chat_cfg, &plan, 1_700_100_050_000).unwrap();
-    assert!(
-        cat_encoded.body.get("reasoning_effort").is_none(),
-        "catalog supportsReasoningEffort: false must not emit reasoning_effort"
-    );
-    let cat_chat_after_builder = cat_chat_cfg.with_reasoning_effort("high");
-    assert!(!cat_chat_after_builder.compat.supports_reasoning_effort);
-
-    // 12E: Catalog `models.yml` with `api: openai-responses` propagates `:high` into
-    // `OpenAiResponsesConfig::reasoning_effort` and emits `"reasoning": { "effort": "high" }`.
-    let resp_config_yml = "modelRoles:\n  default: openai-resp/gpt-5.4:high\n";
-    let resp_models_yml = concat!(
-        "providers:\n",
-        "  openai-resp:\n",
-        "    baseUrl: https://api.openai.com/v1\n",
-        "    api: openai-responses\n",
-        "    apiKey: \"sk-synthetic-h31-responses\"\n",
-        "    models:\n",
-        "      - id: gpt-5.4\n",
-        "        name: GPT-5.4\n",
-        "        reasoning: true\n",
-    );
-    let loaded_resp =
-        load_live_model_from_yaml_strs(Some(resp_config_yml), resp_models_yml, None, None)
-            .expect("load openai-responses catalog");
-    let resp_cfg = loaded_resp.profile.to_responses_config().unwrap();
-    assert_eq!(resp_cfg.reasoning_effort.as_deref(), Some("high"));
-    let resp_encoded = encode_responses_request(&resp_cfg, &plan, 1_700_100_050_000).unwrap();
-    assert_eq!(resp_encoded.body["reasoning"], json!({ "effort": "high" }));
 }

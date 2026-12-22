@@ -1,10 +1,7 @@
 //! `OpenAI` Responses SSE streaming parser, non-streaming JSON fallback parser,
 //! and RFC-0001 B4 malformed native correlation enforcement (Scenario 2).
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oms_contracts::{
     BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
@@ -12,6 +9,11 @@ use oms_contracts::{
     ProviderFinishReason, ProviderItemId, ProviderTurnResult, ReplayAttachment,
     ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
+use oms_provider_support::{
+    ErrorCodeField, JsonErrorFormat, NativeCall, NativeCallIdFault, SseBodyError,
+    check_native_call_ids, read_sse_body, scrub_error_label,
+};
+pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -21,11 +23,8 @@ use crate::{
     error::{MalformedCorrelationKind, OpenAiError},
 };
 
-/// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
-pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
-
-/// Hard upper bound on a single SSE line or accumulated SSE frame payload (4 MiB).
-pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Error values of Responses API responses.
+pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::Code);
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s and ephemeral
 /// [`Continuation`]s during response parsing.
@@ -67,25 +66,6 @@ pub(crate) fn wire_index(raw_index: u64) -> Result<usize, OpenAiError> {
             "item index {raw_index} exceeds the addressable range"
         ))
     })
-}
-
-/// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
-/// versus non-streaming JSON fallback.
-pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("content-type") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("text/event-stream") {
-                return true;
-            }
-            if lower.contains("application/json") {
-                return false;
-            }
-        }
-    }
-    let rest = body.trim_ascii_start();
-    !rest.starts_with(b"{")
-        && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone)]
@@ -157,84 +137,22 @@ pub async fn parse_responses_stream(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
-    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
-        return Err(OpenAiError::MalformedResponse(format!(
-            "SSE body length {} exceeds maximum allowed {} bytes",
-            sse_bytes.len(),
-            MAX_SSE_BODY_BYTES
-        )));
-    }
-
-    let text = std::str::from_utf8(sse_bytes).map_err(|error| {
-        OpenAiError::MalformedResponse(format!("SSE body is not valid UTF-8: {error}"))
-    })?;
-
+    let sse_error = |error: SseBodyError| OpenAiError::MalformedResponse(error.to_string());
     let mut acc = StreamAccumulator::default();
-
-    let mut current_event: Option<&str> = None;
-    let mut current_data_lines: Vec<&str> = Vec::new();
-    let mut current_frame_bytes: usize = 0;
-
-    for line in text.lines().flat_map(|segment| segment.split('\r')) {
-        if line.len() > MAX_SSE_LINE_BYTES {
-            return Err(OpenAiError::MalformedResponse(format!(
-                "SSE line length {} exceeds maximum allowed {} bytes",
-                line.len(),
-                MAX_SSE_LINE_BYTES
-            )));
-        }
-        if line.is_empty() {
-            if !current_data_lines.is_empty() || current_event.is_some() {
-                current_frame_bytes = 0;
-                let done = process_sse_frame(
-                    current_event.take(),
-                    &current_data_lines,
-                    &mut acc,
-                    ctx,
-                    id_alloc,
-                    event_tx,
-                )
-                .await?;
-                current_data_lines.clear();
-                if done {
-                    break;
-                }
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            // SSE comment / keepalive
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
-            current_event = Some(rest.strip_prefix(' ').unwrap_or(rest).trim());
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let data = rest.strip_prefix(' ').unwrap_or(rest);
-            let added = data
-                .len()
-                .saturating_add(usize::from(!current_data_lines.is_empty()));
-            current_frame_bytes = current_frame_bytes.saturating_add(added);
-            if current_frame_bytes > MAX_SSE_LINE_BYTES {
-                return Err(OpenAiError::MalformedResponse(format!(
-                    "SSE frame data length {current_frame_bytes} exceeds maximum allowed {MAX_SSE_LINE_BYTES} bytes"
-                )));
-            }
-            current_data_lines.push(data);
-        }
-        // Ignore `id:` and `retry:` fields cleanly.
-    }
-
-    // Flush trailing frame without terminating blank line.
-    if !current_data_lines.is_empty() || current_event.is_some() {
-        let _ = process_sse_frame(
-            current_event.take(),
-            &current_data_lines,
+    for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
+        let frame = frame.map_err(sse_error)?;
+        if process_sse_frame(
+            frame.event.as_deref(),
+            &frame.data,
             &mut acc,
             ctx,
             id_alloc,
             event_tx,
         )
-        .await?;
+        .await?
+        {
+            break;
+        }
     }
 
     if !acc.seen_any_event {
@@ -248,21 +166,13 @@ pub async fn parse_responses_stream(
 
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
-    data_lines: &[&str],
+    data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<bool, OpenAiError> {
-    if data_lines.is_empty() {
-        return Ok(false);
-    }
-    let raw_data: Cow<'_, str> = if let [line] = data_lines {
-        Cow::Borrowed(line)
-    } else {
-        Cow::Owned(data_lines.join("\n"))
-    };
-    let trimmed = raw_data.trim();
+    let trimmed = data.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -503,13 +413,13 @@ async fn process_sse_frame(
             let err_obj = payload
                 .pointer("/response/error")
                 .or_else(|| payload.get("error"));
-            let (code, message) = extract_error_fields(err_obj, "OpenAI response failed");
+            let (code, message) = ERROR_FORMAT.read_error(err_obj, "OpenAI response failed");
             return Err(OpenAiError::ProviderResponseFailed { code, message });
         }
 
         "error" => {
             let err_obj = payload.get("error").unwrap_or(&payload);
-            let (code, message) = extract_error_fields(Some(err_obj), "OpenAI SSE error");
+            let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "OpenAI SSE error");
             return Err(OpenAiError::ProviderResponseFailed { code, message });
         }
 
@@ -549,7 +459,7 @@ pub async fn parse_responses_body(
     // Top-level error envelope.
     if payload.get("error").is_some_and(|value| !value.is_null()) && payload.get("output").is_none()
     {
-        let (code, message) = extract_error_fields(payload.get("error"), "OpenAI API error");
+        let (code, message) = ERROR_FORMAT.read_error(payload.get("error"), "OpenAI API error");
         return Err(OpenAiError::ProviderResponseFailed { code, message });
     }
 
@@ -583,7 +493,7 @@ async fn ingest_response_object(
         acc.status = Some(status.to_owned());
         if status == "failed" {
             let (code, message) =
-                extract_error_fields(response.get("error"), "OpenAI response status failed");
+                ERROR_FORMAT.read_error(response.get("error"), "OpenAI response status failed");
             return Err(OpenAiError::ProviderResponseFailed { code, message });
         }
     }
@@ -745,14 +655,16 @@ fn ingest_output_item(
                     .filter(|value| !value.is_empty());
                 match (existing_call_id, incoming_call_id) {
                     (Some(ex), Some(inc)) if ex != inc => {
+                        let native_id = scrub_error_label(inc);
                         return Err(OpenAiError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::ConflictingCallId,
                             logical_call_ids: vec![existing.logical_call_id],
-                            native_call_id: Some(inc.to_owned()),
                             detail: format!(
-                                "output_index {output_index} ({}) supplied conflicting native call_id `{inc}` (previously `{ex}`); batch rejected before execution",
-                                existing.logical_call_id
+                                "output_index {output_index} ({}) supplied conflicting native call_id `{native_id}` (previously `{}`); batch rejected before execution",
+                                existing.logical_call_id,
+                                scrub_error_label(ex)
                             ),
+                            native_call_id: Some(native_id),
                         });
                     }
                     (None, Some(inc)) => {
@@ -1029,7 +941,8 @@ async fn finalize_turn(
                         native_call_id: None,
                         detail: format!(
                             "host function call `{}` ({}) missing native call_id",
-                            fc.tool_name, fc.logical_call_id
+                            scrub_error_label(&fc.tool_name),
+                            fc.logical_call_id
                         ),
                     })?;
                 let provider_call_id =
@@ -1037,7 +950,7 @@ async fn finalize_turn(
                         OpenAiError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                             logical_call_ids: vec![fc.logical_call_id],
-                            native_call_id: Some(native_call_id_str.to_owned()),
+                            native_call_id: Some(scrub_error_label(native_call_id_str)),
                             detail: format!("invalid native call_id: {error}"),
                         }
                     })?;
@@ -1174,72 +1087,56 @@ async fn finalize_turn(
 
 /// Strictly enforce RFC-0001 B4 / Scenario 2 on all host-owned function calls in the batch.
 fn validate_host_call_batch(items: &BTreeMap<usize, OutputItemState>) -> Result<(), OpenAiError> {
-    let mut call_ids_order: Vec<String> = Vec::new();
-    let mut logical_ids_by_native: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
-
-    for item in items.values() {
-        let OutputItemState::FunctionCall(fc) = item else {
-            continue;
-        };
-
-        let trimmed_opt = fc
-            .raw_call_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-
-        let Some(native_id) = trimmed_opt else {
-            return Err(OpenAiError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![fc.logical_call_id],
-                native_call_id: None,
-                detail: format!(
-                    "host-owned function_call `{}` assigned {} has missing or empty native call_id; batch rejected before execution",
-                    fc.tool_name, fc.logical_call_id
-                ),
-            });
-        };
-
-        // Ensure native_id satisfies oms-contracts bounded string identifier rules.
-        if let Err(err) = ProviderCallId::new(native_id) {
-            return Err(OpenAiError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-                logical_call_ids: vec![fc.logical_call_id],
-                native_call_id: Some(native_id.to_owned()),
-                detail: format!(
-                    "host-owned function_call `{}` assigned {} has invalid native call_id: {err}",
-                    fc.tool_name, fc.logical_call_id
-                ),
-            });
-        }
-
-        let entry = logical_ids_by_native
-            .entry(native_id.to_owned())
-            .or_insert_with(|| {
-                call_ids_order.push(native_id.to_owned());
-                Vec::new()
-            });
-        entry.push(fc.logical_call_id);
-    }
-
-    for native_id in call_ids_order {
-        if let Some(logical_ids) = logical_ids_by_native.get(&native_id) {
-            if logical_ids.len() > 1 {
-                return Err(OpenAiError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::DuplicateCallId,
-                    logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(native_id.clone()),
-                    detail: format!(
-                        "duplicate native call_id `{native_id}` across {} host-owned function calls ({:?}); batch rejected before execution",
-                        logical_ids.len(),
-                        logical_ids
-                    ),
-                });
+    let native_calls = items.values().filter_map(|item| match item {
+        OutputItemState::FunctionCall(fc) => Some(NativeCall {
+            logical_call_id: fc.logical_call_id,
+            native_call_id: fc.raw_call_id.as_deref(),
+            tool_name: &fc.tool_name,
+        }),
+        _ => None,
+    });
+    check_native_call_ids(native_calls).map_err(|fault| match fault {
+        NativeCallIdFault::MissingOrEmpty { call } => OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+            logical_call_ids: vec![call.logical_call_id],
+            native_call_id: None,
+            detail: format!(
+                "host-owned function_call `{}` assigned {} has missing or empty native call_id; batch rejected before execution",
+                scrub_error_label(call.tool_name),
+                call.logical_call_id
+            ),
+        },
+        NativeCallIdFault::Invalid {
+            call,
+            native_call_id,
+            error,
+        } => OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+            logical_call_ids: vec![call.logical_call_id],
+            native_call_id: Some(scrub_error_label(native_call_id)),
+            detail: format!(
+                "host-owned function_call `{}` assigned {} has invalid native call_id: {error}",
+                scrub_error_label(call.tool_name),
+                call.logical_call_id
+            ),
+        },
+        NativeCallIdFault::Duplicate {
+            native_call_id,
+            logical_call_ids,
+        } => {
+            let native_id = scrub_error_label(native_call_id);
+            let detail = format!(
+                "duplicate native call_id `{native_id}` across {} host-owned function calls ({logical_call_ids:?}); batch rejected before execution",
+                logical_call_ids.len()
+            );
+            OpenAiError::MalformedNativeCorrelation {
+                kind: MalformedCorrelationKind::DuplicateCallId,
+                logical_call_ids,
+                native_call_id: Some(native_id),
+                detail,
             }
         }
-    }
-
-    Ok(())
+    })
 }
 
 /// Build deterministic durable [`ReplayAttachment`]s (`AppendDelta` and, when tool calls
@@ -1425,22 +1322,6 @@ fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
         cached_input_tokens,
         reasoning_tokens,
     })
-}
-
-fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<String>, String) {
-    let Some(val) = err_val else {
-        return (None, default_msg.to_owned());
-    };
-    let code = val
-        .get("code")
-        .and_then(Value::as_str)
-        .map(crate::scrub::scrub_error_label);
-    let message = val
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), crate::scrub::scrub_error_message);
-    (code, message)
 }
 
 async fn ensure_acknowledged(

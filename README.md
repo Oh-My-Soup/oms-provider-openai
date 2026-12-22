@@ -19,7 +19,7 @@ Set `OPENAI_API_KEY`, or list providers and models in a catalog at `~/.oms/agent
 | `OMS_AGENT_DIR` | Optional. Catalog directory, instead of `~/.oms/agent` |
 | `OMS_MODEL` | Optional. Catalog model, used if neither `--model` nor `config.yml` picks one |
 
-In `models.yml`, each provider needs a `baseUrl` and a `models` list. An `apiKey` can be a literal value or an environment reference such as `${MY_API_KEY}`. A `config.yml` in the same directory can set the default model with `modelRoles.default`.
+The catalog is read by `oms-model-catalog` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), not by this crate. In `models.yml`, each provider needs a `baseUrl` and a `models` list. An `apiKey` can be a literal value or an environment reference such as `${MY_API_KEY}`. A `config.yml` in the same directory can set the default model with `modelRoles.default`.
 
 ## Permissions
 
@@ -31,7 +31,7 @@ These are the manifest defaults. `oms-next` connects to the configured endpoint,
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts`, `oms-engine` and `oms-platform` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts` next to this repo.
 
 ```bash
 cargo test

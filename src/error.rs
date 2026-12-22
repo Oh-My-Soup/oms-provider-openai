@@ -1,31 +1,10 @@
 //! Error definitions for `oms-provider-openai` (RFC-0001 §4.4 Slot 1, B4, R19).
 
-use std::fmt;
-
 use oms_contracts::{ContractError, LogicalCallId};
+use oms_provider_support::LogicalCallIdsExhausted;
+pub use oms_provider_support::MalformedCorrelationKind;
 use oms_sdk::SdkError;
 use thiserror::Error;
-
-/// Classification of a B4 malformed native correlation failure (RFC-0001 Scenario 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MalformedCorrelationKind {
-    /// Host-owned function call omitted or sent an empty/whitespace native `call_id`.
-    MissingOrEmptyCallId,
-    /// Two or more host-owned function calls in the same batch shared a native `call_id`.
-    DuplicateCallId,
-    /// Streamed deltas for the same tool call `index` supplied conflicting non-empty native `call_id`s.
-    ConflictingCallId,
-}
-
-impl fmt::Display for MalformedCorrelationKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingOrEmptyCallId => f.write_str("missing_or_empty_call_id"),
-            Self::DuplicateCallId => f.write_str("duplicate_call_id"),
-            Self::ConflictingCallId => f.write_str("conflicting_call_id"),
-        }
-    }
-}
 
 /// Typed errors produced by [`crate::OpenAiResponsesProvider`], request encoding,
 /// and SSE/JSON response parsing.
@@ -93,6 +72,12 @@ impl OpenAiError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+}
+
+impl From<LogicalCallIdsExhausted> for OpenAiError {
+    fn from(error: LogicalCallIdsExhausted) -> Self {
+        Self::IdOverflow(error.to_string())
     }
 }
 

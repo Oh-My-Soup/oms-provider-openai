@@ -9,28 +9,17 @@ description = "OpenAI Responses and Chat Completions provider for OMS"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
-oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 async-trait = "0.1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
-url = "2"
+tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = [
-    "io-util",
-    "macros",
-    "net",
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "time",
-] }
-toml = "0.8"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
 
 [lints.rust]
 unreachable_pub = "warn"
