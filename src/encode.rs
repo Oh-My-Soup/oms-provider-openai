@@ -2,8 +2,9 @@
 //! Canonical Full-History Fallback Mode (RFC-0001 §4.4 Slot 1, R9–R11, B4, Scenario 12).
 //!
 //! Guarantees:
-//! - Valid unexpired matching [`Continuation`] encodes `previous_response_id` + delta items only.
-//! - Missing, expired, invalidated, or mismatched [`Continuation`] discards `previous_response_id`
+//! - Valid unexpired matching [`oms_contracts::Continuation`] encodes `previous_response_id`
+//!   + delta items only.
+//! - A missing, expired, invalidated, or mismatched continuation discards `previous_response_id`
 //!   and cleanly encodes full canonical transcript + frozen prompt contributions with zero
 //!   duplicated native input and zero plaintext downgrade of signed/encrypted payloads.
 //! - Full history has the stored encrypted reasoning items of the same account and model family,

@@ -223,7 +223,7 @@ impl ChatCompletionsCompat {
     }
 }
 
-/// Configuration for [`OpenAiChatCompletionsProvider`].
+/// Configuration for [`crate::OpenAiChatCompletionsProvider`].
 ///
 /// Strictly holds an opaque [`SecretHandleId`] rather than raw API keys or bearer tokens
 /// (RFC-0001 §4.3, R19, B5).

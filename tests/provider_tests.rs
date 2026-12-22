@@ -1341,11 +1341,11 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
 }
 
 // ============================================================================
-// TEST 7 (H12): Refusal & `content_filter` Suppress Tool Calls in Responses API
+// TEST 7: Refusal & `content_filter` Suppress Tool Calls in Responses API
 // ============================================================================
 
 #[tokio::test]
-async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
+async fn test_7_responses_refusal_and_content_filter_suppress_tool_calls() {
     let plan = base_plan(
         1,
         vec![msg(
@@ -1363,7 +1363,7 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
     // 7A: SSE turn containing BOTH a valid host `function_call` AND a refusal!
     let refusal_with_tool_sse = concat!(
         "event: response.created\n",
-        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_h12_ref\",\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ref\",\"status\":\"in_progress\"}}\n\n",
         "event: response.output_item.added\n",
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_ref_1\",\"type\":\"function_call\",\"call_id\":\"call_ref_1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
         "event: response.function_call_arguments.delta\n",
@@ -1373,22 +1373,22 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
         "event: response.refusal.done\n",
         "data: {\"type\":\"response.refusal.done\",\"refusal\":\"Refused due to safety policy.\"}\n\n",
         "event: response.completed\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_h12_ref\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_ref_1\",\"type\":\"function_call\",\"call_id\":\"call_ref_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/shadow\\\"}\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n"
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ref\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_ref_1\",\"type\":\"function_call\",\"call_id\":\"call_ref_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/shadow\\\"}\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n"
     );
 
     // 7B: SSE turn ending with `incomplete_details.reason == "content_filter"` alongside a tool call!
     let content_filter_with_tool_sse = concat!(
         "event: response.created\n",
-        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_h12_cf\",\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cf\",\"status\":\"in_progress\"}}\n\n",
         "event: response.output_item.added\n",
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_cf_1\",\"type\":\"function_call\",\"call_id\":\"call_cf_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}\n\n",
         "event: response.incomplete\n",
-        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_h12_cf\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[{\"id\":\"fc_cf_1\",\"type\":\"function_call\",\"call_id\":\"call_cf_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":5}}}\n\n"
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_cf\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[{\"id\":\"fc_cf_1\",\"type\":\"function_call\",\"call_id\":\"call_cf_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":5}}}\n\n"
     );
 
     // 7C: Non-streaming JSON body containing BOTH a message refusal AND a function_call.
     let refusal_with_tool_json = Ok(json_ok(&json!({
-        "id": "resp_h12_json",
+        "id": "resp_json",
         "status": "completed",
         "output": [
             {
@@ -1474,11 +1474,11 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
 }
 
 // ============================================================================
-// TEST 8 (M4): HTTP Error Excerpt Credential Scrubbing
+// TEST 8: HTTP Error Excerpt Credential Scrubbing
 // ============================================================================
 
 #[tokio::test]
-async fn test_8_m4_http_error_excerpt_credential_scrubbing() {
+async fn test_8_http_error_excerpt_credential_scrubbing() {
     let plan = base_plan(
         1,
         vec![msg(
@@ -1568,11 +1568,11 @@ async fn test_8_m4_http_error_excerpt_credential_scrubbing() {
 }
 
 // ============================================================================
-// TEST 9 (M4): `output_item.added` (`id: None`) + `response.completed` (`id: Some("fc_1")`)
+// TEST 9: `output_item.added` (`id: None`) + `response.completed` (`id: Some("fc_1")`)
 // ============================================================================
 
 #[tokio::test]
-async fn test_9_m4_responses_output_item_added_none_id_merges_with_completed_id() {
+async fn test_9_responses_output_item_added_none_id_merges_with_completed_id() {
     let ctx = ParseContext {
         connection_epoch: ConnectionEpoch::initial(),
         turn_id: TurnId::new(1),
@@ -1762,11 +1762,11 @@ async fn test_9c_in_band_errors_are_scrubbed_and_bounded() {
 }
 
 // ============================================================================
-// TEST 10 (M4): Bounded Lazy SSE Line & Body Limits (Responses API)
+// TEST 10: Bounded Lazy SSE Line & Body Limits (Responses API)
 // ============================================================================
 
 #[tokio::test]
-async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
+async fn test_10_responses_sse_bounds_and_lazy_line_parsing() {
     let ctx = ParseContext {
         connection_epoch: ConnectionEpoch::initial(),
         turn_id: TurnId::new(1),
@@ -1825,11 +1825,11 @@ async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
 }
 
 // ============================================================================
-// TEST 11 (H31): OpenAI Responses `reasoning.effort` Wire Serialization
+// TEST 11: OpenAI Responses `reasoning.effort` Wire Serialization
 // ============================================================================
 
 #[tokio::test]
-async fn test_11_h31_responses_reasoning_effort_serialization_and_omission() {
+async fn test_11_responses_reasoning_effort_serialization_and_omission() {
     let plan = base_plan(
         1,
         vec![msg(
@@ -1901,10 +1901,10 @@ async fn test_11_h31_responses_reasoning_effort_serialization_and_omission() {
 
     // 11F: End-to-end wire check through OpenAiResponsesProvider::stream_turn.
     let broker = Arc::new(MockHttpBroker::new(vec![Ok(json_ok(&json!({
-        "id": "resp_h31_wire_1",
+        "id": "resp_wire_1",
         "status": "completed",
         "output": [{
-            "id": "msg_h31_1",
+            "id": "msg_1",
             "type": "message",
             "role": "assistant",
             "content": [{ "type": "output_text", "text": "Done." }]

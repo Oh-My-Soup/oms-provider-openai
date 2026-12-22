@@ -549,14 +549,8 @@ async fn finalize_chat_turn(
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
 
-    // ------------------------------------------------------------------------
-    // Refusal & `content_filter` Isolation (H12):
-    // Mirror `oms-provider-anthropic` and `oms-provider-google`: whenever a
-    // turn ended in refusal or `content_filter`, suppress/clear all tool calls
-    // (NEVER emit `ToolCallProposed` or return `ProviderFinishReason::ToolCalls`),
-    // isolate blocked content from canonical replay, emit `RefusalDiagnostic`,
-    // and prioritize `ContentFilter` / `Refusal` ahead of `ToolCalls`.
-    // ------------------------------------------------------------------------
+    // A refused or filtered turn never proposes tool calls and returns no content or
+    // replay attachments.
     let is_content_filter = acc.finish_reason_raw.as_deref() == Some("content_filter");
     let is_refusal = acc.had_refusal || acc.finish_reason_raw.as_deref() == Some("refusal");
 

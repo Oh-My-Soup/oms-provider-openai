@@ -1011,22 +1011,22 @@ async fn test_7_any_openai_provider_unified_polymorphism_and_json_fallback() {
 }
 
 // ============================================================================
-// TEST 9 (H12): Refusal & `content_filter` Suppress Tool Calls in Chat Completions
+// TEST 9: Refusal & `content_filter` Suppress Tool Calls in Chat Completions
 // ============================================================================
 
 #[tokio::test]
-async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_calls() {
+async fn test_9_chat_completions_refusal_and_content_filter_suppress_tool_calls() {
     let cfg = OpenAiChatCompletionsConfig::new(
         "https://api.openai.com/v1",
         "gpt-5",
-        ProviderAccountAffinity::new("acct-h12").unwrap(),
-        SecretHandleId::new("openai-h12-handle").unwrap(),
+        ProviderAccountAffinity::new("acct").unwrap(),
+        SecretHandleId::new("openai-handle").unwrap(),
     );
     let ctx = ParseContext {
         connection_epoch: ConnectionEpoch::initial(),
         turn_id: TurnId::new(1),
         covered_entries: vec![1],
-        base_projection_digest: ContentDigest::sha256_of(b"chat-h12"),
+        base_projection_digest: ContentDigest::sha256_of(b"chat"),
         compatibility_key: cfg.compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
@@ -1036,8 +1036,8 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
 
     // 9A: SSE stream with `delta.tool_calls` AND `delta.refusal`
     let refusal_sse = concat!(
-        "data: {\"id\":\"chatcmpl-h12-ref\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_ref_chat_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/passwd\\\"}\"}}]}}]}\n\n",
-        "data: {\"id\":\"chatcmpl-h12-ref\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Cannot access sensitive system files.\"},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\"total_tokens\":29}}\n\n",
+        "data: {\"id\":\"chatcmpl-ref\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_ref_chat_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/passwd\\\"}\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-ref\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Cannot access sensitive system files.\"},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\"total_tokens\":29}}\n\n",
         "data: [DONE]\n\n"
     );
     let (tx1, rx1) = mpsc::channel(32);
@@ -1067,7 +1067,7 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
 
     // 9B: SSE stream with `delta.tool_calls` AND `finish_reason: "content_filter"`
     let cf_sse = concat!(
-        "data: {\"id\":\"chatcmpl-h12-cf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_cf_chat_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}]},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":6,\"total_tokens\":21}}\n\n",
+        "data: {\"id\":\"chatcmpl-cf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_cf_chat_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}]},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":6,\"total_tokens\":21}}\n\n",
         "data: [DONE]\n\n"
     );
     let (tx2, rx2) = mpsc::channel(32);
@@ -1096,7 +1096,7 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
 
     // 9C: Non-streaming JSON body containing both `message.refusal` and `message.tool_calls`
     let refusal_json = serde_json::to_vec(&json!({
-        "id": "chatcmpl-h12-json",
+        "id": "chatcmpl-json",
         "choices": [{
             "index": 0,
             "message": {
@@ -1131,22 +1131,22 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
 }
 
 // ============================================================================
-// TEST 10 (M4): Conflicting `tool_calls[0].id` Rejection & Clean `fn_name` Accumulation
+// TEST 10: Conflicting `tool_calls[0].id` Rejection & Clean `fn_name` Accumulation
 // ============================================================================
 
 #[tokio::test]
-async fn test_10_m4_chat_completions_conflicting_tool_call_id_and_fn_name_accumulation() {
+async fn test_10_chat_completions_conflicting_tool_call_id_and_fn_name_accumulation() {
     let cfg = OpenAiChatCompletionsConfig::new(
         "https://api.openai.com/v1",
         "gpt-5",
-        ProviderAccountAffinity::new("acct-m4").unwrap(),
-        SecretHandleId::new("openai-m4-handle").unwrap(),
+        ProviderAccountAffinity::new("acct").unwrap(),
+        SecretHandleId::new("openai-handle").unwrap(),
     );
     let ctx = ParseContext {
         connection_epoch: ConnectionEpoch::initial(),
         turn_id: TurnId::new(1),
         covered_entries: vec![1],
-        base_projection_digest: ContentDigest::sha256_of(b"chat-m4"),
+        base_projection_digest: ContentDigest::sha256_of(b"chat"),
         compatibility_key: cfg.compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
@@ -1214,11 +1214,11 @@ async fn test_10_m4_chat_completions_conflicting_tool_call_id_and_fn_name_accumu
 }
 
 // ============================================================================
-// TEST 11 (M4): Chat Completions HTTP 401 Scrubbing & Bounded Lazy SSE Parsing
+// TEST 11: Chat Completions HTTP 401 Scrubbing & Bounded Lazy SSE Parsing
 // ============================================================================
 
 #[tokio::test]
-async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
+async fn test_11_chat_completions_http_error_scrubbing_and_sse_bounds() {
     // 11A: HTTP 401 error excerpt scrubbing
     let endpoint = "http://127.0.0.1:8000/v1/chat/completions";
     let err_json = serde_json::to_vec(&json!({
@@ -1341,11 +1341,11 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
 }
 
 // ============================================================================
-// TEST 12 (H31): Chat Completions Explicit `reasoning_effort` & Opt-Out
+// TEST 12: Chat Completions Explicit `reasoning_effort` & Opt-Out
 // ============================================================================
 
 #[test]
-fn test_12_h31_chat_completions_reasoning_effort_and_opt_out() {
+fn test_12_chat_completions_reasoning_effort_and_opt_out() {
     let plan = mk_plan(
         1,
         "o4-mini",
@@ -1366,8 +1366,8 @@ fn test_12_h31_chat_completions_reasoning_effort_and_opt_out() {
     let direct_cfg = OpenAiChatCompletionsConfig::new(
         "https://api.openai.com/v1/chat/completions",
         "o4-mini",
-        ProviderAccountAffinity::new("acct-h31-direct").unwrap(),
-        SecretHandleId::new("openai-h31-handle").unwrap(),
+        ProviderAccountAffinity::new("acct-direct").unwrap(),
+        SecretHandleId::new("openai-handle").unwrap(),
     )
     .with_compat(ChatCompletionsCompat::default())
     .with_reasoning_effort("high");
@@ -1381,8 +1381,8 @@ fn test_12_h31_chat_completions_reasoning_effort_and_opt_out() {
     let off_cfg = OpenAiChatCompletionsConfig::new(
         "https://api.openai.com/v1/chat/completions",
         "o4-mini",
-        ProviderAccountAffinity::new("acct-h31-off").unwrap(),
-        SecretHandleId::new("openai-h31-handle").unwrap(),
+        ProviderAccountAffinity::new("acct-off").unwrap(),
+        SecretHandleId::new("openai-handle").unwrap(),
     )
     .with_reasoning_effort("off");
     assert!(!off_cfg.compat.supports_reasoning_effort);
@@ -1394,8 +1394,8 @@ fn test_12_h31_chat_completions_reasoning_effort_and_opt_out() {
     let opt_out_cfg = OpenAiChatCompletionsConfig::new(
         "https://legacy.example.com/v1/chat/completions",
         "legacy-model",
-        ProviderAccountAffinity::new("acct-h31-optout").unwrap(),
-        SecretHandleId::new("openai-h31-handle").unwrap(),
+        ProviderAccountAffinity::new("acct-optout").unwrap(),
+        SecretHandleId::new("openai-handle").unwrap(),
     )
     .with_compat(ChatCompletionsCompat::default().with_supports_reasoning_effort(false))
     .with_reasoning_effort("high");
