@@ -33,7 +33,7 @@ use crate::{
     parse::{ParseContext, is_sse_response, parse_responses_body, parse_responses_stream},
 };
 
-/// OpenAI Responses API provider (OMS v2 Slot 1).
+/// `OpenAI` Responses API provider (OMS v2 Slot 1).
 ///
 /// # Security Boundaries (RFC-0001 R19, B5)
 /// - Holds ONLY an [`Arc<dyn HttpCredentialBroker>`] and an opaque [`oms_contracts::SecretHandleId`].
@@ -131,7 +131,7 @@ impl OpenAiResponsesProvider {
         }
     }
 
-    /// Build the brokered [`HttpBrokerRequest`] for an encoded OpenAI Responses request.
+    /// Build the brokered [`HttpBrokerRequest`] for an encoded `OpenAI` Responses request.
     ///
     /// Strictly passes [`OpenAiResponsesConfig::secret_handle`] to the host broker and
     /// NEVER embeds raw credentials in `headers` or `body`.
@@ -140,8 +140,8 @@ impl OpenAiResponsesProvider {
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
-        let body_bytes =
-            serde_json::to_vec(&encoded.body).map_err(|e| OpenAiError::Json(e.to_string()))?;
+        let body_bytes = serde_json::to_vec(&encoded.body)
+            .map_err(|error| OpenAiError::Json(error.to_string()))?;
 
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -198,7 +198,7 @@ impl OpenAiResponsesProvider {
                 let host_calls: Vec<_> = msg
                     .content
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::ToolCall(spec)
                             if spec.execution_owner == ExecutionOwner::Host =>
                         {
@@ -258,10 +258,13 @@ impl OpenAiResponsesProvider {
                 break;
             }
         }
-        if let Some(end_idx) = leading_sys_end {
+        if let (Some(first), Some(last)) = (
+            messages.first(),
+            leading_sys_end.and_then(|end_idx| messages.get(end_idx)),
+        ) {
             protected_spans.push(SpanRange {
-                start_entry: messages[0].entry_id,
-                end_entry: messages[end_idx].entry_id,
+                start_entry: first.entry_id,
+                end_entry: last.entry_id,
             });
         }
 
@@ -269,7 +272,7 @@ impl OpenAiResponsesProvider {
         let entry_to_index: HashMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.entry_id, i))
+            .map(|(i, message)| (message.entry_id, i))
             .collect();
 
         for att in &plan.replay_attachments {
@@ -362,8 +365,8 @@ impl OpenAiResponsesProvider {
                 let is_prefix = cont
                     .acknowledged_input
                     .iter()
-                    .enumerate()
-                    .all(|(i, id)| messages[i].entry_id == *id);
+                    .zip(messages)
+                    .all(|(id, message)| message.entry_id == *id);
                 if is_prefix {
                     let pos = u32::try_from(cont.acknowledged_input.len() - 1).unwrap_or(u32::MAX);
                     warm_boundaries.insert(pos);
@@ -516,22 +519,19 @@ fn estimate_plan_token_cost(config: &OpenAiResponsesConfig, plan: &ProviderReque
     for msg in &plan.messages {
         for block in &msg.content {
             match block {
-                ContentBlock::Text { text } => {
-                    total_bytes = total_bytes.saturating_add(text.len() as u64);
-                }
-                ContentBlock::Reasoning { text, .. } => {
+                ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
                     total_bytes = total_bytes.saturating_add(text.len() as u64);
                 }
                 ContentBlock::ToolCall(spec) => {
                     total_bytes = total_bytes.saturating_add(spec.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&spec.arguments_json) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(serialized) = serde_json::to_string(&spec.arguments_json) {
+                        total_bytes = total_bytes.saturating_add(serialized.len() as u64);
                     }
                 }
                 ContentBlock::ToolResult(res) => {
                     total_bytes = total_bytes.saturating_add(res.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&res.outcome) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(serialized) = serde_json::to_string(&res.outcome) {
+                        total_bytes = total_bytes.saturating_add(serialized.len() as u64);
                     }
                 }
                 ContentBlock::ImageRef { media_type, .. } => {
@@ -541,8 +541,8 @@ fn estimate_plan_token_cost(config: &OpenAiResponsesConfig, plan: &ProviderReque
                     media_type, label, ..
                 } => {
                     total_bytes = total_bytes.saturating_add(media_type.len() as u64);
-                    if let Some(l) = label {
-                        total_bytes = total_bytes.saturating_add(l.len() as u64);
+                    if let Some(label_text) = label {
+                        total_bytes = total_bytes.saturating_add(label_text.len() as u64);
                     }
                 }
                 ContentBlock::Redacted { reason, .. } => {
@@ -556,8 +556,8 @@ fn estimate_plan_token_cost(config: &OpenAiResponsesConfig, plan: &ProviderReque
         total_bytes = total_bytes
             .saturating_add(tool.tool_id.len() as u64)
             .saturating_add(tool.description.len() as u64);
-        if let Ok(s) = serde_json::to_string(&tool.input_schema_json) {
-            total_bytes = total_bytes.saturating_add(s.len() as u64);
+        if let Ok(serialized) = serde_json::to_string(&tool.input_schema_json) {
+            total_bytes = total_bytes.saturating_add(serialized.len() as u64);
         }
     }
 
@@ -572,14 +572,14 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
                 let code = err
                     .get("code")
                     .and_then(Value::as_str)
-                    .map(|c| crate::error::scrub_and_truncate_excerpt(c, 128));
+                    .map(|code| crate::error::scrub_and_truncate_excerpt(code, 128));
                 if let Some(msg) = err.get("message").and_then(Value::as_str) {
                     return (code, crate::error::scrub_and_truncate_excerpt(msg, 512));
                 }
             }
         }
     }
-    let slice = &body[..body.len().min(8 * 1024)];
+    let slice = body.chunks(8 * 1024).next().unwrap_or_default();
     let text = String::from_utf8_lossy(slice);
     (
         None,

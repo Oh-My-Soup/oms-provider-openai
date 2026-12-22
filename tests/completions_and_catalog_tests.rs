@@ -3,6 +3,7 @@
 //! integration tests for `oms-provider-openai`.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -75,9 +76,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -356,7 +357,7 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
     let expected_thinking = "Analyzing prompt. Checking invariants. Step 1: UTF-8 🦀 ok.";
     let streamed_reasoning: String = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|event| match event {
             ProviderEvent::ReasoningDelta { delta } => Some(delta.as_str()),
             _ => None,
         })
@@ -370,7 +371,7 @@ async fn test_1_live_sse_server_reasoning_content_and_split_think_tags() {
     // Verify user-visible text has ZERO raw `<think>` or `</think>` tags!
     let streamed_text: String = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|event| match event {
             ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
             _ => None,
         })
@@ -460,9 +461,9 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
     ];
 
     let mut turn1_sse = String::new();
-    for c in &turn1_chunks {
+    for chunk in &turn1_chunks {
         turn1_sse.push_str("data: ");
-        turn1_sse.push_str(&serde_json::to_string(c).unwrap());
+        turn1_sse.push_str(&serde_json::to_string(chunk).unwrap());
         turn1_sse.push_str("\n\n");
     }
     turn1_sse.push_str("data: [DONE]\n\n");
@@ -544,7 +545,7 @@ async fn test_2_multi_tool_delta_across_6_sse_chunks_and_turn_2_tool_replay() {
 
     let arg_delta_count = ev1
         .iter()
-        .filter(|e| matches!(e, ProviderEvent::ToolCallArgumentsDelta { .. }))
+        .filter(|event| matches!(event, ProviderEvent::ToolCallArgumentsDelta { .. }))
         .count();
     assert_eq!(arg_delta_count, 6);
 
@@ -752,8 +753,8 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
         other => panic!("expected MalformedNativeCorrelation(DuplicateCallId), got {other:?}"),
     }
     assert!(
-        !ev_dup.iter().any(|e| matches!(
-            e,
+        !ev_dup.iter().any(|event| matches!(
+            event,
             ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
         )),
         "ZERO ToolCallProposed or Completed events may be emitted for malformed B4 batch"
@@ -773,8 +774,8 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
             ..
         }
     ));
-    assert!(!ev_miss.iter().any(|e| matches!(
-        e,
+    assert!(!ev_miss.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -786,8 +787,8 @@ async fn test_3_b4_malformed_duplicate_missing_call_ids_and_invalid_json_rejecte
         .expect_err("invalid JSON tool arguments MUST fail closed");
     let ev_bad = drain_events(rx_bad).await;
     assert!(matches!(err_bad, OpenAiError::MalformedResponse(_)));
-    assert!(!ev_bad.iter().any(|e| matches!(
-        e,
+    assert!(!ev_bad.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -1021,7 +1022,9 @@ fn test_5_compat_flags_developer_role_max_tokens_reasoning_and_strip_thinking_hi
     assert_eq!(msgs[0]["role"], json!("system"));
     assert_eq!(msgs[1]["role"], json!("system"));
     assert!(
-        !msgs.iter().any(|m| m["role"] == json!("developer")),
+        !msgs
+            .iter()
+            .any(|message| message["role"] == json!("developer")),
         "supportsDeveloperRole=false MUST emit zero developer roles"
     );
     assert_eq!(msgs[3]["role"], json!("assistant"));
@@ -1150,8 +1153,8 @@ fn test_6_oms_agent_catalog_loader_local_vllm_fixture_redaction_and_env_fallback
     );
 
     // Verify Debug output prints `<redacted>` and contains ZERO bytes of the fixture `apiKey`!
-    let profile_dbg = format!("{:?}", profile);
-    let bundle_dbg = format!("{:?}", loaded);
+    let profile_dbg = format!("{profile:?}");
+    let bundle_dbg = format!("{loaded:?}");
     assert!(profile_dbg.contains("<redacted>"));
     assert!(bundle_dbg.contains("<redacted>"));
     assert!(
@@ -1222,7 +1225,7 @@ efforts: ["low", "high", "xhigh"]
         env_loaded.profile.endpoint_url,
         "http://127.0.0.1:11434/v1/chat/completions"
     );
-    assert!(!format!("{:?}", env_loaded).contains(env_secret));
+    assert!(!format!("{env_loaded:?}").contains(env_secret));
     assert_eq!(
         String::from_utf8(env_loaded.redactor.redact_bytes(env_secret.as_bytes())).unwrap(),
         "[REDACTED]"
@@ -1353,19 +1356,19 @@ async fn test_7_any_openai_provider_unified_polymorphism_and_json_fallback() {
     );
 
     let mut collected_texts = Vec::new();
-    for p in &providers {
-        assert_eq!(p.provider_id(), PROVIDER_MODULE_ID);
-        let constraints = p.projection_constraints(&plan).await.unwrap();
+    for provider in &providers {
+        assert_eq!(provider.provider_id(), PROVIDER_MODULE_ID);
+        let constraints = provider.projection_constraints(&plan).await.unwrap();
         assert!(constraints.estimated_input_cost > 0);
 
         let (tx, _rx) = mpsc::channel(32);
-        let res = p.stream_turn(plan.clone(), tx).await.unwrap();
+        let res = provider.stream_turn(plan.clone(), tx).await.unwrap();
         assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
 
         let visible: String = res
             .assistant_content
             .iter()
-            .filter_map(|b| match b {
+            .filter_map(|block| match block {
                 ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
@@ -1451,8 +1454,8 @@ async fn test_8_catalog_build_provider_end_to_end_live_epochs_and_unclosed_think
 
     let env_token = "sk-synthetic-env-indirection-token-314159";
     let loaded =
-        load_live_model_from_agent_dir_with_env(tmp.path(), None, Some(epochs.clone()), |k| {
-            if k == "LOCAL_VLLM_TEST_TOKEN" {
+        load_live_model_from_agent_dir_with_env(tmp.path(), None, Some(epochs.clone()), |name| {
+            if name == "LOCAL_VLLM_TEST_TOKEN" {
                 Some(env_token.to_owned())
             } else {
                 None
@@ -1506,7 +1509,7 @@ async fn test_8_catalog_build_provider_end_to_end_live_epochs_and_unclosed_think
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, ProviderEvent::TextDelta { .. })),
+            .any(|event| matches!(event, ProviderEvent::TextDelta { .. })),
         "unclosed <think> block at EOF MUST NOT leak into visible TextDelta"
     );
 }
@@ -1551,14 +1554,17 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
         res1.tool_calls.is_empty(),
         "refused chat turn MUST clear tool_calls"
     );
-    assert!(res1.assistant_content.is_empty());
-    assert!(res1.replay_attachments.is_empty());
+    assert_eq!(res1.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(
+        res1.replay_attachments,
+        [] as [oms_contracts::ReplayAttachment; 0]
+    );
     assert!(
         !ev1.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
-    assert!(ev1.iter().any(|e| matches!(
-        e,
+    assert!(ev1.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic { message, .. } if message.contains("sensitive system files")
     )));
 
@@ -1578,13 +1584,13 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
         res2.tool_calls.is_empty(),
         "content_filter chat turn MUST clear tool_calls"
     );
-    assert!(res2.assistant_content.is_empty());
+    assert_eq!(res2.assistant_content, [] as [ContentBlock; 0]);
     assert!(
         !ev2.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
-    assert!(ev2.iter().any(|e| matches!(
-        e,
+    assert!(ev2.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic {
             provider_code: Some(code),
             ..
@@ -1619,11 +1625,11 @@ async fn test_9_h12_chat_completions_refusal_and_content_filter_suppress_tool_ca
     drop(tx3);
     let ev3 = drain_events(rx3).await;
     assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
-    assert!(res3.tool_calls.is_empty());
-    assert!(res3.assistant_content.is_empty());
+    assert_eq!(res3.tool_calls, [] as [oms_contracts::ToolCallSpec; 0]);
+    assert_eq!(res3.assistant_content, [] as [ContentBlock; 0]);
     assert!(
         !ev3.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
 }
 
@@ -1671,8 +1677,8 @@ async fn test_10_m4_chat_completions_conflicting_tool_call_id_and_fn_name_accumu
             ..
         } if cid == "call_second_evil_id"
     ));
-    assert!(!ev1.iter().any(|e| matches!(
-        e,
+    assert!(!ev1.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -1810,14 +1816,18 @@ async fn test_11_m4_chat_completions_http_error_scrubbing_and_sse_bounds() {
     let err_line = parse_chat_completions_stream(oversize_line.as_bytes(), &ctx, &alloc, &tx_line)
         .await
         .expect_err("oversize chat SSE line must be rejected");
-    assert!(matches!(err_line, OpenAiError::MalformedResponse(ref m) if m.contains("line length")));
+    assert!(
+        matches!(err_line, OpenAiError::MalformedResponse(ref message) if message.contains("line length"))
+    );
 
     let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
     let (tx_body, _rx_body) = mpsc::channel(8);
     let err_body = parse_chat_completions_stream(&oversize_body, &ctx, &alloc, &tx_body)
         .await
         .expect_err("oversize chat SSE body must be rejected");
-    assert!(matches!(err_body, OpenAiError::MalformedResponse(ref m) if m.contains("body length")));
+    assert!(
+        matches!(err_body, OpenAiError::MalformedResponse(ref message) if message.contains("body length"))
+    );
 }
 
 // ============================================================================

@@ -23,10 +23,10 @@ pub const PROVIDER_VERSION: &str = "0.1.0";
 /// API family tag embedded in [`ReplayCompatibilityKey`].
 pub const OPENAI_RESPONSES_API_FAMILY: &str = "openai_responses";
 
-/// Default OpenAI Responses API endpoint URL.
+/// Default `OpenAI` Responses API endpoint URL.
 pub const DEFAULT_OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 
-/// Default OpenAI Codex Responses endpoint URL.
+/// Default `OpenAI` Codex Responses endpoint URL.
 pub const DEFAULT_CODEX_RESPONSES_ENDPOINT: &str =
     "https://chatgpt.com/backend-api/codex/responses";
 
@@ -48,7 +48,7 @@ pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
 /// tokens (RFC-0001 §4.3, R19, B5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAiResponsesConfig {
-    /// Target OpenAI / Codex Responses endpoint URL.
+    /// Target `OpenAI` / Codex Responses endpoint URL.
     pub endpoint_url: String,
     /// Default model identifier (used when `ProviderRequestPlan::model` is empty).
     pub model: String,
@@ -79,10 +79,10 @@ pub struct OpenAiResponsesConfig {
     /// Whether to request SSE streaming (`"stream": true`).
     #[serde(default = "default_true")]
     pub stream: bool,
-    /// Optional OpenAI Responses `store` flag (`Some(true)` / `Some(false)` / `None` to omit).
+    /// Optional `OpenAI` Responses `store` flag (`Some(true)` / `Some(false)` / `None` to omit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_responses: Option<bool>,
-    /// Optional reasoning effort forwarded to OpenAI Responses (`"minimal"`, `"low"`,
+    /// Optional reasoning effort forwarded to `OpenAI` Responses (`"minimal"`, `"low"`,
     /// `"medium"`, `"high"`, `"xhigh"`). Values `"off"` / `"none"` / `"disabled"` omit
     /// the `"reasoning"` field on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +93,10 @@ const fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde default for the Option field continuation_ttl_ms"
+)]
 const fn default_continuation_ttl_ms() -> Option<u64> {
     Some(DEFAULT_CONTINUATION_TTL_MS)
 }
@@ -282,6 +286,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider suitable for live `oms-runtime` integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "fields are named after the fencing epochs in EpochSnapshot"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -336,8 +344,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

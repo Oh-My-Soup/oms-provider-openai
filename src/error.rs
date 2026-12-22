@@ -113,27 +113,32 @@ impl From<OpenAiError> for SdkError {
 const REDACTED_CREDENTIAL: &str = "[REDACTED]";
 const MAX_ERROR_SCAN_BYTES: usize = 8 * 1024;
 
-fn is_secret_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
+fn is_secret_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
         || matches!(
-            b,
+            byte,
             b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~' | b'*' | b':'
         )
 }
 
 fn scan_secret_token_end(bytes: &[u8], start: usize) -> usize {
     let mut end = start;
-    while end < bytes.len() && is_secret_token_byte(bytes[end]) {
+    while bytes
+        .get(end)
+        .is_some_and(|&byte| is_secret_token_byte(byte))
+    {
         end += 1;
     }
-    while end > start && matches!(bytes[end - 1], b'.' | b',' | b';' | b':') {
+    while end > start && matches!(bytes.get(end - 1), Some(b'.' | b',' | b';' | b':')) {
         end -= 1;
     }
     end
 }
 
 fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
 }
 
 fn match_named_secret_param(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -144,13 +149,13 @@ fn match_named_secret_param(bytes: &[u8], start: usize) -> Option<(usize, usize)
         b"api-key",
         b"apikey",
     ];
-    let rest = &bytes[start..];
+    let rest = bytes.get(start..)?;
 
-    let (key_len, allow_colon) = if let Some(k) = COLON_OR_EQ_KEYS
+    let (key_len, allow_colon) = if let Some(key) = COLON_OR_EQ_KEYS
         .iter()
-        .find(|k| starts_with_ignore_ascii_case(rest, k))
+        .find(|key| starts_with_ignore_ascii_case(rest, key))
     {
-        (k.len(), true)
+        (key.len(), true)
     } else if starts_with_ignore_ascii_case(rest, b"key") {
         (3, false)
     } else {
@@ -158,31 +163,31 @@ fn match_named_secret_param(bytes: &[u8], start: usize) -> Option<(usize, usize)
     };
 
     let mut pos = start + key_len;
-    if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+    if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
         pos += 1;
     }
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
         pos += 1;
     }
-    if pos >= bytes.len() {
-        return None;
-    }
-    let sep = bytes[pos];
+    let sep = *bytes.get(pos)?;
     if sep == b'=' || (allow_colon && sep == b':') {
         pos += 1;
     } else {
         return None;
     }
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
         pos += 1;
     }
-    if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+    if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
         pos += 1;
     }
     // If value is itself `Bearer <tok>`, keep `Bearer ` and scrub `<tok>`.
-    if starts_with_ignore_ascii_case(&bytes[pos..], b"bearer") {
+    if bytes
+        .get(pos..)
+        .is_some_and(|value| starts_with_ignore_ascii_case(value, b"bearer"))
+    {
         let mut ws = pos + 6;
-        while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+        while matches!(bytes.get(ws), Some(b' ' | b'\t')) {
             ws += 1;
         }
         if ws > pos + 6 {
@@ -208,28 +213,39 @@ pub(crate) fn scrub_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
 
-    while i < bytes.len() {
-        let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+    while let Some(tail) = bytes.get(i..).filter(|tail| !tail.is_empty()) {
+        let prev = i
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .copied();
         let at_word_boundary =
-            prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'-');
-        let at_prefix_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric());
+            prev.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_' && byte != b'-');
+        let at_prefix_boundary = prev.is_none_or(|byte| !byte.is_ascii_alphanumeric());
 
         if at_word_boundary {
             if let Some((prefix_end, val_end)) = match_named_secret_param(bytes, i) {
+                #[expect(
+                    clippy::string_slice,
+                    reason = "i is a char boundary and prefix_end follows ASCII bytes"
+                )]
                 out.push_str(&input[i..prefix_end]);
                 out.push_str(REDACTED_CREDENTIAL);
                 i = val_end;
                 continue;
             }
 
-            if starts_with_ignore_ascii_case(&bytes[i..], b"bearer") {
+            if starts_with_ignore_ascii_case(tail, b"bearer") {
                 let mut ws = i + 6;
-                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                while matches!(bytes.get(ws), Some(b' ' | b'\t')) {
                     ws += 1;
                 }
                 if ws > i + 6 {
                     let val_end = scan_secret_token_end(bytes, ws);
                     if val_end > ws {
+                        #[expect(
+                            clippy::string_slice,
+                            reason = "i is a char boundary and ws follows ASCII bytes"
+                        )]
                         out.push_str(&input[i..ws]);
                         out.push_str(REDACTED_CREDENTIAL);
                         i = val_end;
@@ -240,14 +256,14 @@ pub(crate) fn scrub_credentials(input: &str) -> String {
         }
 
         if at_prefix_boundary {
-            if bytes[i..].starts_with(b"sk-") {
+            if tail.starts_with(b"sk-") {
                 let val_end = scan_secret_token_end(bytes, i + 3);
                 if val_end > i + 3 {
                     out.push_str(REDACTED_CREDENTIAL);
                     i = val_end;
                     continue;
                 }
-            } else if bytes[i..].starts_with(b"AIza") {
+            } else if tail.starts_with(b"AIza") {
                 let val_end = scan_secret_token_end(bytes, i + 4);
                 if val_end > i + 4 {
                     out.push_str(REDACTED_CREDENTIAL);
@@ -257,6 +273,11 @@ pub(crate) fn scrub_credentials(input: &str) -> String {
             }
         }
 
+        #[expect(
+            clippy::expect_used,
+            clippy::string_slice,
+            reason = "i is below input.len() and only advances by whole chars or past ASCII bytes"
+        )]
         let ch = input[i..].chars().next().expect("i < bytes.len()");
         out.push(ch);
         i += ch.len_utf8();
@@ -268,6 +289,10 @@ pub(crate) fn scrub_credentials(input: &str) -> String {
 /// Scrub credential patterns from a bounded prefix of `raw` and truncate to `max_bytes`
 /// on a valid UTF-8 character boundary.
 pub(crate) fn scrub_and_truncate_excerpt(raw: &str, max_bytes: usize) -> String {
+    #[expect(
+        clippy::string_slice,
+        reason = "end is walked back to a char boundary before slicing"
+    )]
     let bounded = if raw.len() <= MAX_ERROR_SCAN_BYTES {
         raw
     } else {
@@ -281,15 +306,19 @@ pub(crate) fn scrub_and_truncate_excerpt(raw: &str, max_bytes: usize) -> String 
     truncate_utf8(&scrubbed, max_bytes)
 }
 
-pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = s[..end].to_owned();
+    #[expect(
+        clippy::string_slice,
+        reason = "end is walked back to a char boundary before slicing"
+    )]
+    let mut out = text[..end].to_owned();
     out.push_str("...");
     out
 }

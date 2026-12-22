@@ -250,7 +250,7 @@ pub fn load_default_oms_live_model(
     if let Some(agent_dir) = default_oms_agent_dir() {
         load_live_model_from_agent_dir(&agent_dir, None, epochs)
     } else {
-        load_live_model_from_files(None, None, None, epochs, |k| std::env::var(k).ok())
+        load_live_model_from_files(None, None, None, epochs, |name| std::env::var(name).ok())
     }
 }
 
@@ -262,8 +262,8 @@ pub fn load_live_model_from_agent_dir(
     role_or_spec_override: Option<&str>,
     epochs: Option<LiveEpochFence>,
 ) -> Result<LoadedLiveModelProfile, OpenAiError> {
-    load_live_model_from_agent_dir_with_env(agent_dir, role_or_spec_override, epochs, |k| {
-        std::env::var(k).ok()
+    load_live_model_from_agent_dir_with_env(agent_dir, role_or_spec_override, epochs, |name| {
+        std::env::var(name).ok()
     })
 }
 
@@ -303,11 +303,11 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let config_yaml_opt = match config_yml_path {
-        Some(p) => read_optional_regular_file(p)?,
+        Some(path) => read_optional_regular_file(path)?,
         None => None,
     };
     let models_yaml_opt = match models_yml_path {
-        Some(p) => read_optional_regular_file(p)?,
+        Some(path) => read_optional_regular_file(path)?,
         None => None,
     };
 
@@ -342,17 +342,17 @@ pub fn load_live_model_from_yaml_strs(
         models_yaml,
         role_or_spec_override,
         epochs,
-        &|k| std::env::var(k).ok(),
+        &|name| std::env::var(name).ok(),
     )
 }
 
 fn read_optional_regular_file(path: &Path) -> Result<Option<String>, OpenAiError> {
     let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
             return Err(OpenAiError::InvalidConfig(format!(
-                "failed to stat `{}`: {e}",
+                "failed to stat `{}`: {error}",
                 path.display()
             )));
         }
@@ -369,8 +369,8 @@ fn read_optional_regular_file(path: &Path) -> Result<Option<String>, OpenAiError
             path.display()
         )));
     }
-    let content = fs::read_to_string(path).map_err(|e| {
-        OpenAiError::InvalidConfig(format!("failed to read `{}`: {e}", path.display()))
+    let content = fs::read_to_string(path).map_err(|error| {
+        OpenAiError::InvalidConfig(format!("failed to read `{}`: {error}", path.display()))
     })?;
     Ok(Some(content))
 }
@@ -422,7 +422,7 @@ where
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             OpenAiError::InvalidConfig(format!(
                 "provider `{provider_id}` contains a model entry missing a non-empty `id`"
@@ -434,7 +434,7 @@ where
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .unwrap_or(&model_id)
         .to_owned();
 
@@ -457,7 +457,7 @@ where
         .get("baseUrl")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             OpenAiError::InvalidConfig(format!(
                 "provider `{provider_id}` in models.yml is missing a non-empty `baseUrl`"
@@ -469,7 +469,7 @@ where
         .and_then(Value::as_str)
         .or_else(|| provider_val.get("api").and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|value| !value.is_empty());
 
     let api_kind = parse_api_kind(api_str, base_url)?;
     let endpoint_url = match api_kind {
@@ -514,8 +514,8 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let api_key = env_lookup("OPENAI_API_KEY")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             OpenAiError::InvalidConfig(
                 "neither ~/.oms/agent/models.yml nor non-empty OPENAI_API_KEY environment variable was found"
@@ -529,16 +529,16 @@ where
     };
 
     let base_url = env_lookup("OPENAI_BASE_URL")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_ENV_OPENAI_BASE_URL.to_owned());
 
     let raw_spec = resolve_target_selector(config_doc.as_ref(), role_or_spec_override, env_lookup)
         .unwrap_or_else(|| DEFAULT_ENV_MODEL_SPEC.to_owned());
 
     let (provider_id, model_and_effort) = match raw_spec.split_once('/') {
-        Some((p, rest)) if !p.trim().is_empty() && !rest.trim().is_empty() => {
-            (p.trim().to_owned(), rest.trim())
+        Some((prefix, rest)) if !prefix.trim().is_empty() && !rest.trim().is_empty() => {
+            (prefix.trim().to_owned(), rest.trim())
         }
         _ => ("openai".to_owned(), raw_spec.trim()),
     };
@@ -601,9 +601,9 @@ fn register_brokered_profile(
         ));
     }
 
-    let parsed_url = Url::parse(&meta.endpoint_url).map_err(|e| {
+    let parsed_url = Url::parse(&meta.endpoint_url).map_err(|error| {
         OpenAiError::InvalidConfig(format!(
-            "invalid resolved endpoint URL `{}`: {e}",
+            "invalid resolved endpoint URL `{}`: {error}",
             meta.endpoint_url
         ))
     })?;
@@ -624,8 +624,8 @@ fn register_brokered_profile(
     );
     let max_pattern_bytes = DEFAULT_MAX_PATTERN_BYTES.max(api_key.len());
     let redactor = StreamingLiteralRedactor::new(vec![protected_secret.clone()], max_pattern_bytes)
-        .map_err(|e| {
-            OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {e}"))
+        .map_err(|error| {
+            OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
         })?;
 
     let fence = epochs.unwrap_or_default();
@@ -673,14 +673,14 @@ where
 
     if let Some(ov) = role_or_spec_override
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
     {
         // Check if override names a role in `config.yml` `modelRoles.<role>` first!
         if let Some(mapped) = roles_map
-            .and_then(|m| m.get(ov))
+            .and_then(|table| table.get(ov))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
         {
             return Some(mapped.to_owned());
         }
@@ -688,17 +688,17 @@ where
     }
 
     if let Some(default_role) = roles_map
-        .and_then(|m| m.get("default"))
+        .and_then(|table| table.get("default"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
     {
         return Some(default_role.to_owned());
     }
 
     env_lookup("OMS_MODEL")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn select_provider_and_model<'a>(
@@ -708,7 +708,7 @@ fn select_provider_and_model<'a>(
     if let Some((prov_raw, rest_raw)) = spec.split_once('/') {
         let prov_id = prov_raw.trim();
         let rest = rest_raw.trim();
-        let (k, prov_val) = providers_obj.get_key_value(prov_id).ok_or_else(|| {
+        let (provider_key, prov_val) = providers_obj.get_key_value(prov_id).ok_or_else(|| {
             OpenAiError::InvalidConfig(format!(
                 "provider `{prov_id}` referenced by model selector `{spec}` was not found in models.yml"
             ))
@@ -725,14 +725,16 @@ fn select_provider_and_model<'a>(
         let (model_id, effort_opt) = split_model_and_effort(rest, Some(models_arr));
         let model_val = models_arr
             .iter()
-            .find(|m| m.get("id").and_then(Value::as_str).map(str::trim) == Some(model_id.as_str()))
+            .find(|model| {
+                model.get("id").and_then(Value::as_str).map(str::trim) == Some(model_id.as_str())
+            })
             .ok_or_else(|| {
                 OpenAiError::InvalidConfig(format!(
                     "model `{model_id}` under provider `{prov_id}` was not found in models.yml"
                 ))
             })?;
 
-        return Ok((k.as_str(), prov_val, model_val, effort_opt));
+        return Ok((provider_key.as_str(), prov_val, model_val, effort_opt));
     }
 
     // Unqualified `model[:effort]` selector: search across providers in order.
@@ -741,10 +743,9 @@ fn select_provider_and_model<'a>(
             continue;
         };
         let (model_id, effort_opt) = split_model_and_effort(spec.trim(), Some(models_arr));
-        if let Some(model_val) = models_arr
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str).map(str::trim) == Some(model_id.as_str()))
-        {
+        if let Some(model_val) = models_arr.iter().find(|model| {
+            model.get("id").and_then(Value::as_str).map(str::trim) == Some(model_id.as_str())
+        }) {
             return Ok((prov_key.as_str(), prov_val, model_val, effort_opt));
         }
     }
@@ -778,7 +779,7 @@ fn split_model_and_effort(
     if let Some(models) = models_in_provider {
         let exact_exists = models
             .iter()
-            .any(|m| m.get("id").and_then(Value::as_str).map(str::trim) == Some(trimmed));
+            .any(|model| model.get("id").and_then(Value::as_str).map(str::trim) == Some(trimmed));
         if exact_exists {
             return (trimmed.to_owned(), None);
         }
@@ -850,40 +851,40 @@ fn apply_compat_overlay(
         return Ok(());
     };
 
-    if let Some(v) = obj.get("supportsDeveloperRole").and_then(Value::as_bool) {
-        compat.supports_developer_role = v;
+    if let Some(value) = obj.get("supportsDeveloperRole").and_then(Value::as_bool) {
+        compat.supports_developer_role = value;
     }
-    if let Some(v) = obj.get("supportsReasoningEffort").and_then(Value::as_bool) {
-        compat.set_supports_reasoning_effort(v);
+    if let Some(value) = obj.get("supportsReasoningEffort").and_then(Value::as_bool) {
+        compat.set_supports_reasoning_effort(value);
     }
-    if let Some(v) = obj.get("includeReasoningEffort").and_then(Value::as_bool) {
-        compat.set_include_reasoning_effort(v);
+    if let Some(value) = obj.get("includeReasoningEffort").and_then(Value::as_bool) {
+        compat.set_include_reasoning_effort(value);
     }
-    if let Some(v) = obj.get("thinkingFormat").and_then(Value::as_str) {
-        let trimmed = v.trim();
+    if let Some(value) = obj.get("thinkingFormat").and_then(Value::as_str) {
+        let trimmed = value.trim();
         compat.thinking_format = if trimmed.is_empty() {
             None
         } else {
             Some(trimmed.to_owned())
         };
     }
-    if let Some(v) = obj
+    if let Some(value) = obj
         .get("qwenTemplateReasoningEffort")
         .and_then(Value::as_bool)
     {
-        compat.qwen_template_reasoning_effort = v;
+        compat.qwen_template_reasoning_effort = value;
     }
-    if let Some(v) = obj.get("qwenPreserveThinking").and_then(Value::as_bool) {
-        compat.qwen_preserve_thinking = v;
+    if let Some(value) = obj.get("qwenPreserveThinking").and_then(Value::as_bool) {
+        compat.qwen_preserve_thinking = value;
     }
-    if let Some(v) = obj.get("stripThinkingHistory").and_then(Value::as_bool) {
-        compat.strip_thinking_history = v;
+    if let Some(value) = obj.get("stripThinkingHistory").and_then(Value::as_bool) {
+        compat.strip_thinking_history = value;
     }
-    if let Some(v) = obj.get("supportsStore").and_then(Value::as_bool) {
-        compat.supports_store = v;
+    if let Some(value) = obj.get("supportsStore").and_then(Value::as_bool) {
+        compat.supports_store = value;
     }
-    if let Some(v) = obj.get("maxTokensField").and_then(Value::as_str) {
-        compat.max_tokens_field = MaxTokensField::from_str(v)?;
+    if let Some(value) = obj.get("maxTokensField").and_then(Value::as_str) {
+        compat.max_tokens_field = MaxTokensField::from_str(value)?;
     }
 
     Ok(())
@@ -901,18 +902,18 @@ where
         let trimmed = raw_key.trim();
         if let Some(env_var) = trimmed
             .strip_prefix("${")
-            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|value| value.strip_suffix('}'))
             .or_else(|| trimmed.strip_prefix('$'))
         {
             let var_name = env_var.trim();
             if !var_name.is_empty()
                 && var_name
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
                 if let Some(resolved) = env_lookup(var_name)
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
                 {
                     return Ok(resolved);
                 }
@@ -927,8 +928,8 @@ where
     }
 
     if let Some(fallback_env) = env_lookup("OPENAI_API_KEY")
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
     {
         return Ok(fallback_env);
     }
@@ -989,10 +990,10 @@ pub fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, OpenAiError> {
         }
 
         let mut indent = 0usize;
-        for b in without_comment.bytes() {
-            if b == b' ' {
+        for byte in without_comment.bytes() {
+            if byte == b' ' {
                 indent += 1;
-            } else if b == b'\t' {
+            } else if byte == b'\t' {
                 return Err(OpenAiError::InvalidConfig(format!(
                     "YAML tab indentation is not permitted at line {line_no}"
                 )));
@@ -1001,7 +1002,7 @@ pub fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, OpenAiError> {
             }
         }
 
-        let content = without_comment[indent..].trim_end();
+        let content = without_comment.trim_start_matches(' ').trim_end();
         if indent == 0 && (content == "---" || content == "...") {
             continue;
         }
@@ -1012,44 +1013,47 @@ pub fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, OpenAiError> {
         });
     }
 
-    if lines.is_empty() {
+    let Some(first_line) = lines.first() else {
         return Ok(Value::Object(Map::new()));
-    }
+    };
 
     let mut pos = 0usize;
-    let first_indent = lines[0].indent;
+    let first_indent = first_line.indent;
     let root = parse_yaml_block(&lines, &mut pos, first_indent)?;
-    if pos < lines.len() {
+    if let Some(trailing) = lines.get(pos) {
         return Err(OpenAiError::InvalidConfig(format!(
             "unexpected trailing YAML content at line {}",
-            lines[pos].line_no
+            trailing.line_no
         )));
     }
     Ok(root)
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`i` is the position of an ASCII `#`, so it is a char boundary"
+)]
 fn strip_yaml_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_double = false;
     let mut in_single = false;
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&byte) = bytes.get(i) {
         if in_double {
-            if b == b'\\' {
+            if byte == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == b'"' {
+            if byte == b'"' {
                 in_double = false;
             }
             i += 1;
             continue;
         }
         if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if byte == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
                 }
@@ -1059,10 +1063,10 @@ fn strip_yaml_comment(line: &str) -> &str {
             continue;
         }
 
-        match b {
+        match byte {
             b'"' => in_double = true,
             b'\'' => in_single = true,
-            b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+            b'#' if i == 0 || matches!(bytes.get(i - 1), Some(b' ' | b'\t')) => {
                 return line[..i].trim_end();
             }
             _ => {}
@@ -1078,18 +1082,19 @@ fn parse_yaml_block(
     pos: &mut usize,
     expected_indent: usize,
 ) -> Result<Value, OpenAiError> {
-    if *pos >= lines.len() || lines[*pos].indent < expected_indent {
+    let Some(first) = lines
+        .get(*pos)
+        .filter(|line| line.indent >= expected_indent)
+    else {
         return Ok(Value::Null);
-    }
-    let first = &lines[*pos];
+    };
     if strip_yaml_seq_marker(&first.content).is_some() {
         parse_yaml_sequence(lines, pos, first.indent)
     } else if split_yaml_mapping_line(&first.content, first.line_no)?.is_some() {
         parse_yaml_mapping(lines, pos, first.indent)
     } else {
-        let line = &lines[*pos];
         *pos += 1;
-        parse_yaml_scalar_or_flow(&line.content, line.line_no)
+        parse_yaml_scalar_or_flow(&first.content, first.line_no)
     }
 }
 
@@ -1100,8 +1105,7 @@ fn parse_yaml_mapping(
 ) -> Result<Value, OpenAiError> {
     let mut map = Map::new();
 
-    while *pos < lines.len() {
-        let line = &lines[*pos];
+    while let Some(line) = lines.get(*pos) {
         if line.indent < map_indent {
             break;
         }
@@ -1138,8 +1142,7 @@ fn parse_yaml_sequence(
 ) -> Result<Value, OpenAiError> {
     let mut arr = Vec::new();
 
-    while *pos < lines.len() {
-        let line = &lines[*pos];
+    while let Some(line) = lines.get(*pos) {
         if line.indent < seq_indent {
             break;
         }
@@ -1159,8 +1162,8 @@ fn parse_yaml_sequence(
         *pos += 1;
 
         if rest_owned.is_empty() {
-            if *pos < lines.len() && lines[*pos].indent > seq_indent {
-                let child_indent = lines[*pos].indent;
+            if let Some(child) = lines.get(*pos).filter(|next| next.indent > seq_indent) {
+                let child_indent = child.indent;
                 arr.push(parse_yaml_block(lines, pos, child_indent)?);
             } else {
                 arr.push(Value::Null);
@@ -1173,12 +1176,12 @@ fn parse_yaml_sequence(
             let first_val = resolve_yaml_rhs_value(lines, pos, item_col, first_val_str, line_no)?;
             item_map.insert(first_key, first_val);
 
-            if *pos < lines.len() && lines[*pos].indent > seq_indent {
-                let sibling_indent = lines[*pos].indent;
+            if let Some(sibling) = lines.get(*pos).filter(|next| next.indent > seq_indent) {
+                let sibling_indent = sibling.indent;
                 let rest_obj = parse_yaml_mapping(lines, pos, sibling_indent)?;
                 if let Value::Object(more) = rest_obj {
-                    for (k, v) in more {
-                        item_map.insert(k, v);
+                    for (key, value) in more {
+                        item_map.insert(key, value);
                     }
                 }
             }
@@ -1204,8 +1207,7 @@ fn resolve_yaml_rhs_value(
         let mut block_lines: Vec<&str> = Vec::new();
         let mut block_indent: Option<usize> = None;
 
-        while *pos < lines.len() && lines[*pos].indent > parent_indent {
-            let bl = &lines[*pos];
+        while let Some(bl) = lines.get(*pos).filter(|next| next.indent > parent_indent) {
             let base = *block_indent.get_or_insert(bl.indent);
             let extra_spaces = bl.indent.saturating_sub(base);
             if extra_spaces == 0 {
@@ -1254,6 +1256,10 @@ fn strip_yaml_seq_marker(content: &str) -> Option<(usize, &str)> {
     None
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`consumed` is returned by the quoted-prefix parsers on a char boundary, and `i` is the position of an ASCII `:`"
+)]
 fn split_yaml_mapping_line(
     content: &str,
     line_no: usize,
@@ -1291,22 +1297,21 @@ fn split_yaml_mapping_line(
     let mut in_single = false;
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&byte) = bytes.get(i) {
         if in_double {
-            if b == b'\\' {
+            if byte == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == b'"' {
+            if byte == b'"' {
                 in_double = false;
             }
             i += 1;
             continue;
         }
         if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if byte == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
                 }
@@ -1316,14 +1321,14 @@ fn split_yaml_mapping_line(
             continue;
         }
 
-        match b {
+        match byte {
             b'"' => in_double = true,
             b'\'' => in_single = true,
             b'[' | b'{' => bracket_depth += 1,
             b']' | b'}' => bracket_depth = bracket_depth.saturating_sub(1),
             b':' if bracket_depth == 0 => {
                 let followed_by_space_or_eol =
-                    i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t';
+                    matches!(bytes.get(i + 1), None | Some(b' ' | b'\t'));
                 if followed_by_space_or_eol && i > 0 {
                     let key = trimmed[..i].trim().to_owned();
                     let val = trimmed[i + 1..].trim();
@@ -1340,21 +1345,30 @@ fn split_yaml_mapping_line(
     Ok(None)
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`consumed` is returned by the quoted-prefix parsers on a char boundary"
+)]
 fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiError> {
-    let s = raw.trim();
-    if s.is_empty() || s == "~" || s == "null" || s == "Null" || s == "NULL" {
+    let scalar = raw.trim();
+    if scalar.is_empty()
+        || scalar == "~"
+        || scalar == "null"
+        || scalar == "Null"
+        || scalar == "NULL"
+    {
         return Ok(Value::Null);
     }
-    if s == "true" || s == "True" || s == "TRUE" {
+    if scalar == "true" || scalar == "True" || scalar == "TRUE" {
         return Ok(Value::Bool(true));
     }
-    if s == "false" || s == "False" || s == "FALSE" {
+    if scalar == "false" || scalar == "False" || scalar == "FALSE" {
         return Ok(Value::Bool(false));
     }
 
-    if s.starts_with('"') {
-        let (parsed, consumed) = parse_double_quoted_prefix(s, line_no)?;
-        if !s[consumed..].trim().is_empty() {
+    if scalar.starts_with('"') {
+        let (parsed, consumed) = parse_double_quoted_prefix(scalar, line_no)?;
+        if !scalar[consumed..].trim().is_empty() {
             return Err(OpenAiError::InvalidConfig(format!(
                 "unexpected trailing characters after double-quoted YAML string at line {line_no}"
             )));
@@ -1362,9 +1376,9 @@ fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiE
         return Ok(Value::String(parsed));
     }
 
-    if s.starts_with('\'') {
-        let (parsed, consumed) = parse_single_quoted_prefix(s, line_no)?;
-        if !s[consumed..].trim().is_empty() {
+    if scalar.starts_with('\'') {
+        let (parsed, consumed) = parse_single_quoted_prefix(scalar, line_no)?;
+        if !scalar[consumed..].trim().is_empty() {
             return Err(OpenAiError::InvalidConfig(format!(
                 "unexpected trailing characters after single-quoted YAML string at line {line_no}"
             )));
@@ -1372,10 +1386,10 @@ fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiE
         return Ok(Value::String(parsed));
     }
 
-    if s.starts_with('[') {
-        let inner = s
+    if scalar.starts_with('[') {
+        let inner = scalar
             .strip_prefix('[')
-            .and_then(|r| r.strip_suffix(']'))
+            .and_then(|rest| rest.strip_suffix(']'))
             .ok_or_else(|| {
                 OpenAiError::InvalidConfig(format!(
                     "unclosed YAML flow sequence `[...]` at line {line_no}"
@@ -1393,10 +1407,10 @@ fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiE
         return Ok(Value::Array(items));
     }
 
-    if s.starts_with('{') {
-        let inner = s
+    if scalar.starts_with('{') {
+        let inner = scalar
             .strip_prefix('{')
-            .and_then(|r| r.strip_suffix('}'))
+            .and_then(|rest| rest.strip_suffix('}'))
             .ok_or_else(|| {
                 OpenAiError::InvalidConfig(format!(
                     "unclosed YAML flow mapping `{{...}}` at line {line_no}"
@@ -1409,39 +1423,43 @@ fn parse_yaml_scalar_or_flow(raw: &str, line_no: usize) -> Result<Value, OpenAiE
             if pt.is_empty() {
                 continue;
             }
-            let Some((k, v_raw)) = split_yaml_mapping_line(pt, line_no)? else {
+            let Some((key, v_raw)) = split_yaml_mapping_line(pt, line_no)? else {
                 return Err(OpenAiError::InvalidConfig(format!(
                     "invalid `key: value` inside YAML flow mapping at line {line_no}"
                 )));
             };
-            obj.insert(k, parse_yaml_scalar_or_flow(v_raw, line_no)?);
+            obj.insert(key, parse_yaml_scalar_or_flow(v_raw, line_no)?);
         }
         return Ok(Value::Object(obj));
     }
 
     // Numeric literals (avoiding leading-zero ambiguity like `0123`).
-    let stripped_num = s.strip_prefix('-').unwrap_or(s);
+    let stripped_num = scalar.strip_prefix('-').unwrap_or(scalar);
     let has_leading_zero_ambiguity =
         stripped_num.len() > 1 && stripped_num.starts_with('0') && !stripped_num.starts_with("0.");
     if !has_leading_zero_ambiguity {
-        if let Ok(u) = s.parse::<u64>() {
-            return Ok(Value::Number(Number::from(u)));
+        if let Ok(unsigned) = scalar.parse::<u64>() {
+            return Ok(Value::Number(Number::from(unsigned)));
         }
-        if let Ok(i) = s.parse::<i64>() {
+        if let Ok(i) = scalar.parse::<i64>() {
             return Ok(Value::Number(Number::from(i)));
         }
-        if s.contains('.') {
-            if let Ok(f) = s.parse::<f64>() {
-                if let Some(num) = Number::from_f64(f) {
+        if scalar.contains('.') {
+            if let Ok(float) = scalar.parse::<f64>() {
+                if let Some(num) = Number::from_f64(float) {
                     return Ok(Value::Number(num));
                 }
             }
         }
     }
 
-    Ok(Value::String(s.to_owned()))
+    Ok(Value::String(scalar.to_owned()))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`start` and `i` are adjacent to ASCII commas or the string ends, so they are char boundaries"
+)]
 fn split_top_level_commas(inner: &str, line_no: usize) -> Result<Vec<&str>, OpenAiError> {
     let bytes = inner.as_bytes();
     let mut parts = Vec::new();
@@ -1451,22 +1469,21 @@ fn split_top_level_commas(inner: &str, line_no: usize) -> Result<Vec<&str>, Open
     let mut in_single = false;
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&byte) = bytes.get(i) {
         if in_double {
-            if b == b'\\' {
+            if byte == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == b'"' {
+            if byte == b'"' {
                 in_double = false;
             }
             i += 1;
             continue;
         }
         if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if byte == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
                 }
@@ -1476,7 +1493,7 @@ fn split_top_level_commas(inner: &str, line_no: usize) -> Result<Vec<&str>, Open
             continue;
         }
 
-        match b {
+        match byte {
             b'"' => in_double = true,
             b'\'' => in_single = true,
             b'[' | b'{' => depth += 1,
@@ -1506,9 +1523,9 @@ fn split_top_level_commas(inner: &str, line_no: usize) -> Result<Vec<&str>, Open
     Ok(parts)
 }
 
-fn parse_double_quoted_prefix(s: &str, line_no: usize) -> Result<(String, usize), OpenAiError> {
-    let mut chars = s.char_indices();
-    if chars.next().map(|(_, c)| c) != Some('"') {
+fn parse_double_quoted_prefix(input: &str, line_no: usize) -> Result<(String, usize), OpenAiError> {
+    let mut chars = input.char_indices();
+    if chars.next().map(|(_, ch)| ch) != Some('"') {
         return Err(OpenAiError::InvalidConfig(format!(
             "expected opening double quote at line {line_no}"
         )));
@@ -1567,20 +1584,18 @@ fn parse_double_quoted_prefix(s: &str, line_no: usize) -> Result<(String, usize)
     )))
 }
 
-fn parse_single_quoted_prefix(s: &str, line_no: usize) -> Result<(String, usize), OpenAiError> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'\'') {
+fn parse_single_quoted_prefix(input: &str, line_no: usize) -> Result<(String, usize), OpenAiError> {
+    if !input.starts_with('\'') {
         return Err(OpenAiError::InvalidConfig(format!(
             "expected opening single quote at line {line_no}"
         )));
     }
     let mut out = String::new();
     let mut i = 1usize;
-    while i < s.len() {
-        let ch = s[i..].chars().next().unwrap_or('\0');
+    while let Some(ch) = input.get(i..).and_then(|rest| rest.chars().next()) {
         let ch_len = ch.len_utf8();
         if ch == '\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if input.as_bytes().get(i + 1) == Some(&b'\'') {
                 out.push('\'');
                 i += 2;
                 continue;

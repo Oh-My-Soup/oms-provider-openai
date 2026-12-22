@@ -1,4 +1,4 @@
-//! OpenAI Responses API request encoding with Valid Continuation Mode and
+//! `OpenAI` Responses API request encoding with Valid Continuation Mode and
 //! Canonical Full-History Fallback Mode (RFC-0001 §4.4 Slot 1, R9–R11, B4, Scenario 12).
 //!
 //! Guarantees:
@@ -82,7 +82,7 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Selected replay strategy for an encoded OpenAI Responses request.
+/// Selected replay strategy for an encoded `OpenAI` Responses request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestReplayStrategy {
     /// Incremental continuation using `previous_response_id` + delta items only.
@@ -108,7 +108,7 @@ pub enum FallbackReason {
 /// Output of [`encode_responses_request`] / [`encode_responses_request_with_options`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedResponsesRequest {
-    /// Serialized OpenAI Responses JSON request body.
+    /// Serialized `OpenAI` Responses JSON request body.
     pub body: Value,
     /// Whether incremental continuation or full canonical fallback was selected.
     pub strategy: RequestReplayStrategy,
@@ -121,12 +121,11 @@ pub struct EncodedResponsesRequest {
     pub compatibility_key: ReplayCompatibilityKey,
 }
 
-/// Normalize a requested reasoning effort string for the OpenAI Responses API
+/// Normalize a requested reasoning effort string for the `OpenAI` Responses API
 /// (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`), returning `None` when
 /// disabled (`"off"`, `"none"`, `"disabled"`, or empty) or unrecognized.
 pub fn normalize_responses_reasoning_effort(effort: &str) -> Option<&'static str> {
     match effort.trim().to_ascii_lowercase().as_str() {
-        "" | "off" | "none" | "disabled" => None,
         "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
@@ -168,8 +167,11 @@ pub fn compute_projection_digest(
     let compat_key = config.compatibility_key();
     let model = effective_model(config, plan);
 
-    let msg_by_id: HashMap<u64, &CanonicalMessage> =
-        plan.messages.iter().map(|m| (m.entry_id, m)).collect();
+    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
+        .messages
+        .iter()
+        .map(|message| (message.entry_id, message))
+        .collect();
 
     let covered_msgs: Vec<Value> = covered_entries
         .iter()
@@ -193,11 +195,11 @@ pub fn compute_projection_digest(
     let tools_fingerprint: Vec<Value> = plan
         .tools
         .iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "tool_id": t.tool_id,
-                "description": t.description,
-                "input_schema_json": t.input_schema_json,
+                "tool_id": tool.tool_id,
+                "description": tool.description,
+                "input_schema_json": tool.input_schema_json,
             })
         })
         .collect();
@@ -205,9 +207,9 @@ pub fn compute_projection_digest(
     let mut prefix_receipts: Vec<&InjectionReceipt> = plan
         .rendered_contributions
         .iter()
-        .filter(|r| {
+        .filter(|receipt| {
             matches!(
-                r.placement,
+                receipt.placement,
                 PromptRegion::SystemInstructions
                     | PromptRegion::ToolDefs
                     | PromptRegion::SessionStartMemory
@@ -215,16 +217,16 @@ pub fn compute_projection_digest(
             )
         })
         .collect();
-    prefix_receipts.sort_by(|a, b| {
+    prefix_receipts.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
@@ -263,7 +265,7 @@ fn receipt_immutable_fingerprint(receipt: &InjectionReceipt) -> Value {
     })
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into an OpenAI Responses API JSON request.
+/// Encode a frozen [`ProviderRequestPlan`] into an `OpenAI` Responses API JSON request.
 ///
 /// Convenience wrapper around [`encode_responses_request_with_options`].
 pub fn encode_responses_request(
@@ -274,7 +276,7 @@ pub fn encode_responses_request(
     encode_responses_request_with_options(config, plan, &EncodeOptions::new(now_unix_ms))
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into an OpenAI Responses API JSON request
+/// Encode a frozen [`ProviderRequestPlan`] into an `OpenAI` Responses API JSON request
 /// with explicit encoding options (connection epoch check & optional contribution resolver).
 pub fn encode_responses_request_with_options(
     config: &OpenAiResponsesConfig,
@@ -284,7 +286,11 @@ pub fn encode_responses_request_with_options(
     config.validate()?;
 
     let compat_key = config.compatibility_key();
-    let covered_entries: Vec<u64> = plan.messages.iter().map(|m| m.entry_id).collect();
+    let covered_entries: Vec<u64> = plan
+        .messages
+        .iter()
+        .map(|message| message.entry_id)
+        .collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
     // Build global lookup of host-owned LogicalCallId -> ProviderCallId across the entire
@@ -346,9 +352,8 @@ pub fn encode_responses_request_with_options(
     let initial_expected_calls = if delta_start > 0 {
         plan.messages
             .get(delta_start - 1)
-            .filter(|m| m.role == MessageRole::Assistant)
-            .map(extract_host_call_order)
-            .unwrap_or_default()
+            .filter(|message| message.role == MessageRole::Assistant)
+            .map_or_default(extract_host_call_order)
     } else {
         Vec::new()
     };
@@ -367,6 +372,10 @@ pub fn encode_responses_request_with_options(
     }
 
     // Encode selected canonical message slice (delta only in Continuation Mode; full history in Fallback Mode).
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "delta_start is 0 or an index evaluate_continuation proved leaves a non-empty delta"
+    )]
     let slice = &plan.messages[delta_start..];
     encode_message_slice(
         slice,
@@ -438,7 +447,7 @@ fn evaluate_continuation(
         .previous_response_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|id| !id.is_empty())
         .ok_or(FallbackReason::MissingPreviousResponseId)?;
 
     if let Some(expires_at) = cont.expires_at_unix_ms {
@@ -454,11 +463,17 @@ fn evaluate_continuation(
     }
 
     // Verify acknowledged_input is a non-empty exact prefix of plan.messages.
-    if cont.acknowledged_input.is_empty() || plan.messages.len() < cont.acknowledged_input.len() {
+    let Some((acknowledged, mut delta)) = plan
+        .messages
+        .split_at_checked(cont.acknowledged_input.len())
+    else {
         return Err(FallbackReason::AcknowledgedPrefixMismatch);
-    }
-    for (idx, expected_entry_id) in cont.acknowledged_input.iter().enumerate() {
-        if plan.messages[idx].entry_id != *expected_entry_id {
+    };
+    let Some(last_acknowledged) = acknowledged.last() else {
+        return Err(FallbackReason::AcknowledgedPrefixMismatch);
+    };
+    for (message, expected_entry_id) in acknowledged.iter().zip(&cont.acknowledged_input) {
+        if message.entry_id != *expected_entry_id {
             return Err(FallbackReason::AcknowledgedPrefixMismatch);
         }
     }
@@ -488,25 +503,25 @@ fn evaluate_continuation(
     // turn produced by `previous_response_id`. If the runtime passed the unmodified Continuation
     // from the prior turn, `acknowledged_input` ends before that assistant message, so skip that
     // single assistant message cleanly without duplicating it.
-    let mut delta_start = cont.acknowledged_input.len();
-    let last_ack_is_assistant = plan.messages[delta_start - 1].role == MessageRole::Assistant;
-    if !last_ack_is_assistant
-        && plan
-            .messages
-            .get(delta_start)
-            .is_some_and(|m| m.role == MessageRole::Assistant)
-    {
+    let mut delta_start = acknowledged.len();
+    let unacknowledged_reply = delta.split_first().filter(|(first, _)| {
+        last_acknowledged.role != MessageRole::Assistant && first.role == MessageRole::Assistant
+    });
+    if let Some((_, rest)) = unacknowledged_reply {
+        delta = rest;
         delta_start += 1;
     }
 
-    let delta = &plan.messages[delta_start..];
     if delta.is_empty() {
         return Err(FallbackReason::EmptyDelta);
     }
 
     // If additional assistant turns exist in the delta, this continuation lags behind by multiple
     // turns and must fall back cleanly to full canonical replay.
-    if delta.iter().any(|m| m.role == MessageRole::Assistant) {
+    if delta
+        .iter()
+        .any(|message| message.role == MessageRole::Assistant)
+    {
         return Err(FallbackReason::StaleTurnLag);
     }
 
@@ -524,16 +539,16 @@ fn collect_extra_contributions(
     };
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|a, b| {
+    ordered.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
 
@@ -587,8 +602,8 @@ fn build_instructions(
     system_contributions: &[String],
 ) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(s) = override_str.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(s);
+    if let Some(text) = override_str.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(text);
     }
     for contrib in system_contributions {
         let trimmed = contrib.trim();
@@ -603,7 +618,7 @@ fn build_instructions(
     }
 }
 
-/// Map a canonical [`ToolDescriptor`] to an OpenAI Responses function tool definition.
+/// Map a canonical [`ToolDescriptor`] to an `OpenAI` Responses function tool definition.
 pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     json!({
         "type": "function",
@@ -625,6 +640,10 @@ fn extract_host_call_order(msg: &CanonicalMessage) -> Vec<(LogicalCallId, Option
         .collect()
 }
 
+#[expect(
+    clippy::match_same_arms,
+    reason = "reasoning arms stay separate to record that signed payloads are never downgraded to text"
+)]
 fn encode_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
@@ -632,10 +651,13 @@ fn encode_message_slice(
     out_items: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
     let mut idx = 0;
-    while idx < messages.len() {
-        let msg = &messages[idx];
+    while let Some(msg) = messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
+                #[expect(
+                    clippy::unreachable,
+                    reason = "the enclosing arm matches only System, Developer and User"
+                )]
                 let role_str = match msg.role {
                     MessageRole::System => "system",
                     MessageRole::Developer => "developer",
@@ -760,7 +782,7 @@ fn encode_message_slice(
                         .provider_call_id
                         .as_ref()
                         .map(|id| id.as_str().trim())
-                        .filter(|s| !s.is_empty())
+                        .filter(|call_id| !call_id.is_empty())
                         .ok_or_else(|| OpenAiError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                             logical_call_ids: vec![spec.logical_call_id],
@@ -772,7 +794,7 @@ fn encode_message_slice(
                         })?;
 
                     let arguments_str = serde_json::to_string(&spec.arguments_json)
-                        .map_err(|e| OpenAiError::Json(e.to_string()))?;
+                        .map_err(|error| OpenAiError::Json(error.to_string()))?;
 
                     out_items.push(json!({
                         "type": "function_call",
@@ -789,8 +811,11 @@ fn encode_message_slice(
                 // Group contiguous Tool messages so results arriving out-of-order across parallel
                 // executions are emitted strictly in canonical call order matched by ProviderCallId.
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while idx < messages.len() && messages[idx].role == MessageRole::Tool {
-                    for block in &messages[idx].content {
+                while let Some(tool_message) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_message.content {
                         if let ContentBlock::ToolResult(result) = block {
                             grouped_results.push(result);
                         }
@@ -825,7 +850,7 @@ fn emit_ordered_tool_results(
             .as_ref()
             .or_else(|| call_id_by_logical.get(&result.logical_call_id))
             .map(|id| id.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|native| !native.is_empty())
             .ok_or_else(|| OpenAiError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![result.logical_call_id],
@@ -870,7 +895,7 @@ fn emit_ordered_tool_results(
     Ok(())
 }
 
-/// Encode a canonical [`ToolOutcome`] into the OpenAI Responses `function_call_output.output`
+/// Encode a canonical [`ToolOutcome`] into the `OpenAI` Responses `function_call_output.output`
 /// string while honoring RFC-0001 §3.2 non-empty content invariants for errors/denials/unknowns.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
     match outcome {

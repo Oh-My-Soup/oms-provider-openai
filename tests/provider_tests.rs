@@ -67,28 +67,28 @@ impl HttpCredentialBroker for MockHttpBroker {
     }
 }
 
-fn sse_ok(body: &str) -> Result<HttpBrokerResponse, SdkError> {
+fn sse_ok(body: &str) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
         body: body.as_bytes().to_vec(),
         final_url: DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
         redirect_count: 0,
-    })
+    }
 }
 
-fn json_ok(body: Value) -> Result<HttpBrokerResponse, SdkError> {
+fn json_ok(body: &Value) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
-        body: serde_json::to_vec(&body).unwrap(),
+        body: serde_json::to_vec(body).unwrap(),
         final_url: DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
         redirect_count: 0,
-    })
+    }
 }
 
 fn default_config() -> OpenAiResponsesConfig {
@@ -220,7 +220,7 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
         "data: [DONE]\n\n"
     );
 
-    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(sse_fixture)]));
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(sse_fixture))]));
     let clock = Arc::new(FixedClock::new(1_700_000_100_000));
     let config = default_config();
     let provider = OpenAiResponsesProvider::new(config.clone(), broker.clone())
@@ -250,7 +250,7 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
     // Verify exact streaming ProviderEvent sequence & deltas.
     let text_deltas: Vec<&str> = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|event| match event {
             ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
             _ => None,
         })
@@ -259,7 +259,7 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
 
     let arg_deltas: Vec<(LogicalCallId, &str)> = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|event| match event {
             ProviderEvent::ToolCallArgumentsDelta {
                 logical_call_id,
                 delta_json,
@@ -275,8 +275,8 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
         ]
     );
 
-    assert!(events.iter().any(|e| matches!(
-        e,
+    assert!(events.iter().any(|event| matches!(
+        event,
         ProviderEvent::RequestAcknowledged {
             response_id: Some(ref id),
             acknowledged_at_unix_ms: 1_700_000_100_000,
@@ -285,7 +285,7 @@ async fn test_1_streaming_sse_text_and_single_tool_call() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ProviderEvent::Completed(_)))
+            .any(|event| matches!(event, ProviderEvent::Completed(_)))
     );
 
     // Verify strict LogicalCallId / ProviderCallId / ProviderItemId / ExecutionOwner separation.
@@ -411,8 +411,8 @@ async fn test_2_parallel_multi_tool_calls_and_ordered_function_call_output_repla
     );
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(turn1_sse),
-        sse_ok(turn2_sse),
+        Ok(sse_ok(turn1_sse)),
+        Ok(sse_ok(turn2_sse)),
     ]));
     let clock = Arc::new(FixedClock::new(1_700_000_200_000));
     let provider = OpenAiResponsesProvider::new(default_config(), broker.clone())
@@ -462,9 +462,9 @@ async fn test_2_parallel_multi_tool_calls_and_ordered_function_call_output_repla
 
     let proposed_order: Vec<&str> = ev1
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|event| match event {
             ProviderEvent::ToolCallProposed(spec) => {
-                spec.provider_call_id.as_ref().map(|id| id.as_str())
+                spec.provider_call_id.as_ref().map(ProviderCallId::as_str)
             }
             _ => None,
         })
@@ -606,15 +606,15 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         other => panic!("expected MalformedNativeCorrelation(DuplicateCallId), got {other:?}"),
     }
     assert!(
-        !events_dup.iter().any(|e| matches!(
-            e,
+        !events_dup.iter().any(|event| matches!(
+            event,
             ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
         )),
         "ZERO ToolCallProposed or Completed events may be emitted for a malformed batch"
     );
 
     // Also verify end-to-end through `oms_sdk::Provider::stream_turn`!
-    let broker_dup = Arc::new(MockHttpBroker::new(vec![sse_ok(duplicate_sse)]));
+    let broker_dup = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(duplicate_sse))]));
     let provider_dup = OpenAiResponsesProvider::new(config.clone(), broker_dup).unwrap();
     let plan = base_plan(
         1,
@@ -639,8 +639,8 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         sdk_err.to_string().contains("MalformedNativeCorrelation"),
         "expected MalformedNativeCorrelation in SdkError, got: {sdk_err}"
     );
-    assert!(!events_p.iter().any(|e| matches!(
-        e,
+    assert!(!events_p.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -676,8 +676,8 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         }
         other => panic!("expected MalformedNativeCorrelation(MissingOrEmptyCallId), got {other:?}"),
     }
-    assert!(!events_miss.iter().any(|e| matches!(
-        e,
+    assert!(!events_miss.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -709,8 +709,8 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
             ..
         }
     ));
-    assert!(!events_emp.iter().any(|e| matches!(
-        e,
+    assert!(!events_emp.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 }
@@ -767,7 +767,7 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cont_01\",\"status\":\"completed\"}}\n\n"
     );
 
-    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(turn1_sse)]));
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(turn1_sse))]));
     let clock = Arc::new(FixedClock::new(1_700_000_500_000));
     let provider = OpenAiResponsesProvider::new(config.clone(), broker)
         .unwrap()
@@ -975,7 +975,7 @@ async fn test_4_scenario_12_continuation_active_vs_expired_and_invalidated_fallb
 
 #[tokio::test]
 async fn test_5_brokered_secret_handle_and_redirect_policy_deny_all() {
-    let broker = Arc::new(MockHttpBroker::new(vec![json_ok(json!({
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(json_ok(&json!({
         "id": "resp_sec_01",
         "status": "completed",
         "output": [{
@@ -985,7 +985,7 @@ async fn test_5_brokered_secret_handle_and_redirect_policy_deny_all() {
             "content": [{ "type": "output_text", "text": "Secured!" }]
         }],
         "usage": { "input_tokens": 12, "output_tokens": 4 }
-    }))]));
+    })))]));
 
     let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
         lease_epoch: LeaseEpoch::new(9),
@@ -1085,25 +1085,31 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
             .matches(&semver::Version::new(0, 1, 0))
     );
 
-    let has_network_connect = manifest.interfaces[0].capabilities.iter().any(|c| {
-        matches!(
-            c,
-            CapabilitySpec::NetworkConnect {
-                origin,
-                protocol: NetworkProtocol::Https,
-                redirect_policy: RedirectPolicy::DenyAll,
-            } if origin == "https://api.openai.com"
-        )
-    });
-    let has_secret_use = manifest.interfaces[0].capabilities.iter().any(|c| {
-        matches!(
-            c,
-            CapabilitySpec::SecretUse {
-                destination_origin,
-                ..
-            } if destination_origin == "https://api.openai.com"
-        )
-    });
+    let has_network_connect = manifest.interfaces[0]
+        .capabilities
+        .iter()
+        .any(|capability| {
+            matches!(
+                capability,
+                CapabilitySpec::NetworkConnect {
+                    origin,
+                    protocol: NetworkProtocol::Https,
+                    redirect_policy: RedirectPolicy::DenyAll,
+                } if origin == "https://api.openai.com"
+            )
+        });
+    let has_secret_use = manifest.interfaces[0]
+        .capabilities
+        .iter()
+        .any(|capability| {
+            matches!(
+                capability,
+                CapabilitySpec::SecretUse {
+                    destination_origin,
+                    ..
+                } if destination_origin == "https://api.openai.com"
+            )
+        });
     assert!(has_network_connect, "manifest must require NetworkConnect");
     assert!(has_secret_use, "manifest must require SecretUse");
 
@@ -1203,7 +1209,7 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         "event: response.completed\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_refusal\",\"status\":\"completed\"}}\n\n"
     );
-    let broker_ref = Arc::new(MockHttpBroker::new(vec![sse_ok(refusal_sse)]));
+    let broker_ref = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(refusal_sse))]));
     let provider_ref = OpenAiResponsesProvider::new(default_config(), broker_ref).unwrap();
     let (tx_ref, rx_ref) = mpsc::channel(16);
     let res_ref = provider_ref
@@ -1216,8 +1222,8 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         res_ref.assistant_content.is_empty(),
         "refusal diagnostic MUST NOT enter canonical assistant_content"
     );
-    assert!(ev_ref.iter().any(|e| matches!(
-        e,
+    assert!(ev_ref.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic { message, .. } if message.contains("policy violation")
     )));
 
@@ -1226,7 +1232,7 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         "event: response.failed\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_fail\",\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}}}\n\n"
     );
-    let broker_fail = Arc::new(MockHttpBroker::new(vec![sse_ok(failed_sse)]));
+    let broker_fail = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(failed_sse))]));
     let provider_fail = OpenAiResponsesProvider::new(default_config(), broker_fail).unwrap();
     let (tx_f, _rx_f) = mpsc::channel(16);
     let fail_err = provider_fail
@@ -1236,9 +1242,9 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
     assert!(matches!(
         fail_err,
         OpenAiError::ProviderResponseFailed {
-            code: Some(ref c),
+            code: Some(ref code),
             ..
-        } if c == "rate_limit_exceeded"
+        } if code == "rate_limit_exceeded"
     ));
 
     // 6E: Checked non-wrapping LogicalCallIdAllocator rejects overflow at u64::MAX.
@@ -1334,9 +1340,9 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         http_err,
         OpenAiError::HttpStatus {
             status: 429,
-            provider_code: Some(ref c),
+            provider_code: Some(ref code),
             ..
-        } if c == "rate_limit_exceeded"
+        } if code == "rate_limit_exceeded"
     ));
 
     // 6H: SameOriginOnly redirect policy is also accepted by config validation.
@@ -1391,7 +1397,7 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
     );
 
     // 7C: Non-streaming JSON body containing BOTH a message refusal AND a function_call.
-    let refusal_with_tool_json = json_ok(json!({
+    let refusal_with_tool_json = Ok(json_ok(&json!({
         "id": "resp_h12_json",
         "status": "completed",
         "output": [
@@ -1410,11 +1416,11 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
             }
         ],
         "usage": { "input_tokens": 9, "output_tokens": 4 }
-    }));
+    })));
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(refusal_with_tool_sse),
-        sse_ok(content_filter_with_tool_sse),
+        Ok(sse_ok(refusal_with_tool_sse)),
+        Ok(sse_ok(content_filter_with_tool_sse)),
         refusal_with_tool_json,
     ]));
     let provider = OpenAiResponsesProvider::new(default_config(), broker).unwrap();
@@ -1428,16 +1434,16 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
         res1.tool_calls.is_empty(),
         "refused turn MUST clear tool_calls"
     );
-    assert!(res1.assistant_content.is_empty());
-    assert!(res1.replay_attachments.is_empty());
+    assert_eq!(res1.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(res1.replay_attachments, [] as [ReplayAttachment; 0]);
     assert!(res1.continuation.is_none());
     assert!(
         !ev1.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_))),
         "refused turn MUST NOT emit ToolCallProposed"
     );
-    assert!(ev1.iter().any(|e| matches!(
-        e,
+    assert!(ev1.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic { message, .. } if message.contains("safety policy")
     )));
 
@@ -1450,14 +1456,14 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
         res2.tool_calls.is_empty(),
         "content_filter turn MUST clear tool_calls"
     );
-    assert!(res2.assistant_content.is_empty());
+    assert_eq!(res2.assistant_content, [] as [ContentBlock; 0]);
     assert!(
         !ev2.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_))),
         "content_filter turn MUST NOT emit ToolCallProposed"
     );
-    assert!(ev2.iter().any(|e| matches!(
-        e,
+    assert!(ev2.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic {
             provider_code: Some(code),
             ..
@@ -1469,11 +1475,11 @@ async fn test_7_h12_responses_refusal_and_content_filter_suppress_tool_calls() {
     let res3 = provider.stream_turn(plan, tx3).await.unwrap();
     let ev3 = drain_events(rx3).await;
     assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
-    assert!(res3.tool_calls.is_empty());
-    assert!(res3.assistant_content.is_empty());
+    assert_eq!(res3.tool_calls, [] as [ToolCallSpec; 0]);
+    assert_eq!(res3.assistant_content, [] as [ContentBlock; 0]);
     assert!(
         !ev3.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
 }
 
@@ -1696,7 +1702,9 @@ async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
     let err_line = parse_responses_stream(oversize_line.as_bytes(), &ctx, &alloc, &tx1)
         .await
         .expect_err("oversize SSE line must be rejected");
-    assert!(matches!(err_line, OpenAiError::MalformedResponse(ref m) if m.contains("line length")));
+    assert!(
+        matches!(err_line, OpenAiError::MalformedResponse(ref message) if message.contains("line length"))
+    );
 
     // 10B: Oversize SSE body (> MAX_SSE_BODY_BYTES) rejected immediately before UTF-8 scanning.
     let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
@@ -1704,7 +1712,9 @@ async fn test_10_m4_responses_sse_bounds_and_lazy_line_parsing() {
     let err_body = parse_responses_stream(&oversize_body, &ctx, &alloc, &tx2)
         .await
         .expect_err("oversize SSE body must be rejected");
-    assert!(matches!(err_body, OpenAiError::MalformedResponse(ref m) if m.contains("body length")));
+    assert!(
+        matches!(err_body, OpenAiError::MalformedResponse(ref message) if message.contains("body length"))
+    );
 
     // 10C: Mixed CRLF, LF, and bare CR line endings parse cleanly via lazy line iteration.
     let mixed_eol_sse = concat!(
@@ -1804,7 +1814,7 @@ async fn test_11_h31_responses_reasoning_effort_serialization_and_omission() {
     assert_eq!(roundtrip, cfg_high);
 
     // 11F: End-to-end wire check through OpenAiResponsesProvider::stream_turn.
-    let broker = Arc::new(MockHttpBroker::new(vec![json_ok(json!({
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(json_ok(&json!({
         "id": "resp_h31_wire_1",
         "status": "completed",
         "output": [{
@@ -1814,7 +1824,7 @@ async fn test_11_h31_responses_reasoning_effort_serialization_and_omission() {
             "content": [{ "type": "output_text", "text": "Done." }]
         }],
         "usage": { "input_tokens": 12, "output_tokens": 4 }
-    }))]));
+    })))]));
     let provider = OpenAiResponsesProvider::new(cfg_high, broker.clone()).unwrap();
     let (tx, _rx) = mpsc::channel(16);
     let _ = provider.stream_turn(plan, tx).await.unwrap();
