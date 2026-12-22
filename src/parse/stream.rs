@@ -1,0 +1,453 @@
+//! Entry points for SSE and JSON responses, and the events of a stream.
+
+use oms_contracts::{ProviderEvent, ProviderTurnResult};
+use oms_provider_support::{ResponseBody, SseBodyError, read_sse_body};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::{
+    ERROR_FORMAT, MAX_SSE_BODY_BYTES, ParseContext,
+    finish::finalize_turn,
+    output_items::{
+        OutputItemState, StreamAccumulator, ingest_output_item, ingest_response_object,
+        reasoning_item,
+    },
+    wire_index,
+};
+use crate::{
+    config::LogicalCallIdAllocator,
+    error::OpenAiError,
+    replay::{ReplayPayloadStore, frame_item},
+};
+
+/// Read a successful response, as a stream when it is one, and store its replay payloads in
+/// `replay_store`. Events are sent as the frames arrive.
+pub(crate) async fn parse_response(
+    mut body: ResponseBody,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    replay_store: &dyn ReplayPayloadStore,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    if !body.is_sse().await? {
+        let json_bytes = body.read_to_end().await?;
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, event_tx).await?;
+        return finalize_turn(acc, ctx, event_tx, Some(replay_store)).await;
+    }
+
+    let mut frames = body.into_frames();
+    let mut acc = StreamAccumulator::default();
+    while let Some(frame) = frames.next_frame().await? {
+        if process_sse_frame(
+            frame.event.as_deref(),
+            &frame.data,
+            &mut acc,
+            ctx,
+            id_alloc,
+            event_tx,
+        )
+        .await?
+        {
+            break;
+        }
+    }
+    finalize_stream(acc, ctx, event_tx, Some(replay_store)).await
+}
+
+/// Parse an `OpenAI` Responses Server-Sent Events (`text/event-stream`) byte payload,
+/// emitting canonical [`ProviderEvent`]s onto `event_tx` and enforcing RFC-0001 B4
+/// native `call_id` correlation invariants before emitting any `ToolCallProposed` or `Completed`.
+pub async fn parse_responses_stream(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    let sse_error = |error: SseBodyError| OpenAiError::MalformedResponse(error.to_string());
+    let mut acc = StreamAccumulator::default();
+    for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
+        let frame = frame.map_err(sse_error)?;
+        if process_sse_frame(
+            frame.event.as_deref(),
+            &frame.data,
+            &mut acc,
+            ctx,
+            id_alloc,
+            event_tx,
+        )
+        .await?
+        {
+            break;
+        }
+    }
+
+    finalize_stream(acc, ctx, event_tx, None).await
+}
+
+async fn finalize_stream(
+    acc: StreamAccumulator,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    if !acc.seen_any_event {
+        return Err(OpenAiError::MalformedResponse(
+            "SSE stream contained zero response events".to_owned(),
+        ));
+    }
+    finalize_turn(acc, ctx, event_tx, replay_store).await
+}
+
+/// Apply one frame. Returns `true` when the response is complete.
+async fn process_sse_frame(
+    sse_event_name: Option<&str>,
+    data: &str,
+    acc: &mut StreamAccumulator,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<bool, OpenAiError> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed == "[DONE]" {
+        return Ok(true);
+    }
+
+    let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
+        OpenAiError::MalformedResponse(format!("invalid SSE JSON frame: {error}"))
+    })?;
+    acc.seen_any_event = true;
+
+    let event_type = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .or(sse_event_name)
+        .unwrap_or_default();
+
+    match event_type {
+        "response.created" | "response.in_progress" => {
+            if let Some(id) = payload
+                .pointer("/response/id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+            {
+                acc.response_id = Some(id.to_owned());
+            }
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+        }
+
+        "response.output_text.delta" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+            let output_index = payload
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(wire_index)
+                .transpose()?
+                .unwrap_or(0);
+            if let Some(item_id) = payload.get("item_id").and_then(Value::as_str) {
+                acc.item_id_to_index
+                    .entry(item_id.to_owned())
+                    .or_insert(output_index);
+            }
+            match acc.items.entry(output_index) {
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    if let OutputItemState::Text { text } = occ.get_mut() {
+                        text.push_str(delta);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    vac.insert(OutputItemState::Text {
+                        text: delta.to_owned(),
+                    });
+                }
+            }
+            if !delta.is_empty() {
+                send_event(
+                    event_tx,
+                    ProviderEvent::TextDelta {
+                        delta: delta.to_owned(),
+                    },
+                )
+                .await?;
+            }
+        }
+
+        "response.output_text.done" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(wire_index)
+                    .transpose()?
+                    .unwrap_or(0);
+                match acc.items.entry(output_index) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        if let OutputItemState::Text { text } = occ.get_mut() {
+                            if text.is_empty() && !full_text.is_empty() {
+                                full_text.clone_into(text);
+                            }
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(OutputItemState::Text {
+                            text: full_text.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+            if !delta.is_empty() {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(wire_index)
+                    .transpose()?
+                    .unwrap_or_else(|| acc.next_free_index());
+                match acc.items.entry(output_index) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
+                            text.push_str(delta);
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(OutputItemState::Reasoning {
+                            text: delta.to_owned(),
+                            signature: None,
+                            signed_item: None,
+                        });
+                    }
+                }
+                send_event(
+                    event_tx,
+                    ProviderEvent::ReasoningDelta {
+                        delta: delta.to_owned(),
+                    },
+                )
+                .await?;
+            }
+        }
+
+        "response.refusal.delta" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
+                acc.refusal_buf.push_str(delta);
+                acc.had_refusal = true;
+            }
+        }
+
+        "response.refusal.done" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let msg = payload
+                .get("refusal")
+                .and_then(Value::as_str)
+                .map_or_else(|| std::mem::take(&mut acc.refusal_buf), ToOwned::to_owned);
+            acc.had_refusal = true;
+            acc.refusal_emitted = true;
+            send_event(
+                event_tx,
+                ProviderEvent::RefusalDiagnostic {
+                    message: msg,
+                    provider_code: None,
+                },
+            )
+            .await?;
+        }
+
+        "response.output_item.added" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let output_index = payload
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(wire_index)
+                .transpose()?
+                .unwrap_or_else(|| acc.next_free_index());
+            if let Some(item) = payload.get("item") {
+                ingest_output_item(acc, output_index, item, id_alloc, false)?;
+            }
+        }
+
+        "response.function_call_arguments.delta" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+            let output_index = payload
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(wire_index)
+                .transpose()?;
+            let item_id = payload.get("item_id").and_then(Value::as_str);
+
+            if let Some(idx) = acc.resolve_index(output_index, item_id) {
+                if let Some(OutputItemState::FunctionCall(fc)) = acc.items.get_mut(&idx) {
+                    fc.arguments_buf.push_str(delta);
+                    let logical_id = fc.logical_call_id;
+                    if !delta.is_empty() {
+                        send_event(
+                            event_tx,
+                            ProviderEvent::ToolCallArgumentsDelta {
+                                logical_call_id: logical_id,
+                                delta_json: delta.to_owned(),
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        "response.function_call_arguments.done" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let output_index = payload
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(wire_index)
+                .transpose()?;
+            let item_id = payload.get("item_id").and_then(Value::as_str);
+            let done_args = payload.get("arguments").and_then(Value::as_str);
+            let done_name = payload.get("name").and_then(Value::as_str);
+
+            if let Some(idx) = acc.resolve_index(output_index, item_id) {
+                if let Some(OutputItemState::FunctionCall(fc)) = acc.items.get_mut(&idx) {
+                    if let Some(args) = done_args {
+                        fc.final_arguments = Some(args.to_owned());
+                    }
+                    if let Some(name) = done_name {
+                        if fc.tool_name.is_empty() {
+                            name.clone_into(&mut fc.tool_name);
+                        }
+                    }
+                }
+            }
+        }
+
+        "response.output_item.done" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            let output_index = payload
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(wire_index)
+                .transpose()?
+                .unwrap_or_else(|| acc.next_free_index());
+            if let Some(item) = payload.get("item") {
+                ingest_output_item(acc, output_index, item, id_alloc, true)?;
+                if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
+                    acc.keep_signed_item(output_index, item_json);
+                }
+            }
+        }
+
+        "response.completed" | "response.incomplete" => {
+            let response = payload.get("response").unwrap_or(&payload);
+            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_tx, false).await?;
+            return Ok(true);
+        }
+
+        "response.failed" => {
+            let err_obj = payload
+                .pointer("/response/error")
+                .or_else(|| payload.get("error"));
+            let (code, message) = ERROR_FORMAT.read_error(err_obj, "OpenAI response failed");
+            return Err(OpenAiError::ProviderResponseFailed { code, message });
+        }
+
+        "error" => {
+            let err_obj = payload.get("error").unwrap_or(&payload);
+            let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "OpenAI SSE error");
+            return Err(OpenAiError::ProviderResponseFailed { code, message });
+        }
+
+        _ => {
+            // Forward-compatible: ignore unknown informational lifecycle events cleanly.
+        }
+    }
+
+    Ok(false)
+}
+
+/// Parse a non-streaming `OpenAI` Responses JSON body (`application/json`), emitting
+/// canonical [`ProviderEvent`]s and applying identical B4 correlation enforcement.
+pub async fn parse_responses_body(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    let acc = read_response_body(json_bytes, ctx, id_alloc, event_tx).await?;
+    finalize_turn(acc, ctx, event_tx, None).await
+}
+
+async fn read_response_body(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<StreamAccumulator, OpenAiError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(OpenAiError::MalformedResponse(format!(
+            "JSON response body length {} exceeds maximum allowed {} bytes",
+            json_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        OpenAiError::MalformedResponse(format!("invalid JSON response body: {error}"))
+    })?;
+
+    if !payload.is_object() {
+        return Err(OpenAiError::MalformedResponse(
+            "expected top-level JSON object for OpenAI Responses body".to_owned(),
+        ));
+    }
+
+    // Top-level error envelope.
+    if payload.get("error").is_some_and(|value| !value.is_null()) && payload.get("output").is_none()
+    {
+        let (code, message) = ERROR_FORMAT.read_error(payload.get("error"), "OpenAI API error");
+        return Err(OpenAiError::ProviderResponseFailed { code, message });
+    }
+
+    let mut acc = StreamAccumulator {
+        seen_any_event: true,
+        ..StreamAccumulator::default()
+    };
+
+    let json = std::str::from_utf8(json_bytes).unwrap_or_default();
+    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_tx, true).await?;
+    Ok(acc)
+}
+
+pub(super) async fn ensure_acknowledged(
+    acc: &mut StreamAccumulator,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), OpenAiError> {
+    if !acc.acknowledged {
+        acc.acknowledged = true;
+        send_event(
+            event_tx,
+            ProviderEvent::RequestAcknowledged {
+                response_id: acc.response_id.clone(),
+                acknowledged_at_unix_ms: ctx.now_unix_ms,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn send_event(
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    event: ProviderEvent,
+) -> Result<(), OpenAiError> {
+    event_tx
+        .send(event)
+        .await
+        .map_err(|_| OpenAiError::StreamReceiverClosed)
+}
