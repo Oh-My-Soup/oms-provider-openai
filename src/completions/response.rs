@@ -82,14 +82,16 @@ pub(super) async fn parse_chat_response(
 
     let mut frames = body.into_frames();
     let mut acc = ChatStreamAccumulator::default();
+    let mut is_done = false;
     while let Some(frame) = frames.next_frame().await? {
         if process_chat_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
             .await?
         {
+            is_done = true;
             break;
         }
     }
-    finalize_chat_stream(acc, ctx, event_tx, thinking_cb, Some(replay_store)).await
+    finalize_chat_stream(acc, is_done, ctx, event_tx, thinking_cb, Some(replay_store)).await
 }
 
 /// Parse an `OpenAI` Chat Completions SSE (`text/event-stream`) byte payload, separating
@@ -115,20 +117,23 @@ pub async fn parse_chat_completions_stream_with_callback(
     let sse_error =
         |error: SseBodyError| OpenAiError::MalformedResponse(error.describe("Chat Completions"));
     let mut acc = ChatStreamAccumulator::default();
+    let mut is_done = false;
     for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
         let frame = frame.map_err(sse_error)?;
         if process_chat_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
             .await?
         {
+            is_done = true;
             break;
         }
     }
 
-    finalize_chat_stream(acc, ctx, event_tx, thinking_cb, None).await
+    finalize_chat_stream(acc, is_done, ctx, event_tx, thinking_cb, None).await
 }
 
 async fn finalize_chat_stream(
     acc: ChatStreamAccumulator,
+    is_done: bool,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
@@ -137,6 +142,13 @@ async fn finalize_chat_stream(
     if !acc.seen_any_frame {
         return Err(OpenAiError::MalformedResponse(
             "Chat Completions SSE stream contained zero data frames".to_owned(),
+        ));
+    }
+    // Some compatible servers leave out `[DONE]` or the finish reason, but not both.
+    if !is_done && acc.finish_reason_raw.is_none() {
+        return Err(OpenAiError::MalformedResponse(
+            "Chat Completions SSE stream ended before a finish reason, so the reply is incomplete"
+                .to_owned(),
         ));
     }
     finalize_chat_turn(acc, ctx, event_tx, thinking_cb, replay_store).await

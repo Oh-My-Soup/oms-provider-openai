@@ -891,3 +891,70 @@ fn the_model_family_is_the_name_without_a_snapshot_date() {
         assert_eq!(model_family(model), family, "{model}");
     }
 }
+
+fn malformed(result: Result<ProviderTurnResult, OpenAiError>) -> String {
+    match result {
+        Err(OpenAiError::MalformedResponse(message)) => message,
+        other => panic!("expected a malformed response, got {other:?}"),
+    }
+}
+
+fn has_finished(events: &[ProviderEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )
+    })
+}
+
+async fn run_chat(body: &str) -> (Result<ProviderTurnResult, OpenAiError>, Vec<ProviderEvent>) {
+    let broker = Arc::new(ChunkBroker::default());
+    broker.push_body(200, body);
+    let (sender, receiver) = mpsc::channel(64);
+    let result = chat_provider(&broker)
+        .stream_turn_typed(first_plan(), sender)
+        .await;
+    (result, drain(receiver))
+}
+
+async fn run_responses(
+    body: &str,
+) -> (Result<ProviderTurnResult, OpenAiError>, Vec<ProviderEvent>) {
+    let broker = Arc::new(ChunkBroker::default());
+    broker.push_body(200, body);
+    run(&provider(config(), &broker), first_plan()).await
+}
+
+fn chat_frame(delta: &Value, finish_reason: Option<&str>) -> String {
+    frame(&json!({
+        "id": "chat_1", "choices": [{"delta": delta, "finish_reason": finish_reason}]
+    }))
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_too_early_is_an_error() {
+    // The arguments of the call were still to come, so it must not run without any.
+    let call = frame(&json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+            "arguments": ""
+        }
+    }));
+    let (result, events) = run_responses(&call).await;
+    assert!(malformed(result).contains("ended before"));
+    assert!(!has_finished(&events));
+
+    let chat_call = json!({"tool_calls": [{
+        "index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": ""}
+    }]});
+    let (result, events) = run_chat(&chat_frame(&chat_call, None)).await;
+    assert!(malformed(result).contains("ended before"));
+    assert!(!has_finished(&events));
+
+    // Some compatible servers send a finish reason but no `[DONE]`.
+    let text_delta = json!({"content": "Hello"});
+    let (result, _) = run_chat(&chat_frame(&text_delta, Some("stop"))).await;
+    assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
+}

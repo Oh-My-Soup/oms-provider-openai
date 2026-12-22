@@ -37,6 +37,7 @@ pub(crate) async fn parse_response(
 
     let mut frames = body.into_frames();
     let mut acc = StreamAccumulator::default();
+    let mut is_complete = false;
     while let Some(frame) = frames.next_frame().await? {
         if process_sse_frame(
             frame.event.as_deref(),
@@ -48,10 +49,11 @@ pub(crate) async fn parse_response(
         )
         .await?
         {
+            is_complete = true;
             break;
         }
     }
-    finalize_stream(acc, ctx, event_tx, Some(replay_store)).await
+    finalize_stream(acc, is_complete, ctx, event_tx, Some(replay_store)).await
 }
 
 /// Parse an `OpenAI` Responses Server-Sent Events (`text/event-stream`) byte payload,
@@ -65,6 +67,7 @@ pub async fn parse_responses_stream(
 ) -> Result<ProviderTurnResult, OpenAiError> {
     let sse_error = |error: SseBodyError| OpenAiError::MalformedResponse(error.to_string());
     let mut acc = StreamAccumulator::default();
+    let mut is_complete = false;
     for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
         let frame = frame.map_err(sse_error)?;
         if process_sse_frame(
@@ -77,15 +80,17 @@ pub async fn parse_responses_stream(
         )
         .await?
         {
+            is_complete = true;
             break;
         }
     }
 
-    finalize_stream(acc, ctx, event_tx, None).await
+    finalize_stream(acc, is_complete, ctx, event_tx, None).await
 }
 
 async fn finalize_stream(
     acc: StreamAccumulator,
+    is_complete: bool,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
     replay_store: Option<&dyn ReplayPayloadStore>,
@@ -93,6 +98,11 @@ async fn finalize_stream(
     if !acc.seen_any_event {
         return Err(OpenAiError::MalformedResponse(
             "SSE stream contained zero response events".to_owned(),
+        ));
+    }
+    if !is_complete {
+        return Err(OpenAiError::MalformedResponse(
+            "SSE stream ended before `response.completed`, so the reply is incomplete".to_owned(),
         ));
     }
     finalize_turn(acc, ctx, event_tx, replay_store).await
