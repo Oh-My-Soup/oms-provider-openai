@@ -1138,3 +1138,102 @@ async fn a_call_does_not_run_without_arguments_that_the_last_event_leaves_out() 
     assert!(malformed(result).contains("inside the arguments"));
     assert!(!has_finished(&events));
 }
+
+#[tokio::test]
+async fn arguments_that_arrive_before_their_call_are_kept() {
+    let arguments = "{\"path\":\"a.rs\"}";
+    let completed = frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}}));
+    for (key, value) in [("output_index", json!(0)), ("item_id", json!("fc_1"))] {
+        let mut added = json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+                "arguments": ""
+            }
+        });
+        let mut delta = json!({
+            "type": "response.function_call_arguments.delta", "delta": arguments
+        });
+        let mut done = json!({
+            "type": "response.function_call_arguments.done", "arguments": arguments
+        });
+        for event in [&mut added, &mut delta, &mut done] {
+            event[key] = value.clone();
+        }
+        let added = frame(&added);
+        for early in [frame(&delta), frame(&done)] {
+            for body in [
+                [early.as_str(), &added, &completed].concat(),
+                [added.as_str(), &early, &completed].concat(),
+            ] {
+                let calls = run_responses(&body).await.0.unwrap().tool_calls;
+                assert_eq!(calls.len(), 1, "{body}");
+                assert_eq!(calls[0].arguments_json, json!({"path": "a.rs"}), "{body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
+    let call = |index: u64, arguments: &str| {
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": index,
+            "item": {
+                "type": "function_call", "id": format!("fc_{index}"),
+                "call_id": format!("call_{index}"), "name": "read_file", "arguments": arguments
+            }
+        }))
+    };
+    let marker = "data: [DONE]\n\n";
+    for calls in [call(0, ""), [call(0, ""), call(1, "{}")].concat()] {
+        let (result, events) = run_responses(&[calls.as_str(), marker].concat()).await;
+        assert!(malformed(result).contains("inside the arguments"));
+        assert!(!has_finished(&events));
+    }
+
+    // A call without arguments is complete when the final response says so.
+    let completed = frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}}));
+    for body in [
+        [call(0, "{}").as_str(), marker].concat(),
+        [call(0, "").as_str(), &completed, marker].concat(),
+    ] {
+        let calls = run_responses(&body).await.0.unwrap().tool_calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments_json, json!({}));
+    }
+
+    let hello = frame(&json!({
+        "type": "response.output_text.delta", "output_index": 0, "delta": "Hello"
+    }));
+    let (result, _) = run_responses(&[hello.as_str(), marker].concat()).await;
+    assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
+}
+
+#[tokio::test]
+async fn a_chat_reply_without_a_finish_reason_runs_only_complete_calls() {
+    let call = |index: u64, arguments: &str| {
+        json!({
+            "index": index, "id": format!("call_{index}"),
+            "function": {"name": "read_file", "arguments": arguments}
+        })
+    };
+    let reply = |calls: &[Value], finish_reason: Option<&str>| {
+        chat_frame(&json!({"tool_calls": calls}), finish_reason) + "data: [DONE]\n\n"
+    };
+    for calls in [vec![call(0, "")], vec![call(0, ""), call(1, "{}")]] {
+        let (result, events) = run_chat(&reply(&calls, None)).await;
+        assert!(malformed(result).contains("inside the arguments"));
+        assert!(!has_finished(&events));
+    }
+
+    // Complete arguments need no finish reason, and empty ones count when there is one.
+    for body in [
+        reply(&[call(0, "{}")], None),
+        reply(&[call(0, "")], Some("tool_calls")),
+    ] {
+        let calls = run_chat(&body).await.0.unwrap().tool_calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments_json, json!({}));
+    }
+}

@@ -48,6 +48,15 @@ struct PendingChatToolCall {
     arguments_buf: String,
 }
 
+/// How a stream ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReplyEnd {
+    #[default]
+    Normal,
+    /// `[DONE]` came without a finish reason, so nothing says that the calls are complete.
+    OnlyDoneMarker,
+}
+
 #[derive(Debug, Default)]
 struct ChatStreamAccumulator {
     acknowledged: bool,
@@ -61,6 +70,7 @@ struct ChatStreamAccumulator {
     refusal_buf: String,
     had_refusal: bool,
     seen_any_frame: bool,
+    reply_end: ReplyEnd,
 }
 
 /// Read a successful response, as a stream when it is one, and store its replay payload in
@@ -168,6 +178,10 @@ async fn process_chat_sse_frame(
     }
     if trimmed == "[DONE]" {
         acc.seen_any_frame = true;
+        // Some servers leave out the finish reason, and then only complete arguments count.
+        if acc.finish_reason_raw.is_none() {
+            acc.reply_end = ReplyEnd::OnlyDoneMarker;
+        }
         return Ok(true);
     }
 
@@ -647,13 +661,18 @@ async fn finalize_chat_turn(
     // Enforce RFC-0001 B4 correlation invariants across the ENTIRE tool call batch
     // BEFORE emitting ANY `ToolCallProposed` or `Completed` events!
     validate_chat_tool_call_batch(&acc.tool_calls)?;
-    if matches!(
-        acc.finish_reason_raw.as_deref(),
-        Some("length" | "max_tokens")
-    ) {
-        if let Some(pending) = acc.tool_calls.values().next_back() {
-            reject_cut_off_call(&pending.tool_name, &pending.arguments_buf)?;
-        }
+    // The token limit can only cut off the last call. Without a finish reason, any call can lack
+    // its arguments.
+    let unconfirmed_calls = if acc.reply_end == ReplyEnd::OnlyDoneMarker {
+        acc.tool_calls.len()
+    } else {
+        usize::from(matches!(
+            acc.finish_reason_raw.as_deref(),
+            Some("length" | "max_tokens")
+        ))
+    };
+    for pending in acc.tool_calls.values().rev().take(unconfirmed_calls) {
+        reject_cut_off_call(&pending.tool_name, &pending.arguments_buf)?;
     }
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
