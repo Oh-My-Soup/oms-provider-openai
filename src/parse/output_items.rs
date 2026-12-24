@@ -39,7 +39,7 @@ pub(super) enum OutputItemState {
 }
 
 impl OutputItemState {
-    pub(super) fn matches_type(&self, item_type: &str) -> bool {
+    fn matches_type(&self, item_type: &str) -> bool {
         match self {
             Self::Text { .. } => item_type == "message",
             Self::Reasoning { .. } => item_type == "reasoning",
@@ -99,9 +99,9 @@ pub(super) struct StreamAccumulator {
     pub(super) incomplete_reason: Option<String>,
     pub(super) usage: Option<TokenUsage>,
     pub(super) items: BTreeMap<usize, OutputItemState>,
-    pub(super) item_id_to_index: HashMap<String, usize>,
+    item_id_to_index: HashMap<String, usize>,
     pub(super) done_indices: BTreeSet<usize>,
-    pub(super) identified_indices: BTreeSet<usize>,
+    identified_indices: BTreeSet<usize>,
     pub(super) refusal_buf: String,
     pub(super) had_refusal: bool,
     pub(super) refusal_emitted: bool,
@@ -113,7 +113,14 @@ pub(super) struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    pub(super) fn next_free_index(&self) -> Result<usize, OpenAiError> {
+    pub(super) fn for_response_body() -> Self {
+        Self {
+            seen_any_event: true,
+            ..Self::default()
+        }
+    }
+
+    fn next_free_index(&self) -> Result<usize, OpenAiError> {
         index_after(&self.items)
     }
 
@@ -422,22 +429,23 @@ pub(super) async fn ingest_response_object(
             };
 
             let existed_before = acc.items.contains_key(&target_idx);
-            let stored_idx = ingest_output_item(acc, target_idx, item, id_alloc, true)?;
-            claimed_indices.insert(stored_idx);
-            if let Some(item_json) = item_texts.get(idx) {
-                acc.keep_signed_item(stored_idx, item_json);
-            }
+            if let Some(stored_idx) = ingest_output_item(acc, target_idx, item, id_alloc, true)? {
+                claimed_indices.insert(stored_idx);
+                if let Some(item_json) = item_texts.get(idx) {
+                    acc.keep_signed_item(stored_idx, item_json);
+                }
 
-            if emit_text_deltas && (!existed_before || stored_idx != target_idx) {
-                if let Some(OutputItemState::Text { text }) = acc.items.get(&stored_idx) {
-                    if !text.is_empty() {
-                        send_event(
-                            event_tx,
-                            ProviderEvent::TextDelta {
-                                delta: text.clone(),
-                            },
-                        )
-                        .await?;
+                if emit_text_deltas && (!existed_before || stored_idx != target_idx) {
+                    if let Some(OutputItemState::Text { text }) = acc.items.get(&stored_idx) {
+                        if !text.is_empty() {
+                            send_event(
+                                event_tx,
+                                ProviderEvent::TextDelta {
+                                    delta: text.clone(),
+                                },
+                            )
+                            .await?;
+                        }
                     }
                 }
             }
@@ -453,10 +461,10 @@ pub(super) fn ingest_output_item(
     item: &Value,
     id_alloc: &LogicalCallIdAllocator,
     is_final: bool,
-) -> Result<usize, OpenAiError> {
+) -> Result<Option<usize>, OpenAiError> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     if !is_supported_output_item_type(item_type) {
-        return Ok(output_index);
+        return Ok(None);
     }
 
     let raw_item_id = item
@@ -672,10 +680,10 @@ pub(super) fn ingest_output_item(
             }
         }
 
-        _ => {}
+        _ => return Ok(None),
     }
 
-    Ok(target_index)
+    Ok(Some(target_index))
 }
 
 /// Find the streamed item that an item of the complete response repeats, when its ID is not known.

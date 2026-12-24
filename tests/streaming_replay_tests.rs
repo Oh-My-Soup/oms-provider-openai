@@ -1411,6 +1411,128 @@ async fn responses_deltas_without_output_index_keep_reasoning_merged_and_preserv
     );
 }
 
+#[tokio::test]
+async fn unsupported_output_item_done_does_not_fragment_or_close_text_or_reasoning() {
+    // An unsupported item finishing at index 0 while `items` is empty must not poison
+    // `done_indices` and split subsequent text deltas that omit `output_index`.
+    let text_after_unsupported = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "mcp_1", "type": "mcp_list_tools", "server_label": "docs", "tools": []}
+        })),
+        frame(&json!({"type": "response.output_text.delta", "delta": "Hello "})),
+        frame(&json!({"type": "response.output_text.delta", "delta": "world"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u1", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&text_after_unsupported).await.0.unwrap();
+    assert_eq!(result.assistant_content, [text("Hello world")]);
+
+    // Same for reasoning deltas omitting `output_index` after an unsupported item at index 0.
+    let reasoning_after_unsupported = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "shell_1", "type": "local_shell_call", "status": "completed"}
+        })),
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "Step "})),
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "one"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u2", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&reasoning_after_unsupported).await.0.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [ContentBlock::Reasoning {
+            text: "Step one".to_owned(),
+            signature: None,
+        }]
+    );
+
+    // An unsupported `output_item.done` reusing the index of an open text item must not close it.
+    let unsupported_reusing_text_index = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "First "
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "mcp_call_1", "type": "mcp_call", "name": "lookup"}
+        })),
+        frame(&json!({"type": "response.output_text.delta", "delta": "second"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u3", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&unsupported_reusing_text_index)
+        .await
+        .0
+        .unwrap();
+    assert_eq!(result.assistant_content, [text("First second")]);
+
+    // An unsupported `output_item.done` reusing the index of an open reasoning item must not
+    // close it either.
+    let unsupported_reusing_reasoning_index = [
+        frame(&json!({
+            "type": "response.reasoning_text.delta", "output_index": 0, "delta": "Think "
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "future_1", "type": "future_server_item"}
+        })),
+        frame(&json!({"type": "response.reasoning_text.delta", "delta": "more"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u4", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&unsupported_reusing_reasoning_index)
+        .await
+        .0
+        .unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [ContentBlock::Reasoning {
+            text: "Think more".to_owned(),
+            signature: None,
+        }]
+    );
+
+    // Unsupported items in `response.completed.output` alongside a streamed message must not
+    // claim indices or duplicate/drop the message.
+    let completed_with_unsupported = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "mcp_1", "type": "mcp_list_tools", "server_label": "docs", "tools": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Final "
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "answer"
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_u5", "status": "completed",
+                "output": [
+                    {"id": "mcp_1", "type": "mcp_list_tools", "server_label": "docs", "tools": []},
+                    {
+                        "id": "msg_1", "type": "message",
+                        "content": [{"type": "output_text", "text": "Final answer"}]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let result = run_responses(&completed_with_unsupported).await.0.unwrap();
+    assert_eq!(result.assistant_content, [text("Final answer")]);
+}
+
 fn has_proposed_tool(events: &[ProviderEvent]) -> bool {
     events
         .iter()

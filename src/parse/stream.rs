@@ -345,10 +345,14 @@ async fn process_sse_frame(
                 } else {
                     acc.resolve_index(raw_output_index, item_id)?
                 };
-                let stored_index = ingest_output_item(acc, output_index, item, id_alloc, true)?;
-                acc.done_indices.insert(stored_index);
-                if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
-                    acc.keep_signed_item(stored_index, item_json);
+                if let Some(stored_index) =
+                    ingest_output_item(acc, output_index, item, id_alloc, true)?
+                {
+                    acc.done_indices.insert(stored_index);
+                    if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed))
+                    {
+                        acc.keep_signed_item(stored_index, item_json);
+                    }
                 }
             }
         }
@@ -428,10 +432,7 @@ async fn read_response_body(
         return Err(OpenAiError::ProviderResponseFailed { code, message });
     }
 
-    let mut acc = StreamAccumulator {
-        seen_any_event: true,
-        ..StreamAccumulator::default()
-    };
+    let mut acc = StreamAccumulator::for_response_body();
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
     ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_tx, true).await?;
