@@ -160,22 +160,27 @@ async fn process_sse_frame(
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = read_output_index(&payload)?.unwrap_or(0);
-            if let Some(item_id) = payload.get("item_id").and_then(Value::as_str) {
-                acc.item_id_to_index
-                    .entry(item_id.to_owned())
-                    .or_insert(output_index);
-            }
-            match acc.items.entry(output_index) {
-                std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text } = occ.get_mut() {
-                        text.push_str(delta);
+            let raw_output_index = read_output_index(&payload)?;
+            let item_id = payload
+                .get("item_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if !delta.is_empty() || raw_output_index.is_some() || item_id.is_some() {
+                let output_index =
+                    acc.resolve_stream_index(raw_output_index, item_id, "message")?;
+                acc.record_item_id(item_id, output_index);
+                match acc.items.entry(output_index) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        if let OutputItemState::Text { text } = occ.get_mut() {
+                            text.push_str(delta);
+                        }
                     }
-                }
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    vac.insert(OutputItemState::Text {
-                        text: delta.to_owned(),
-                    });
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(OutputItemState::Text {
+                            text: delta.to_owned(),
+                        });
+                    }
                 }
             }
             if !delta.is_empty() {
@@ -192,19 +197,29 @@ async fn process_sse_frame(
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = read_output_index(&payload)?.unwrap_or(0);
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Text { text } = occ.get_mut() {
-                            if text.is_empty() && !full_text.is_empty() {
-                                full_text.clone_into(text);
+                let raw_output_index = read_output_index(&payload)?;
+                let item_id = payload
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                if !full_text.is_empty() || raw_output_index.is_some() || item_id.is_some() {
+                    let output_index =
+                        acc.resolve_stream_index(raw_output_index, item_id, "message")?;
+                    acc.record_item_id(item_id, output_index);
+                    match acc.items.entry(output_index) {
+                        std::collections::btree_map::Entry::Occupied(mut occ) => {
+                            if let OutputItemState::Text { text } = occ.get_mut() {
+                                if text.is_empty() && !full_text.is_empty() {
+                                    full_text.clone_into(text);
+                                }
                             }
                         }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Text {
-                            text: full_text.to_owned(),
-                        });
+                        std::collections::btree_map::Entry::Vacant(vac) => {
+                            vac.insert(OutputItemState::Text {
+                                text: full_text.to_owned(),
+                            });
+                        }
                     }
                 }
             }
@@ -214,8 +229,10 @@ async fn process_sse_frame(
             ensure_acknowledged(acc, ctx, event_tx).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
+                let item_id = payload.get("item_id").and_then(Value::as_str);
                 let output_index =
-                    read_output_index(&payload)?.map_or_else(|| acc.next_free_index(), Ok)?;
+                    acc.resolve_stream_index(read_output_index(&payload)?, item_id, "reasoning")?;
+                acc.record_item_id(item_id, output_index);
                 match acc.items.entry(output_index) {
                     std::collections::btree_map::Entry::Occupied(mut occ) => {
                         if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
@@ -319,12 +336,19 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let item_id = payload.pointer("/item/id").and_then(Value::as_str);
-            let output_index = acc.resolve_index(read_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item, id_alloc, true)?;
+                let item_id = item.get("id").and_then(Value::as_str);
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let raw_output_index = read_output_index(&payload)?;
+                let output_index = if matches!(item_type, "message" | "reasoning") {
+                    acc.resolve_stream_index(raw_output_index, item_id, item_type)?
+                } else {
+                    acc.resolve_index(raw_output_index, item_id)?
+                };
+                let stored_index = ingest_output_item(acc, output_index, item, id_alloc, true)?;
+                acc.done_indices.insert(stored_index);
                 if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
-                    acc.keep_signed_item(output_index, item_json);
+                    acc.keep_signed_item(stored_index, item_json);
                 }
             }
         }
