@@ -1750,3 +1750,206 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
         }
     }
 }
+
+#[tokio::test]
+async fn responses_status_and_incomplete_reason_are_trimmed_and_blank_values_ignored() {
+    let call_output = || {
+        json!([{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": "{\"q\":\"status\"}"
+        }])
+    };
+
+    // Blank or whitespace-only `status` must not regress to Error or drop valid tool calls.
+    for blank in ["", "   "] {
+        let body = json!({
+            "id": "resp_blank_status",
+            "status": blank,
+            "output": call_output()
+        })
+        .to_string();
+        let (result, events) = run_responses(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(has_proposed_tool(&events));
+
+        // Blank `incomplete_details.reason` on a completed response must keep valid tool calls.
+        let body = json!({
+            "id": "resp_blank_reason",
+            "status": "completed",
+            "incomplete_details": {"reason": blank},
+            "output": call_output()
+        })
+        .to_string();
+        let (result, events) = run_responses(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(has_proposed_tool(&events));
+    }
+
+    // Streaming `response.incomplete` with a blank status string still falls back to `incomplete`.
+    let blank_incomplete_stream = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "Cut short"
+        })),
+        frame(&json!({
+            "type": "response.incomplete",
+            "response": {"id": "resp_inc_blank", "status": "   ", "incomplete_details": {"reason": ""}}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&blank_incomplete_stream).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Length);
+    assert_eq!(result.assistant_content, [text("Cut short")]);
+
+    // Whitespace-padded `" failed "` must fail with ProviderResponseFailed in both JSON and SSE.
+    let failed_json = json!({
+        "id": "resp_failed",
+        "status": " failed ",
+        "error": {"code": "server_error", "message": "backend exploded"},
+        "output": call_output()
+    })
+    .to_string();
+    let (result, events) = run_responses(&failed_json).await;
+    assert!(matches!(
+        result,
+        Err(OpenAiError::ProviderResponseFailed { .. })
+    ));
+    assert!(!has_finished(&events));
+    assert!(!has_proposed_tool(&events));
+
+    let failed_sse = frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_failed_sse",
+            "status": " failed ",
+            "error": {"code": "server_error", "message": "backend exploded"},
+            "output": call_output()
+        }
+    }));
+    let (result, events) = run_responses(&failed_sse).await;
+    assert!(matches!(
+        result,
+        Err(OpenAiError::ProviderResponseFailed { .. })
+    ));
+    assert!(!has_finished(&events));
+    assert!(!has_proposed_tool(&events));
+
+    // Whitespace-padded `" content_filter "` in either `status` or `incomplete_details.reason`
+    // must enforce refusal isolation (no assistant text, no tool calls, RefusalDiagnostic emitted).
+    for filtered_body in [
+        json!({
+            "id": "resp_cf_status",
+            "status": " content_filter ",
+            "output": [
+                {
+                    "id": "msg_1", "type": "message",
+                    "content": [{"type": "output_text", "text": "Leaked text"}]
+                },
+                {
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "lookup", "arguments": "{}"
+                }
+            ]
+        })
+        .to_string(),
+        json!({
+            "id": "resp_cf_reason",
+            "status": " incomplete ",
+            "incomplete_details": {"reason": " content_filter "},
+            "output": [
+                {
+                    "id": "msg_1", "type": "message",
+                    "content": [{"type": "output_text", "text": "Leaked text"}]
+                },
+                {
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "lookup", "arguments": "{}"
+                }
+            ]
+        })
+        .to_string(),
+    ] {
+        let (result, events) = run_responses(&filtered_body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ContentFilter);
+        assert_eq!(result.assistant_content, [] as [ContentBlock; 0]);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert_eq!(result.continuation, None);
+        assert!(!has_proposed_tool(&events));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::RefusalDiagnostic {
+                provider_code: Some(code),
+                ..
+            } if code == "content_filter"
+        )));
+    }
+
+    // Whitespace-padded `" completed "`, `" cancelled "`, and `" max_output_tokens "` classify
+    // identically to their trimmed forms.
+    let padded_completed = json!({
+        "id": "resp_padded_completed",
+        "status": " completed ",
+        "output": call_output()
+    })
+    .to_string();
+    let (result, events) = run_responses(&padded_completed).await;
+    let result = result.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(result.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&events));
+
+    for cancelled_body in [
+        json!({
+            "id": "resp_padded_cancelled_status",
+            "status": " cancelled ",
+            "output": call_output()
+        })
+        .to_string(),
+        json!({
+            "id": "resp_padded_cancelled_reason",
+            "status": " incomplete ",
+            "incomplete_details": {"reason": " cancelled "},
+            "output": call_output()
+        })
+        .to_string(),
+    ] {
+        let (result, events) = run_responses(&cancelled_body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert!(!has_proposed_tool(&events));
+    }
+
+    let padded_max_tokens = json!({
+        "id": "resp_padded_length",
+        "status": " incomplete ",
+        "incomplete_details": {"reason": " max_output_tokens "},
+        "output": [{
+            "id": "msg_1", "type": "message",
+            "content": [{"type": "output_text", "text": "Truncated text"}]
+        }]
+    })
+    .to_string();
+    let result = run_responses(&padded_max_tokens).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Length);
+    assert_eq!(result.assistant_content, [text("Truncated text")]);
+
+    let padded_cutoff_call = json!({
+        "id": "resp_padded_cutoff",
+        "status": " incomplete ",
+        "incomplete_details": {"reason": " max_output_tokens "},
+        "output": [{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": "{\"q\":"
+        }]
+    })
+    .to_string();
+    let (result, events) = run_responses(&padded_cutoff_call).await;
+    assert!(malformed(result).contains("inside the arguments"));
+    assert!(!has_finished(&events));
+    assert!(!has_proposed_tool(&events));
+}
