@@ -2,9 +2,10 @@
 //! epoch, clock and `LogicalCallId` items that both providers of this crate accept.
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    CacheRetention, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
+    SecretHandleId, ServiceTier,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -41,6 +42,29 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Default ephemeral continuation TTL in milliseconds (1 hour).
 pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
+
+/// Map a canonical [`ServiceTier`] to the `OpenAI` wire `service_tier` value.
+///
+/// [`ServiceTier::Default`] omits the wire field so the provider applies its default lane.
+pub const fn map_openai_service_tier(service_tier: ServiceTier) -> Option<&'static str> {
+    match service_tier {
+        ServiceTier::Default => None,
+        ServiceTier::Fast => Some("priority"),
+        ServiceTier::UltraFast => Some("ultrafast"),
+        ServiceTier::Slow => Some("flex"),
+    }
+}
+
+/// Map a canonical [`CacheRetention`] to the `OpenAI` wire `prompt_cache_retention` value.
+///
+/// [`CacheRetention::Default`] omits the wire field so the provider applies its default retention.
+pub const fn map_openai_cache_retention(cache_retention: CacheRetention) -> Option<&'static str> {
+    match cache_retention {
+        CacheRetention::Default => None,
+        CacheRetention::Ephemeral => Some("in_memory"),
+        CacheRetention::Persistent => Some("24h"),
+    }
+}
 
 /// Family of a model for [`ReplayCompatibilityKey`]: its name without the date of a snapshot, such
 /// as `gpt-5.4` for `gpt-5.4-2026-03-05`.
@@ -117,6 +141,9 @@ pub struct OpenAiResponsesConfig {
     /// the `"reasoning"` field on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy.
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -159,6 +186,7 @@ impl OpenAiResponsesConfig {
             stream: true,
             store_responses: None,
             reasoning_effort: None,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -209,6 +237,11 @@ impl OpenAiResponsesConfig {
 
     pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
         self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 

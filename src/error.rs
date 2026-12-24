@@ -3,8 +3,8 @@
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
-    LogicalCallIdsExhausted, ResponseFrameError, UnresolvedContribution, WireCallIdConflict,
-    scrub_error_label,
+    ImageEncodeError, LogicalCallIdsExhausted, ResponseFrameError, UnresolvedContribution,
+    WireCallIdConflict, scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -61,6 +61,10 @@ pub enum OpenAiError {
     /// The request must contain a prompt contribution whose text is gone.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Multimodal inline image validation, resolution, or base64 encoding failure.
+    #[error("image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
     #[error("provider event stream receiver dropped")]
@@ -165,6 +169,15 @@ impl From<OpenAiError> for SdkError {
             OpenAiError::Broker(sdk_err) => sdk_err,
             OpenAiError::Contract(contract_err) => Self::Contract(contract_err),
             OpenAiError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            OpenAiError::ImageEncode(ref img_err) => match img_err {
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. } => {
+                    Self::InvalidArgument(err.to_string())
+                }
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(err.to_string()),
+            },
             OpenAiError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

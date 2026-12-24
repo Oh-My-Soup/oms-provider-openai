@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
 use oms_provider_support::scrub_error_label;
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use super::{
     ERROR_FORMAT, ParseContext, index_after,
@@ -16,6 +15,7 @@ use crate::{
     config::LogicalCallIdAllocator,
     error::{MalformedCorrelationKind, OpenAiError},
     replay::{encrypted_content, response_output_items},
+    retry::EventGate,
 };
 
 #[derive(Debug, Clone)]
@@ -307,7 +307,7 @@ pub(super) async fn ingest_response_object(
     json: &str,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     emit_text_deltas: bool,
 ) -> Result<(), OpenAiError> {
     if let Some(id) = response
@@ -317,7 +317,7 @@ pub(super) async fn ingest_response_object(
     {
         acc.response_id = Some(id.to_owned());
     }
-    ensure_acknowledged(acc, ctx, event_tx).await?;
+    ensure_acknowledged(acc, ctx, event_gate).await?;
 
     if let Some(status) = response
         .get("status")
@@ -386,7 +386,7 @@ pub(super) async fn ingest_response_object(
                             if !acc.refusal_emitted {
                                 acc.refusal_emitted = true;
                                 send_event(
-                                    event_tx,
+                                    event_gate,
                                     ProviderEvent::RefusalDiagnostic {
                                         message: refusal_msg,
                                         provider_code: None,
@@ -446,7 +446,7 @@ pub(super) async fn ingest_response_object(
                     if let Some(OutputItemState::Text { text }) = acc.items.get(&stored_idx) {
                         if !text.is_empty() {
                             send_event(
-                                event_tx,
+                                event_gate,
                                 ProviderEvent::TextDelta {
                                     delta: text.clone(),
                                 },
@@ -723,7 +723,7 @@ fn match_streamed_item(
     (is_same_kind && is_unmatched(idx)).then_some(idx)
 }
 
-fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
+pub(crate) fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     if !val.is_object() {
         return None;
     }

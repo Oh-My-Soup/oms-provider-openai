@@ -10,13 +10,14 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
+    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
 };
 use oms_provider_support::{
-    ProjectionOutline, ResponseBody, ThinkingCallback, estimate_plan_tokens,
+    ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
+    ThinkingCallback, estimate_plan_tokens, retry::PreDeltaAttemptOutcome,
 };
-use oms_sdk::{ContributionResolver, HttpCredentialBroker, Provider, SdkError};
+use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use super::{
@@ -33,6 +34,10 @@ use crate::{
     error::OpenAiError,
     parse::ParseContext,
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    retry::{
+        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, classify_attempt_error,
+        classify_http_error_outcome, classify_turn_completion, run_pre_delta_turn,
+    },
 };
 
 /// `OpenAI` Chat Completions (`/v1/chat/completions`, `api: openai-completions`) provider
@@ -49,8 +54,12 @@ pub struct OpenAiChatCompletionsProvider {
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
+    image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     thinking_callback: Option<ThinkingCallback>,
+    cancel_signal: CancelSignal,
+    retry_sleeper: Arc<dyn RetrySleeper>,
     connection_epoch: AtomicU64,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -69,8 +78,12 @@ impl OpenAiChatCompletionsProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            image_resolver: None,
+            image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             thinking_callback: None,
+            cancel_signal: CancelSignal::never(),
+            retry_sleeper: Arc::new(TokioRetrySleeper),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -91,6 +104,37 @@ impl OpenAiChatCompletionsProvider {
     /// Supply an optional [`ContributionResolver`] for frozen [`oms_contracts::InjectionReceipt`]s.
     pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional [`ImagePayloadResolver`] to resolve canonical
+    /// [`oms_contracts::ContentBlock::ImageRef`] blocks into inline `image_url` data URIs.
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional default [`ImageDetail`] hint forwarded on encoded inline images.
+    pub const fn with_image_detail(mut self, detail: ImageDetail) -> Self {
+        self.image_detail = Some(detail);
+        self
+    }
+
+    /// Override the pre-delta [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
+        self
+    }
+
+    /// Supply a cooperative [`CancelSignal`] raced against pre-delta retry waits.
+    pub fn with_cancel_signal(mut self, cancel_signal: CancelSignal) -> Self {
+        self.cancel_signal = cancel_signal;
+        self
+    }
+
+    /// Supply a custom [`RetrySleeper`] (defaults to [`TokioRetrySleeper`]).
+    pub fn with_retry_sleeper(mut self, sleeper: Arc<dyn RetrySleeper>) -> Self {
+        self.retry_sleeper = sleeper;
         self
     }
 
@@ -205,58 +249,122 @@ impl OpenAiChatCompletionsProvider {
 
     /// Execute a streaming `/v1/chat/completions` turn returning the strongly typed [`OpenAiError`].
     ///
-    /// Events are sent as the response arrives.
+    /// Events are sent as the response arrives. Pre-delta transient HTTP and benign
+    /// empty-completion failures are retried according to [`OpenAiChatCompletionsConfig::retry_policy`].
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, OpenAiError> {
+        self.stream_turn_with_options_typed(plan, ModelRequestOptions::new(), event_tx)
+            .await
+    }
+
+    /// Execute a streaming `/v1/chat/completions` turn with additive [`ModelRequestOptions`]
+    /// (service tier, cache retention, sampling controls), returning the strongly typed
+    /// [`OpenAiError`].
+    pub async fn stream_turn_with_options_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        request_options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, OpenAiError> {
+        request_options.validate()?;
         let now_unix_ms = self.clock.now_unix_ms();
         let conn_epoch = self.connection_epoch();
 
-        let mut encode_opts = EncodeOptions::new(now_unix_ms).with_connection_epoch(conn_epoch);
+        let mut encode_opts = EncodeOptions::new(now_unix_ms)
+            .with_connection_epoch(conn_epoch)
+            .with_request_options(&request_options);
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(ref resolver) = self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            encode_opts = encode_opts.with_image_detail(detail);
         }
 
         let encoded =
             encode_chat_completions_request_with_options(&self.config, &plan, &encode_opts)?;
-        let http_req = self.build_http_request(&encoded, &plan)?;
+        let policy = self.config.retry_policy;
 
-        let body = ResponseBody::new(self.http_broker.execute_http_stream(http_req).await?);
+        run_pre_delta_turn(
+            &policy,
+            &self.cancel_signal,
+            self.clock.as_ref(),
+            self.retry_sleeper.as_ref(),
+            &event_tx,
+            |_attempt_num| self.send_encoded_attempt(&encoded, &plan, conn_epoch, &event_tx),
+        )
+        .await
+    }
 
-        let status = body.status();
+    async fn send_encoded_attempt(
+        &self,
+        encoded: &EncodedChatCompletionsRequest,
+        plan: &ProviderRequestPlan,
+        conn_epoch: ConnectionEpoch,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
+        let http_req = match self.build_http_request(encoded, plan) {
+            Ok(req) => req,
+            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+        };
+
+        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
+            Ok(resp) => resp,
+            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+        };
+
+        let status = stream_resp.status;
         if !(200..300).contains(&status) {
+            let headers = stream_resp.headers.clone();
+            let body = ResponseBody::new(stream_resp);
             let (provider_code, body_excerpt) =
                 CHAT_ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return Err(OpenAiError::HttpStatus {
+            let error = OpenAiError::HttpStatus {
                 status,
                 provider_code,
                 body_excerpt,
-            });
+            };
+            return classify_http_error_outcome(
+                status,
+                &headers,
+                error,
+                self.clock.now_unix_ms(),
+                &self.config.retry_policy,
+            );
         }
 
+        let body = ResponseBody::new(stream_resp);
         let parse_ctx = ParseContext {
             connection_epoch: conn_epoch,
             turn_id: plan.turn_id,
-            covered_entries: encoded.covered_entries,
-            base_projection_digest: encoded.next_projection_digest,
-            compatibility_key: encoded.compatibility_key,
+            covered_entries: encoded.covered_entries.clone(),
+            base_projection_digest: encoded.next_projection_digest.clone(),
+            compatibility_key: encoded.compatibility_key.clone(),
             // Chat Completions has no continuation.
             delivered_injection_ids: BTreeSet::new(),
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: None,
         };
 
-        parse_chat_response(
+        let mut gate = EventGate::pre_delta(event_tx);
+        match parse_chat_response(
             body,
             &parse_ctx,
             &self.logical_call_ids,
-            &event_tx,
+            &mut gate,
             self.thinking_callback.as_ref(),
             self.replay_store.as_ref(),
         )
         .await
+        {
+            Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
+            Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
+        }
     }
 }
 
@@ -279,6 +387,17 @@ impl Provider for OpenAiChatCompletionsProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_with_options_typed(plan, options, event_tx)
             .await
             .map_err(SdkError::from)
     }

@@ -20,6 +20,7 @@ use crate::{
     error::{MalformedCorrelationKind, OpenAiError},
     parse::{ParseContext, index_after, wire_index},
     replay::ReplayPayloadStore,
+    retry::EventGate,
 };
 
 /// Error values of Chat Completions responses.
@@ -60,34 +61,49 @@ struct ChatStreamAccumulator {
 }
 
 /// Read a successful response, as a stream when it is one, and store its replay payload in
-/// `replay_store`. Events are sent as the frames arrive.
+/// `replay_store`. Events are sent as the frames arrive through `event_gate`.
 pub(super) async fn parse_chat_response(
     mut body: ResponseBody,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: &dyn ReplayPayloadStore,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     if !body.is_sse().await? {
         let json_bytes = body.read_to_end().await?;
         let acc =
-            read_chat_response_body(&json_bytes, ctx, id_alloc, event_tx, thinking_cb).await?;
-        return finalize_chat_turn(acc, ctx, event_tx, thinking_cb, Some(replay_store)).await;
+            read_chat_response_body(&json_bytes, ctx, id_alloc, event_gate, thinking_cb).await?;
+        return finalize_chat_turn(acc, ctx, event_gate, thinking_cb, Some(replay_store)).await;
     }
 
     let mut frames = body.into_frames();
     let mut acc = ChatStreamAccumulator::default();
     let mut is_done = false;
     while let Some(frame) = frames.next_frame().await? {
-        if process_chat_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
-            .await?
+        if process_chat_sse_frame(
+            &frame.data,
+            &mut acc,
+            ctx,
+            id_alloc,
+            event_gate,
+            thinking_cb,
+        )
+        .await?
         {
             is_done = true;
             break;
         }
     }
-    finalize_chat_stream(acc, is_done, ctx, event_tx, thinking_cb, Some(replay_store)).await
+    finalize_chat_stream(
+        acc,
+        is_done,
+        ctx,
+        event_gate,
+        thinking_cb,
+        Some(replay_store),
+    )
+    .await
 }
 
 /// Parse an `OpenAI` Chat Completions SSE (`text/event-stream`) byte payload, separating
@@ -110,28 +126,36 @@ pub async fn parse_chat_completions_stream_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    let mut event_gate = EventGate::passthrough(event_tx);
     let sse_error =
         |error: SseBodyError| OpenAiError::MalformedResponse(error.describe("Chat Completions"));
     let mut acc = ChatStreamAccumulator::default();
     let mut is_done = false;
     for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
         let frame = frame.map_err(sse_error)?;
-        if process_chat_sse_frame(&frame.data, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
-            .await?
+        if process_chat_sse_frame(
+            &frame.data,
+            &mut acc,
+            ctx,
+            id_alloc,
+            &mut event_gate,
+            thinking_cb,
+        )
+        .await?
         {
             is_done = true;
             break;
         }
     }
 
-    finalize_chat_stream(acc, is_done, ctx, event_tx, thinking_cb, None).await
+    finalize_chat_stream(acc, is_done, ctx, &mut event_gate, thinking_cb, None).await
 }
 
 async fn finalize_chat_stream(
     acc: ChatStreamAccumulator,
     is_done: bool,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
@@ -147,7 +171,7 @@ async fn finalize_chat_stream(
                 .to_owned(),
         ));
     }
-    finalize_chat_turn(acc, ctx, event_tx, thinking_cb, replay_store).await
+    finalize_chat_turn(acc, ctx, event_gate, thinking_cb, replay_store).await
 }
 
 async fn process_chat_sse_frame(
@@ -155,7 +179,7 @@ async fn process_chat_sse_frame(
     acc: &mut ChatStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<bool, OpenAiError> {
     let trimmed = data.trim();
@@ -190,7 +214,7 @@ async fn process_chat_sse_frame(
             acc.response_id = Some(id.to_owned());
         }
     }
-    ensure_chat_acknowledged(acc, ctx, event_tx).await?;
+    ensure_chat_acknowledged(acc, ctx, event_gate).await?;
 
     if let Some(usage) = payload.get("usage").and_then(parse_chat_token_usage) {
         acc.usage = Some(usage);
@@ -208,7 +232,7 @@ async fn process_chat_sse_frame(
             }
 
             if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
-                ingest_chat_delta_or_message(acc, delta, id_alloc, event_tx, thinking_cb).await?;
+                ingest_chat_delta_or_message(acc, delta, id_alloc, event_gate, thinking_cb).await?;
             }
         }
     }
@@ -234,15 +258,17 @@ pub async fn parse_chat_completions_body_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
-    let acc = read_chat_response_body(json_bytes, ctx, id_alloc, event_tx, thinking_cb).await?;
-    finalize_chat_turn(acc, ctx, event_tx, thinking_cb, None).await
+    let mut event_gate = EventGate::passthrough(event_tx);
+    let acc =
+        read_chat_response_body(json_bytes, ctx, id_alloc, &mut event_gate, thinking_cb).await?;
+    finalize_chat_turn(acc, ctx, &mut event_gate, thinking_cb, None).await
 }
 
 async fn read_chat_response_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ChatStreamAccumulator, OpenAiError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
@@ -284,7 +310,7 @@ async fn read_chat_response_body(
     {
         acc.response_id = Some(id.to_owned());
     }
-    ensure_chat_acknowledged(&mut acc, ctx, event_tx).await?;
+    ensure_chat_acknowledged(&mut acc, ctx, event_gate).await?;
 
     if let Some(usage) = payload.get("usage").and_then(parse_chat_token_usage) {
         acc.usage = Some(usage);
@@ -301,7 +327,7 @@ async fn read_chat_response_body(
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
             if let Some(msg) = choice.get("message").or_else(|| choice.get("delta")) {
-                ingest_chat_delta_or_message(&mut acc, msg, id_alloc, event_tx, thinking_cb)
+                ingest_chat_delta_or_message(&mut acc, msg, id_alloc, event_gate, thinking_cb)
                     .await?;
             }
         }
@@ -314,7 +340,7 @@ async fn ingest_chat_delta_or_message(
     acc: &mut ChatStreamAccumulator,
     obj: &Value,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), OpenAiError> {
     if let Some(refusal) = obj.get("refusal").and_then(Value::as_str) {
@@ -336,7 +362,7 @@ async fn ingest_chat_delta_or_message(
         });
 
     if let Some(r_delta) = explicit_reasoning {
-        emit_thinking_delta(acc, r_delta, event_tx, thinking_cb).await?;
+        emit_thinking_delta(acc, r_delta, event_gate, thinking_cb).await?;
     }
 
     // 2. `content` string or structured content parts routed through `ThinkTagStreamSplitter`.
@@ -344,12 +370,12 @@ async fn ingest_chat_delta_or_message(
         if !content_str.is_empty() {
             let split = acc.think_splitter.push(content_str);
             if !split.thinking_delta.is_empty() {
-                emit_thinking_delta(acc, &split.thinking_delta, event_tx, thinking_cb).await?;
+                emit_thinking_delta(acc, &split.thinking_delta, event_gate, thinking_cb).await?;
             }
             if !split.text_delta.is_empty() {
                 acc.text_buf.push_str(&split.text_delta);
                 send_chat_event(
-                    event_tx,
+                    event_gate,
                     ProviderEvent::TextDelta {
                         delta: split.text_delta,
                     },
@@ -368,7 +394,7 @@ async fn ingest_chat_delta_or_message(
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                     {
-                        emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
+                        emit_thinking_delta(acc, text, event_gate, thinking_cb).await?;
                     }
                 }
                 "refusal" => {
@@ -390,7 +416,7 @@ async fn ingest_chat_delta_or_message(
                                 emit_thinking_delta(
                                     acc,
                                     &split.thinking_delta,
-                                    event_tx,
+                                    event_gate,
                                     thinking_cb,
                                 )
                                 .await?;
@@ -398,7 +424,7 @@ async fn ingest_chat_delta_or_message(
                             if !split.text_delta.is_empty() {
                                 acc.text_buf.push_str(&split.text_delta);
                                 send_chat_event(
-                                    event_tx,
+                                    event_gate,
                                     ProviderEvent::TextDelta {
                                         delta: split.text_delta,
                                     },
@@ -502,7 +528,7 @@ async fn ingest_chat_delta_or_message(
 
             if !fn_args_delta.is_empty() {
                 send_chat_event(
-                    event_tx,
+                    event_gate,
                     ProviderEvent::ToolCallArgumentsDelta {
                         logical_call_id: logical_id,
                         delta_json: fn_args_delta.to_owned(),
@@ -547,7 +573,7 @@ fn index_of_single_call(
 async fn emit_thinking_delta(
     acc: &mut ChatStreamAccumulator,
     delta: &str,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), OpenAiError> {
     if delta.is_empty() {
@@ -558,7 +584,7 @@ async fn emit_thinking_delta(
         cb(delta);
     }
     send_chat_event(
-        event_tx,
+        event_gate,
         ProviderEvent::ReasoningDelta {
             delta: delta.to_owned(),
         },
@@ -569,12 +595,12 @@ async fn emit_thinking_delta(
 async fn ensure_chat_acknowledged(
     acc: &mut ChatStreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
 ) -> Result<(), OpenAiError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
         send_chat_event(
-            event_tx,
+            event_gate,
             ProviderEvent::RequestAcknowledged {
                 response_id: acc.response_id.clone(),
                 acknowledged_at_unix_ms: ctx.now_unix_ms,
@@ -586,11 +612,8 @@ async fn ensure_chat_acknowledged(
 }
 
 async fn send_chat_event(
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), OpenAiError> {
-    event_tx
-        .send(event)
-        .await
-        .map_err(|_| OpenAiError::StreamReceiverClosed)
+    event_gate.send(event).await
 }

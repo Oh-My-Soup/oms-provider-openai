@@ -1,0 +1,1085 @@
+//! Integration tests for `[P0-01]`: shared pre-delta transient HTTP and empty-completion retry,
+//! post-delta non-retry (`R9`/`R13`), multimodal `ImageRef` resolution & wire encoding for both
+//! `OpenAI` Responses and Chat Completions, and `Provider::stream_turn_with_options` honoring
+//! `ServiceTier`, `CacheRetention`, and `SamplingParams`.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
+    ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
+    LogicalCallId, MessageRole, ModelRequestOptions, PromptCacheRoutingKey,
+    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RunId, SamplingParams, SecretHandleId, ServiceTier, SessionId,
+    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_provider_openai::{
+    AnyOpenAiProvider, ChatCompletionsCompat, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail, ImageEncodeError,
+    InMemoryImagePayloadResolver, MaxTokensField, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    RetryPolicy, RetrySleeper, encode_chat_completions_request_with_options,
+    encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
+};
+use oms_sdk::{CancelSignal, HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+type StreamChunk = Result<Vec<u8>, SdkError>;
+
+struct RecordingSleeper {
+    clock: Arc<FixedClock>,
+    delays: Mutex<Vec<Duration>>,
+}
+
+impl RecordingSleeper {
+    fn new(clock: Arc<FixedClock>) -> Self {
+        Self {
+            clock,
+            delays: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<Duration> {
+        self.delays.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl RetrySleeper for RecordingSleeper {
+    async fn sleep(&self, duration: Duration) {
+        self.delays.lock().unwrap().push(duration);
+        self.clock
+            .advance_ms(u64::try_from(duration.as_millis()).unwrap_or(0));
+    }
+}
+
+struct PendingCancelSleeper {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+#[async_trait]
+impl RetrySleeper for PendingCancelSleeper {
+    async fn sleep(&self, _duration: Duration) {
+        self.cancel_tx.send(true).unwrap();
+        std::future::pending::<()>().await;
+    }
+}
+
+enum QueuedStreamOutcome {
+    Response {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        chunks: Vec<StreamChunk>,
+    },
+    Error(SdkError),
+}
+
+struct StreamingMockBroker {
+    requests: Mutex<Vec<HttpBrokerRequest>>,
+    outcomes: Mutex<VecDeque<QueuedStreamOutcome>>,
+}
+
+impl StreamingMockBroker {
+    fn new(outcomes: Vec<QueuedStreamOutcome>) -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(outcomes.into()),
+        }
+    }
+
+    fn captured_requests(&self) -> Vec<HttpBrokerRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn captured_bodies(&self) -> Vec<Value> {
+        self.captured_requests()
+            .into_iter()
+            .map(|req| serde_json::from_slice(&req.body).unwrap())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for StreamingMockBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "streaming provider must use execute_http_stream".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let final_url = req.url.clone();
+        self.requests.lock().unwrap().push(req);
+        let outcome = self
+            .outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("StreamingMockBroker ran out of queued responses");
+        match outcome {
+            QueuedStreamOutcome::Error(sdk_err) => Err(sdk_err),
+            QueuedStreamOutcome::Response {
+                status,
+                headers,
+                chunks,
+            } => {
+                let (tx, rx) = mpsc::channel(chunks.len().max(1));
+                for chunk in chunks {
+                    tx.try_send(chunk).unwrap();
+                }
+                Ok(HttpBrokerStreamResponse {
+                    status,
+                    headers,
+                    final_url,
+                    redirect_count: 0,
+                    chunks: rx,
+                })
+            }
+        }
+    }
+}
+
+fn sse_response(body: &str) -> QueuedStreamOutcome {
+    QueuedStreamOutcome::Response {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+        chunks: vec![Ok(body.as_bytes().to_vec())],
+    }
+}
+
+fn error_response(
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: &str,
+) -> QueuedStreamOutcome {
+    let mut merged = BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+    merged.extend(headers);
+    QueuedStreamOutcome::Response {
+        status,
+        headers: merged,
+        chunks: vec![Ok(body.as_bytes().to_vec())],
+    }
+}
+
+fn responses_config() -> OpenAiResponsesConfig {
+    OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-primary").unwrap(),
+        SecretHandleId::new("openai-api-key-handle").unwrap(),
+    )
+    .with_max_output_tokens(1024)
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_base_delay(Duration::from_millis(200))
+            .with_max_delay(Duration::from_secs(5))
+            .with_max_total_wait(Duration::from_secs(20))
+            .with_empty_completion_retries(2),
+    )
+}
+
+fn chat_config() -> OpenAiChatCompletionsConfig {
+    OpenAiChatCompletionsConfig::new(
+        DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
+        "gpt-4.1",
+        ProviderAccountAffinity::new("acct-primary").unwrap(),
+        SecretHandleId::new("openai-api-key-handle").unwrap(),
+    )
+    .with_max_output_tokens(1024)
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_base_delay(Duration::from_millis(200))
+            .with_max_delay(Duration::from_secs(5))
+            .with_max_total_wait(Duration::from_secs(20))
+            .with_empty_completion_retries(2),
+    )
+}
+
+fn sample_message(
+    entry_id: u64,
+    role: MessageRole,
+    content: Vec<ContentBlock>,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(1),
+        role,
+        content,
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn sample_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(1),
+        attempt_id: AttemptId::initial(),
+        model: "gpt-5.4".to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: Some(PromptCacheRoutingKey::new("cache-key-p0-01").unwrap()),
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-test").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"plan-p0-01"),
+    }
+}
+
+fn simple_user_plan() -> ProviderRequestPlan {
+    sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Hello!".to_owned(),
+        }],
+    )])
+}
+
+fn responses_text_sse(response_id: &str, text: &str) -> String {
+    format!(
+        "event: response.created\n\
+data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{response_id}\",\"status\":\"in_progress\"}}}}\n\n\
+event: response.output_text.delta\n\
+data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"{text}\"}}\n\n\
+event: response.completed\n\
+data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{response_id}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}}}\n\n"
+    )
+}
+
+fn responses_empty_sse(response_id: &str) -> String {
+    format!(
+        "event: response.created\n\
+data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{response_id}\",\"status\":\"in_progress\"}}}}\n\n\
+event: response.completed\n\
+data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{response_id}\",\"status\":\"completed\",\"output\":[],\"usage\":{{\"input_tokens\":10,\"output_tokens\":0}}}}}}\n\n"
+    )
+}
+
+fn chat_text_sse(response_id: &str, text: &str) -> String {
+    format!(
+        "data: {{\"id\":\"{response_id}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n\
+data: {{\"id\":\"{response_id}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":5}}}}\n\n\
+data: [DONE]\n\n"
+    )
+}
+
+fn chat_empty_sse(response_id: &str) -> String {
+    format!(
+        "data: {{\"id\":\"{response_id}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":0}}}}\n\n\
+data: [DONE]\n\n"
+    )
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    events
+}
+
+// ============================================================================
+// Pre-Delta Retry & Empty-Completion Retry (Responses + Chat Completions)
+// ============================================================================
+
+#[tokio::test]
+async fn responses_retries_pre_delta_transient_http_and_honors_retry_after() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        error_response(
+            429,
+            BTreeMap::from([("retry-after-ms".to_owned(), "1250".to_owned())]),
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Slow down"}}"#,
+        ),
+        error_response(
+            503,
+            BTreeMap::new(),
+            r#"{"error":{"code":"server_error","message":"Temporarily overloaded"}}"#,
+        ),
+        sse_response(&responses_text_sse("resp_recovered", "Recovered cleanly")),
+    ]));
+
+    let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_retry_sleeper(sleeper.clone());
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.captured_requests().len(), 3);
+    assert_eq!(result.response_id.as_deref(), Some("resp_recovered"));
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Recovered cleanly".to_owned()
+        }]
+    );
+
+    let delays = sleeper.recorded();
+    assert_eq!(delays.len(), 2);
+    assert_eq!(delays[0], Duration::from_millis(1_250));
+    assert!(delays[1] >= Duration::from_millis(300) && delays[1] <= Duration::from_millis(400));
+
+    let ack_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+        .count();
+    let completed_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+        .count();
+    assert_eq!(ack_count, 1);
+    assert_eq!(completed_count, 1);
+}
+
+#[tokio::test]
+async fn responses_respects_should_retry_false_and_zero_quota_rate_limit() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+
+    let no_retry_broker = Arc::new(StreamingMockBroker::new(vec![error_response(
+        503,
+        BTreeMap::from([("X-Should-Retry".to_owned(), "false".to_owned())]),
+        r#"{"error":{"message":"Do not retry"}}"#,
+    )]));
+    let provider = OpenAiResponsesProvider::new(responses_config(), no_retry_broker.clone())
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_retry_sleeper(sleeper.clone());
+    let (tx, _rx) = mpsc::channel(8);
+    let err = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .expect_err("x-should-retry: false must stop immediately");
+    assert!(matches!(err, OpenAiError::HttpStatus { status: 503, .. }));
+    assert_eq!(no_retry_broker.captured_requests().len(), 1);
+    assert_eq!(sleeper.recorded(), Vec::<Duration>::new());
+
+    let zero_quota_broker = Arc::new(StreamingMockBroker::new(vec![error_response(
+        429,
+        BTreeMap::from([("x-ratelimit-limit-requests".to_owned(), "0".to_owned())]),
+        r#"{"error":{"message":"Quota exhausted"}}"#,
+    )]));
+    let provider_quota =
+        OpenAiResponsesProvider::new(responses_config(), zero_quota_broker.clone())
+            .unwrap()
+            .with_clock(clock)
+            .with_retry_sleeper(sleeper.clone());
+    let (tx_quota, _rx_quota) = mpsc::channel(8);
+    let err_quota = provider_quota
+        .stream_turn_typed(simple_user_plan(), tx_quota)
+        .await
+        .expect_err("zero-quota 429 must not retry");
+    assert!(matches!(
+        err_quota,
+        OpenAiError::HttpStatus { status: 429, .. }
+    ));
+    assert_eq!(zero_quota_broker.captured_requests().len(), 1);
+    assert_eq!(sleeper.recorded(), Vec::<Duration>::new());
+}
+
+#[tokio::test]
+async fn responses_retries_benign_empty_completion_without_duplicate_lifecycle_events() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        sse_response(&responses_empty_sse("resp_empty_attempt")),
+        sse_response(&responses_text_sse("resp_real_attempt", "Visible answer")),
+    ]));
+
+    let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_retry_sleeper(sleeper.clone());
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.captured_requests().len(), 2);
+    assert_eq!(sleeper.recorded().len(), 1);
+    assert_eq!(result.response_id.as_deref(), Some("resp_real_attempt"));
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible answer".to_owned()
+        }]
+    );
+
+    // Caller must observe ONLY the committed attempt's RequestAcknowledged and Completed events!
+    let acks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::RequestAcknowledged { response_id, .. } => response_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acks, vec!["resp_real_attempt".to_owned()]);
+    let completed_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+        .count();
+    assert_eq!(completed_count, 1);
+}
+
+#[tokio::test]
+async fn responses_never_retries_after_first_text_delta_is_emitted() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+    let partial_delta = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_midstream\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Partial\"}\n\n"
+    );
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        QueuedStreamOutcome::Response {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            chunks: vec![
+                Ok(partial_delta.as_bytes().to_vec()),
+                Err(SdkError::connection_lost("upstream TCP reset mid-stream")),
+            ],
+        },
+        // Must NEVER be consumed!
+        sse_response(&responses_text_sse("resp_should_not_run", "Never sent")),
+    ]));
+
+    let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_retry_sleeper(sleeper.clone());
+
+    let (tx, rx) = mpsc::channel(32);
+    let error = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .expect_err("mid-stream connection drop after TextDelta must fail without retry");
+    let events = drain_events(rx).await;
+
+    assert!(matches!(
+        error,
+        OpenAiError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(
+        broker.captured_requests().len(),
+        1,
+        "post-delta failure must never replay the request"
+    );
+    assert_eq!(sleeper.recorded(), Vec::<Duration>::new());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::TextDelta { delta } if delta == "Partial"
+    )));
+}
+
+#[tokio::test]
+async fn responses_cancels_retry_cleanly_during_backoff_sleep() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        error_response(
+            503,
+            BTreeMap::new(),
+            r#"{"error":{"message":"overloaded"}}"#,
+        ),
+        sse_response(&responses_text_sse("resp_unused", "Should not run")),
+    ]));
+
+    let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_cancel_signal(cancel_signal)
+        .with_retry_sleeper(Arc::new(PendingCancelSleeper { cancel_tx }));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let error = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .expect_err("cancelled retry sleep must return Cancelled");
+    assert!(matches!(error, OpenAiError::Broker(SdkError::Cancelled(_))));
+    assert_eq!(broker.captured_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn chat_completions_retries_pre_delta_http_and_empty_completion_but_not_post_delta() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        QueuedStreamOutcome::Error(SdkError::TimedOut("connect timeout".to_owned())),
+        error_response(
+            502,
+            BTreeMap::new(),
+            r#"{"error":{"message":"Bad gateway"}}"#,
+        ),
+        sse_response(&chat_empty_sse("chat_empty_attempt")),
+        sse_response(&chat_text_sse("chat_ok", "Chat recovered")),
+    ]));
+
+    let provider = OpenAiChatCompletionsProvider::new(chat_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_retry_sleeper(sleeper.clone());
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.captured_requests().len(), 4);
+    assert_eq!(sleeper.recorded().len(), 3);
+    assert_eq!(result.response_id.as_deref(), Some("chat_ok"));
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Chat recovered".to_owned()
+        }]
+    );
+    let completed_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+        .count();
+    assert_eq!(completed_count, 1);
+
+    // Post-delta drop after ReasoningDelta must NOT retry.
+    let post_delta_chunk = "data: {\"id\":\"chat_partial\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Thinking...\"}}]}\n\n";
+    let post_broker = Arc::new(StreamingMockBroker::new(vec![
+        QueuedStreamOutcome::Response {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            chunks: vec![
+                Ok(post_delta_chunk.as_bytes().to_vec()),
+                Err(SdkError::connection_lost(
+                    "stream cut after reasoning delta",
+                )),
+            ],
+        },
+        sse_response(&chat_text_sse("chat_never", "Never")),
+    ]));
+    let post_sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+    let post_provider = OpenAiChatCompletionsProvider::new(chat_config(), post_broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_retry_sleeper(post_sleeper.clone());
+
+    let (tx_post, rx_post) = mpsc::channel(16);
+    let post_err = post_provider
+        .stream_turn_typed(simple_user_plan(), tx_post)
+        .await
+        .expect_err("post-delta drop must not retry");
+    let post_events = drain_events(rx_post).await;
+    assert!(matches!(
+        post_err,
+        OpenAiError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(post_broker.captured_requests().len(), 1);
+    assert_eq!(post_sleeper.recorded(), Vec::<Duration>::new());
+    assert!(post_events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ReasoningDelta { delta } if delta == "Thinking..."
+    )));
+}
+
+// ============================================================================
+// Multimodal `ImageRef` Wire Payloads (Responses + Chat Completions)
+// ============================================================================
+
+#[test]
+fn responses_and_chat_encode_multimodal_image_refs_as_native_data_uris() {
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let png_digest = ContentDigest::sha256_of(png_bytes);
+    let png_ref = BlobRef::new(format!("blob:sha256:{}", png_digest.as_hex())).unwrap();
+
+    let webp_bytes = b"RIFFWEBP";
+    let webp_ref = BlobRef::new("blob:screenshot-1").unwrap();
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(png_ref.clone(), png_bytes.to_vec());
+    resolver.insert(webp_ref.clone(), webp_bytes.to_vec());
+
+    let call_spec = ToolCallSpec {
+        logical_call_id: LogicalCallId::new(1),
+        provider_call_id: Some(ProviderCallId::new("call_img_1").unwrap()),
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Host,
+        tool_name: "capture_screen".to_owned(),
+        arguments_json: json!({}),
+    };
+    let tool_result = ToolResultBlock {
+        logical_call_id: LogicalCallId::new(1),
+        provider_call_id: Some(ProviderCallId::new("call_img_1").unwrap()),
+        provider_item_id: None,
+        tool_name: "capture_screen".to_owned(),
+        outcome: ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks: vec![
+                    ContentBlock::Text {
+                        text: "Captured screenshot".to_owned(),
+                    },
+                    ContentBlock::ImageRef {
+                        blob_ref: webp_ref,
+                        media_type: "image/webp".to_owned(),
+                    },
+                ],
+                details_json: Value::Null,
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        },
+    };
+
+    let plan = sample_plan(vec![
+        sample_message(
+            1,
+            MessageRole::User,
+            vec![
+                ContentBlock::Text {
+                    text: "Describe this diagram:".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: png_ref,
+                    media_type: "image/png".to_owned(),
+                },
+                ContentBlock::Text {
+                    text: "Focus on labels.".to_owned(),
+                },
+            ],
+        ),
+        sample_message(
+            2,
+            MessageRole::Assistant,
+            vec![ContentBlock::ToolCall(call_spec)],
+        ),
+        sample_message(
+            3,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(tool_result)],
+        ),
+    ]);
+
+    let encode_opts = EncodeOptions::new(1_700_000_000_000)
+        .with_image_resolver(&resolver)
+        .with_image_detail(ImageDetail::High);
+
+    // 1. Responses API -> `input_image` data URI in user message AND in `function_call_output.output`.
+    let encoded_resp =
+        encode_responses_request_with_options(&responses_config(), &plan, &encode_opts).unwrap();
+    let input_items = encoded_resp.body["input"].as_array().unwrap();
+    let user_content = input_items[0]["content"].as_array().unwrap();
+    assert_eq!(user_content.len(), 3);
+    assert_eq!(user_content[0]["type"], "input_text");
+    assert_eq!(user_content[0]["text"], "Describe this diagram:");
+    assert_eq!(user_content[1]["type"], "input_image");
+    assert_eq!(user_content[1]["detail"], "high");
+    let resp_uri = user_content[1]["image_url"].as_str().unwrap();
+    assert!(resp_uri.starts_with("data:image/png;base64,"));
+    assert_eq!(user_content[2]["text"], "Focus on labels.");
+
+    let fn_output_item = input_items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("function_call_output must be emitted");
+    let fn_output_parts = fn_output_item["output"].as_array().unwrap();
+    assert_eq!(fn_output_parts[0]["type"], "input_text");
+    assert_eq!(fn_output_parts[0]["text"], "Captured screenshot");
+    assert_eq!(fn_output_parts[1]["type"], "input_image");
+    assert_eq!(
+        fn_output_parts[1]["image_url"],
+        "data:image/webp;base64,UklGRldFQlA="
+    );
+    assert_eq!(fn_output_parts[1]["detail"], "high");
+
+    // 2. Chat Completions API -> multipart `image_url` data URI in user message AND trailing user
+    //    image message after the `role: "tool"` result.
+    let encoded_chat =
+        encode_chat_completions_request_with_options(&chat_config(), &plan, &encode_opts).unwrap();
+    let chat_messages = encoded_chat.body["messages"].as_array().unwrap();
+    let chat_user_content = chat_messages[0]["content"].as_array().unwrap();
+    assert_eq!(chat_user_content.len(), 3);
+    assert_eq!(
+        chat_user_content[0],
+        json!({"type": "text", "text": "Describe this diagram:"})
+    );
+    assert_eq!(chat_user_content[1]["type"], "image_url");
+    assert_eq!(chat_user_content[1]["image_url"]["url"], resp_uri);
+    assert_eq!(chat_user_content[1]["image_url"]["detail"], "high");
+    assert_eq!(
+        chat_user_content[2],
+        json!({"type": "text", "text": "Focus on labels."})
+    );
+
+    assert_eq!(chat_messages[2]["role"], "tool");
+    assert_eq!(chat_messages[2]["content"], "Captured screenshot");
+    assert_eq!(chat_messages[3]["role"], "user");
+    let trailing_parts = chat_messages[3]["content"].as_array().unwrap();
+    assert_eq!(trailing_parts.len(), 1);
+    assert_eq!(trailing_parts[0]["type"], "image_url");
+    assert_eq!(
+        trailing_parts[0]["image_url"]["url"],
+        "data:image/webp;base64,UklGRldFQlA="
+    );
+}
+
+#[test]
+fn image_ref_encoding_fails_closed_on_missing_resolver_bad_mime_and_digest_mismatch() {
+    let valid_ref = BlobRef::new("blob:missing").unwrap();
+    let plan_missing = sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref: valid_ref.clone(),
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+
+    // Missing resolver fails closed instead of downgrading to placeholder text.
+    let resp_err = encode_responses_request_with_options(
+        &responses_config(),
+        &plan_missing,
+        &EncodeOptions::new(1_700_000_000_000),
+    )
+    .expect_err("Responses must fail closed without ImagePayloadResolver");
+    assert!(matches!(
+        resp_err,
+        OpenAiError::ImageEncode(ImageEncodeError::MissingPayload { .. })
+    ));
+
+    let chat_err = encode_chat_completions_request_with_options(
+        &chat_config(),
+        &plan_missing,
+        &EncodeOptions::new(1_700_000_000_000),
+    )
+    .expect_err("Chat Completions must fail closed without ImagePayloadResolver");
+    assert!(matches!(
+        chat_err,
+        OpenAiError::ImageEncode(ImageEncodeError::MissingPayload { .. })
+    ));
+
+    // Disallowed MIME type (SVG) rejected fail-closed.
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(valid_ref.clone(), b"<svg/>".to_vec());
+    let plan_svg = sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref: valid_ref,
+            media_type: "image/svg+xml".to_owned(),
+        }],
+    )]);
+    let svg_err = encode_responses_request_with_options(
+        &responses_config(),
+        &plan_svg,
+        &EncodeOptions::new(1_700_000_000_000).with_image_resolver(&resolver),
+    )
+    .expect_err("SVG MIME type must be rejected");
+    assert!(matches!(
+        svg_err,
+        OpenAiError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+    ));
+
+    // Corrupted SHA-256 content-addressed blob fails closed.
+    let expected_digest = ContentDigest::sha256_of(b"expected-png");
+    let tampered_ref = BlobRef::new(format!("blob:sha256:{}", expected_digest.as_hex())).unwrap();
+    resolver.insert(tampered_ref.clone(), b"tampered-png".to_vec());
+    let plan_tampered = sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref: tampered_ref,
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+    let digest_err = encode_chat_completions_request_with_options(
+        &chat_config(),
+        &plan_tampered,
+        &EncodeOptions::new(1_700_000_000_000).with_image_resolver(&resolver),
+    )
+    .expect_err("tampered SHA-256 blob must be rejected");
+    assert!(matches!(
+        digest_err,
+        OpenAiError::ImageEncode(ImageEncodeError::DigestMismatch(_))
+    ));
+}
+
+// ============================================================================
+// `Provider::stream_turn_with_options` (`ModelRequestOptions`)
+// ============================================================================
+
+#[tokio::test]
+async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling_on_both_apis() {
+    assert_eq!(map_openai_service_tier(ServiceTier::Default), None);
+    assert_eq!(map_openai_service_tier(ServiceTier::Fast), Some("priority"));
+    assert_eq!(
+        map_openai_service_tier(ServiceTier::UltraFast),
+        Some("ultrafast")
+    );
+    assert_eq!(map_openai_service_tier(ServiceTier::Slow), Some("flex"));
+    assert_eq!(map_openai_cache_retention(CacheRetention::Default), None);
+    assert_eq!(
+        map_openai_cache_retention(CacheRetention::Ephemeral),
+        Some("in_memory")
+    );
+    assert_eq!(
+        map_openai_cache_retention(CacheRetention::Persistent),
+        Some("24h")
+    );
+
+    let sampling = SamplingParams::new()
+        .with_temperature(0.25)
+        .unwrap()
+        .with_top_p(0.9)
+        .unwrap()
+        .with_top_k(40)
+        .unwrap()
+        .with_max_output_tokens(2048)
+        .unwrap()
+        .with_stop_sequences(vec![
+            "STOP1".to_owned(),
+            "STOP2".to_owned(),
+            "STOP3".to_owned(),
+            "STOP4".to_owned(),
+            "STOP5_DROPPED".to_owned(),
+        ])
+        .unwrap();
+    let options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent)
+        .with_sampling(sampling)
+        .unwrap();
+
+    // 1. Responses API via `dyn Provider::stream_turn_with_options`.
+    let resp_broker = Arc::new(StreamingMockBroker::new(vec![sse_response(
+        &responses_text_sse("resp_opts", "OK"),
+    )]));
+    let resp_provider = AnyOpenAiProvider::from(
+        OpenAiResponsesProvider::new(responses_config(), resp_broker.clone()).unwrap(),
+    )
+    .into_arc_provider();
+
+    let (tx_resp, _rx_resp) = mpsc::channel(16);
+    let resp_result = resp_provider
+        .stream_turn_with_options(simple_user_plan(), options.clone(), tx_resp)
+        .await
+        .unwrap();
+    assert_eq!(resp_result.finish_reason, ProviderFinishReason::Stop);
+
+    let resp_body = &resp_broker.captured_bodies()[0];
+    assert_eq!(resp_body["service_tier"], "priority");
+    assert_eq!(resp_body["prompt_cache_retention"], "24h");
+    assert_eq!(resp_body["temperature"], 0.25);
+    assert_eq!(resp_body["top_p"], 0.9);
+    assert_eq!(resp_body["max_output_tokens"], 2048);
+    assert!(resp_body.get("top_k").is_none());
+    assert!(resp_body.get("stop").is_none());
+
+    // 2. Chat Completions API via `dyn Provider::stream_turn_with_options` (with `max_completion_tokens`).
+    let chat_broker = Arc::new(StreamingMockBroker::new(vec![sse_response(
+        &chat_text_sse("chat_opts", "OK"),
+    )]));
+    let chat_cfg = chat_config().with_compat(
+        ChatCompletionsCompat::default().with_max_tokens_field(MaxTokensField::MaxCompletionTokens),
+    );
+    let chat_provider = AnyOpenAiProvider::from(
+        OpenAiChatCompletionsProvider::new(chat_cfg, chat_broker.clone()).unwrap(),
+    )
+    .into_arc_provider();
+
+    let slow_options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Slow)
+        .with_cache_retention(CacheRetention::Ephemeral)
+        .with_sampling(options.sampling.clone().unwrap())
+        .unwrap();
+    let (tx_chat, _rx_chat) = mpsc::channel(16);
+    let chat_result = chat_provider
+        .stream_turn_with_options(simple_user_plan(), slow_options, tx_chat)
+        .await
+        .unwrap();
+    assert_eq!(chat_result.finish_reason, ProviderFinishReason::Stop);
+
+    let chat_body = &chat_broker.captured_bodies()[0];
+    assert_eq!(chat_body["service_tier"], "flex");
+    assert_eq!(chat_body["prompt_cache_retention"], "in_memory");
+    assert_eq!(chat_body["temperature"], 0.25);
+    assert_eq!(chat_body["top_p"], 0.9);
+    assert_eq!(chat_body["max_completion_tokens"], 2048);
+    assert!(chat_body.get("max_tokens").is_none());
+    assert_eq!(
+        chat_body["stop"],
+        json!(["STOP1", "STOP2", "STOP3", "STOP4"])
+    );
+}
+
+#[tokio::test]
+async fn provider_with_image_resolver_streams_multimodal_user_turn_end_to_end() {
+    let png_bytes = b"\x89PNG\r\n\x1a\nhello-vision";
+    let blob_ref = BlobRef::new("blob:vision-1").unwrap();
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), png_bytes.to_vec());
+
+    let broker = Arc::new(StreamingMockBroker::new(vec![sse_response(
+        &responses_text_sse("resp_vision", "I see a PNG"),
+    )]));
+    let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+        .unwrap()
+        .with_image_resolver(Arc::new(resolver));
+
+    let plan = sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref,
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+
+    let (tx, _rx) = mpsc::channel(16);
+    let result = provider.stream_turn_typed(plan, tx).await.unwrap();
+    assert_eq!(result.response_id.as_deref(), Some("resp_vision"));
+    let body = &broker.captured_bodies()[0];
+    assert_eq!(body["input"][0]["content"][0]["type"], "input_image");
+    assert!(
+        body["input"][0]["content"][0]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+}
+
+#[tokio::test]
+async fn chat_provider_with_image_resolver_streams_multimodal_turn_and_rejects_empty_image() {
+    let jpeg_bytes = b"\xFF\xD8\xFF\xE0fake-jpeg";
+    let jpeg_ref = BlobRef::new("blob:chat-vision").unwrap();
+    let empty_ref = BlobRef::new("blob:chat-empty").unwrap();
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(jpeg_ref.clone(), jpeg_bytes.to_vec());
+    resolver.insert(empty_ref.clone(), Vec::new());
+
+    let broker = Arc::new(StreamingMockBroker::new(vec![sse_response(
+        &chat_text_sse("chat_vision", "I see a JPEG"),
+    )]));
+    let provider = OpenAiChatCompletionsProvider::new(chat_config(), broker.clone())
+        .unwrap()
+        .with_image_resolver(Arc::new(resolver))
+        .with_image_detail(ImageDetail::Low);
+
+    let plan = sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![
+            ContentBlock::Text {
+                text: "What is shown?".to_owned(),
+            },
+            ContentBlock::ImageRef {
+                blob_ref: jpeg_ref,
+                media_type: "image/jpeg".to_owned(),
+            },
+        ],
+    )]);
+
+    let (tx, _rx) = mpsc::channel(16);
+    let result = provider.stream_turn_typed(plan, tx).await.unwrap();
+    assert_eq!(result.response_id.as_deref(), Some("chat_vision"));
+    let body = &broker.captured_bodies()[0];
+    let parts = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(parts[0], json!({"type": "text", "text": "What is shown?"}));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["detail"], "low");
+    assert!(
+        parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,")
+    );
+
+    let empty_plan = sample_plan(vec![sample_message(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref: empty_ref,
+            media_type: "image/jpeg".to_owned(),
+        }],
+    )]);
+    let (tx_empty, _rx_empty) = mpsc::channel(4);
+    let empty_err = provider
+        .stream_turn_typed(empty_plan, tx_empty)
+        .await
+        .expect_err("empty image payload must fail closed");
+    assert!(matches!(
+        empty_err,
+        OpenAiError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
+    ));
+}
+
+#[tokio::test]
+async fn responses_returns_last_empty_completion_once_when_empty_retry_budget_is_exhausted() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        sse_response(&responses_empty_sse("resp_empty_first")),
+        sse_response(&responses_empty_sse("resp_empty_second")),
+        sse_response(&responses_empty_sse("resp_empty_final")),
+    ]));
+
+    let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_retry_sleeper(sleeper.clone());
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    // 1 initial attempt + 2 empty-completion retries = 3 total attempts.
+    assert_eq!(broker.captured_requests().len(), 3);
+    assert_eq!(sleeper.recorded().len(), 2);
+    assert_eq!(result.response_id.as_deref(), Some("resp_empty_final"));
+    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
+
+    let acks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::RequestAcknowledged { response_id, .. } => response_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acks, vec!["resp_empty_final".to_owned()]);
+    let completed_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+        .count();
+    assert_eq!(completed_count, 1);
+}

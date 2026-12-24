@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod any_provider;
+pub mod codex;
 pub mod completions;
 pub mod config;
 pub mod encode;
@@ -32,8 +33,23 @@ pub mod error;
 pub mod parse;
 pub mod provider;
 pub mod replay;
+pub mod retry;
 
 pub use any_provider::AnyOpenAiProvider;
+#[cfg(feature = "oms-auth")]
+pub use codex::codex_broker_registration_spec;
+pub use codex::{
+    CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId, CodexAttestationProvider,
+    CodexCompactionItem, CodexCompactionOptions, CodexCompactionReplayPayload,
+    CodexCompactionResult, CodexReasoningSummary, CodexResponsesConfig, CodexResponsesProvider,
+    CodexTextVerbosity, DEFAULT_CODEX_COMPAT_CLASS, DEFAULT_CODEX_ENCODING_REV,
+    EncodedCodexCompactionRequest, EncodedCodexRequest, MAX_ATTESTATION_HEADER_BYTES,
+    MAX_CODEX_HEADER_BYTES, MAX_EXTRA_INCLUDE_ITEMS, OPENAI_CODEX_RESPONSES_API_FAMILY,
+    StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
+    compute_codex_projection_digest, effective_codex_model, encode_codex_compaction_request,
+    encode_codex_responses_request, encode_codex_responses_request_with_options,
+    normalize_codex_reasoning_effort, parse_codex_compaction_response, sanitize_codex_call_id,
+};
 pub use completions::{
     ChatCompletionsCompat, ChatCompletionsReplayPayload, CompatOptions, DEFAULT_CHAT_COMPAT_CLASS,
     DEFAULT_CHAT_ENCODING_REV, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
@@ -50,7 +66,8 @@ pub use config::{
     DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     OPENAI_RESPONSES_API_FAMILY, OpenAiResponsesConfig, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    StaticEpochProvider, SystemClock, model_family,
+    RetryPolicy, StaticEpochProvider, SystemClock, map_openai_cache_retention,
+    map_openai_service_tier, model_family,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
@@ -58,9 +75,17 @@ pub use encode::{
     effective_model, encode_responses_request, encode_responses_request_with_options,
     encode_tool_descriptor, encode_tool_outcome, normalize_responses_reasoning_effort,
 };
-pub use endpoint::{OpenAiApiKind, resolve_chat_completions_endpoint, resolve_responses_endpoint};
+pub use endpoint::{
+    DEFAULT_CODEX_BASE_URL, DEFAULT_CODEX_COMPACT_ENDPOINT, OpenAiApiKind,
+    is_official_codex_endpoint, resolve_chat_completions_endpoint, resolve_codex_compact_endpoint,
+    resolve_codex_responses_endpoint, resolve_responses_endpoint,
+};
 pub use error::{MalformedCorrelationKind, OpenAiError};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
+pub use oms_provider_support::{
+    EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver,
+};
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation, OpenAiReplayPayload,
@@ -69,3 +94,4 @@ pub use parse::{
 };
 pub use provider::OpenAiResponsesProvider;
 pub use replay::{InMemoryReplayPayloadStore, ReplayPayloadStore, SignedReasoningPayload};
+pub use retry::{RetrySleeper, TokioRetrySleeper};

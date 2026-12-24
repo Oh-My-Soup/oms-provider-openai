@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
     ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor,
-    ToolResultBlock,
+    ToolOutcome, ToolOutput, ToolResultBlock,
 };
 use oms_provider_support::{
     MissingNativeCallId, compute_projection_digest, encode_tool_outcome, extract_host_call_order,
@@ -19,9 +19,13 @@ use serde_json::{Map, Value, json};
 
 use super::config::{ChatCompletionsCompat, OpenAiChatCompletionsConfig};
 use crate::{
-    encode::EncodeOptions,
+    config::{map_openai_cache_retention, map_openai_service_tier},
+    encode::{EncodeOptions, resolve_image_block},
     error::{MalformedCorrelationKind, OpenAiError},
 };
+
+/// Maximum number of stop sequences forwarded on `OpenAI` Chat Completions (`stop`).
+const MAX_OPENAI_CHAT_STOP_SEQUENCES: usize = 4;
 
 /// Output of [`encode_chat_completions_request`] / [`encode_chat_completions_request_with_options`].
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +102,9 @@ pub fn encode_chat_completions_request_with_options(
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedChatCompletionsRequest, OpenAiError> {
     config.validate()?;
+    if let Some(request_options) = options.request_options {
+        request_options.validate()?;
+    }
 
     let compat_key = config.compatibility_key_for(effective_chat_model(config, plan));
     let covered_entries: Vec<u64> = plan
@@ -158,6 +165,7 @@ pub fn encode_chat_completions_request_with_options(
         earlier,
         &config.compat,
         &call_id_by_logical,
+        options,
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
@@ -165,6 +173,7 @@ pub fn encode_chat_completions_request_with_options(
         current,
         &config.compat,
         &call_id_by_logical,
+        options,
         &mut wire_messages,
     )?;
 
@@ -183,7 +192,11 @@ pub fn encode_chat_completions_request_with_options(
         );
     }
 
-    if let Some(max_tokens) = config.max_output_tokens {
+    let effective_max_output_tokens = options
+        .request_options
+        .and_then(|request_opts| request_opts.sampling.as_ref()?.max_output_tokens())
+        .or(config.max_output_tokens);
+    if let Some(max_tokens) = effective_max_output_tokens {
         body.insert(
             config.compat.max_tokens_field.as_str().to_owned(),
             json!(max_tokens),
@@ -193,6 +206,38 @@ pub fn encode_chat_completions_request_with_options(
     if config.compat.supports_store {
         if let Some(store) = config.store_completions {
             body.insert("store".to_owned(), Value::Bool(store));
+        }
+    }
+
+    if let Some(request_opts) = options.request_options {
+        if let Some(service_tier) = map_openai_service_tier(request_opts.service_tier) {
+            body.insert(
+                "service_tier".to_owned(),
+                Value::String(service_tier.to_owned()),
+            );
+        }
+        if let Some(cache_retention) = map_openai_cache_retention(request_opts.cache_retention) {
+            body.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(cache_retention.to_owned()),
+            );
+        }
+        if let Some(sampling) = &request_opts.sampling {
+            if let Some(temperature) = sampling.temperature() {
+                body.insert("temperature".to_owned(), json!(temperature));
+            }
+            if let Some(top_p) = sampling.top_p() {
+                body.insert("top_p".to_owned(), json!(top_p));
+            }
+            if !sampling.stop_sequences().is_empty() {
+                let stop: Vec<&str> = sampling
+                    .stop_sequences()
+                    .iter()
+                    .take(MAX_OPENAI_CHAT_STOP_SEQUENCES)
+                    .map(String::as_str)
+                    .collect();
+                body.insert("stop".to_owned(), json!(stop));
+            }
         }
     }
 
@@ -303,10 +348,16 @@ fn normalize_openai_reasoning_effort(effort: &str) -> &'static str {
     }
 }
 
+enum ChatContentPart {
+    Text(String),
+    Image(Value),
+}
+
 fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
     compat: &ChatCompletionsCompat,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    options: &EncodeOptions<'_>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
@@ -332,19 +383,24 @@ fn encode_chat_message_slice(
                     _ => unreachable!(),
                 };
 
-                let mut text_segments: Vec<String> = Vec::new();
+                let mut parts: Vec<ChatContentPart> = Vec::new();
+                let mut has_images = false;
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            text_segments.push(text.clone());
+                            parts.push(ChatContentPart::Text(text.clone()));
                         }
                         ContentBlock::ImageRef {
                             blob_ref,
                             media_type,
                         } => {
-                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                            let encoded_img = resolve_image_block(blob_ref, media_type, options)?;
+                            parts.push(ChatContentPart::Image(
+                                encoded_img.to_openai_chat_image_url_block(),
+                            ));
+                            has_images = true;
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -352,11 +408,12 @@ fn encode_chat_message_slice(
                             label,
                         } => {
                             let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            text_segments
-                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                            parts.push(ChatContentPart::Text(format!(
+                                "[artifact: {display_label} ({media_type})]"
+                            )));
                         }
                         ContentBlock::Redacted { reason, .. } => {
-                            text_segments.push(format!("[redacted: {reason}]"));
+                            parts.push(ChatContentPart::Text(format!("[redacted: {reason}]")));
                         }
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
@@ -367,10 +424,33 @@ fn encode_chat_message_slice(
                     }
                 }
 
-                if !text_segments.is_empty() || inline_tool_results.is_empty() {
+                if !parts.is_empty() || inline_tool_results.is_empty() {
+                    let content_value = if has_images {
+                        let content_arr: Vec<Value> = parts
+                            .into_iter()
+                            .map(|part| match part {
+                                ChatContentPart::Text(text) => json!({
+                                    "type": "text",
+                                    "text": text,
+                                }),
+                                ChatContentPart::Image(image_block) => image_block,
+                            })
+                            .collect();
+                        Value::Array(content_arr)
+                    } else {
+                        let joined = parts
+                            .into_iter()
+                            .filter_map(|part| match part {
+                                ChatContentPart::Text(text) => Some(text),
+                                ChatContentPart::Image(_) => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        Value::String(joined)
+                    };
                     out_messages.push(json!({
                         "role": role_str,
-                        "content": text_segments.join("\n"),
+                        "content": content_value,
                     }));
                 }
 
@@ -379,6 +459,7 @@ fn encode_chat_message_slice(
                         &inline_tool_results,
                         call_id_by_logical,
                         &expected_call_order,
+                        options,
                         out_messages,
                     )?;
                 }
@@ -512,6 +593,7 @@ fn encode_chat_message_slice(
                     &grouped_results,
                     call_id_by_logical,
                     &expected_call_order,
+                    options,
                     out_messages,
                 )?;
                 expected_call_order.clear();
@@ -526,6 +608,7 @@ fn emit_ordered_chat_tool_results(
     results: &[&ToolResultBlock],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
+    options: &EncodeOptions<'_>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
     let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
@@ -541,13 +624,75 @@ fn emit_ordered_chat_tool_results(
         },
     )?;
 
+    let mut trailing_image_blocks: Vec<Value> = Vec::new();
     for (native_id, result) in ordered {
+        let content =
+            encode_chat_tool_outcome(&result.outcome, options, &mut trailing_image_blocks)?;
         out_messages.push(json!({
             "role": "tool",
             "tool_call_id": native_id,
-            "content": encode_tool_outcome(&result.outcome),
+            "content": content,
+        }));
+    }
+
+    if !trailing_image_blocks.is_empty() {
+        out_messages.push(json!({
+            "role": "user",
+            "content": trailing_image_blocks,
         }));
     }
 
     Ok(())
+}
+
+fn encode_chat_tool_outcome(
+    outcome: &ToolOutcome,
+    options: &EncodeOptions<'_>,
+    trailing_image_blocks: &mut Vec<Value>,
+) -> Result<String, OpenAiError> {
+    if let ToolOutcome::Completed { output } = outcome {
+        if chat_tool_output_has_images(output) {
+            let mut text_segments: Vec<String> = Vec::new();
+            for block in &output.content_blocks {
+                match block {
+                    ContentBlock::Text { text } => text_segments.push(text.clone()),
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => {
+                        let encoded_img = resolve_image_block(blob_ref, media_type, options)?;
+                        trailing_image_blocks.push(encoded_img.to_openai_chat_image_url_block());
+                    }
+                    ContentBlock::ArtifactRef {
+                        blob_ref,
+                        media_type,
+                        label,
+                    } => {
+                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
+                        text_segments.push(format!("[artifact: {display} ({media_type})]"));
+                    }
+                    ContentBlock::Redacted { reason, .. } => {
+                        text_segments.push(format!("[redacted: {reason}]"));
+                    }
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_) => {}
+                }
+            }
+            let joined = text_segments.join("\n");
+            return if joined.is_empty() {
+                Ok("(see attached image)".to_owned())
+            } else {
+                Ok(joined)
+            };
+        }
+    }
+    Ok(encode_tool_outcome(outcome))
+}
+
+fn chat_tool_output_has_images(output: &ToolOutput) -> bool {
+    output
+        .content_blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ImageRef { .. }))
 }

@@ -14,14 +14,14 @@ use crate::error::{MalformedCorrelationKind, OpenAiError};
 
 /// The `input` of a request that is being built.
 #[derive(Debug, Default)]
-pub(super) struct InputItems {
-    pub(super) items: Vec<Value>,
+pub(crate) struct InputItems {
+    pub(crate) items: Vec<Value>,
     /// Exact JSON text of the items that must be sent as the API returned them, by index.
-    pub(super) verbatim: BTreeMap<usize, String>,
+    pub(crate) verbatim: BTreeMap<usize, String>,
 }
 
 impl InputItems {
-    pub(super) fn push_user_text(&mut self, text: &str) {
+    pub(crate) fn push_user_text(&mut self, text: &str) {
         self.items.push(json!({
             "type": "message",
             "role": "user",
@@ -149,7 +149,7 @@ enum WireValue<'a> {
 }
 
 /// Serialize a request `body`, with the exact text of the `verbatim` input items.
-pub(super) fn serialize_body(
+pub(crate) fn serialize_body(
     body: &Value,
     verbatim: &BTreeMap<usize, String>,
 ) -> Result<Vec<u8>, serde_json::Error> {

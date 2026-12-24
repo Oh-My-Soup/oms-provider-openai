@@ -18,21 +18,22 @@ use crate::{
     config::LogicalCallIdAllocator,
     error::OpenAiError,
     replay::{ReplayPayloadStore, frame_item},
+    retry::EventGate,
 };
 
 /// Read a successful response, as a stream when it is one, and store its replay payloads in
-/// `replay_store`. Events are sent as the frames arrive.
+/// `replay_store`. Events are sent as the frames arrive through `event_gate`.
 pub(crate) async fn parse_response(
     mut body: ResponseBody,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     if !body.is_sse().await? {
         let json_bytes = body.read_to_end().await?;
-        let acc = read_response_body(&json_bytes, ctx, id_alloc, event_tx).await?;
-        return finalize_turn(acc, ctx, event_tx, Some(replay_store)).await;
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, event_gate).await?;
+        return finalize_turn(acc, ctx, event_gate, Some(replay_store)).await;
     }
 
     let mut frames = body.into_frames();
@@ -45,7 +46,7 @@ pub(crate) async fn parse_response(
             &mut acc,
             ctx,
             id_alloc,
-            event_tx,
+            event_gate,
         )
         .await?
         {
@@ -53,7 +54,7 @@ pub(crate) async fn parse_response(
             break;
         }
     }
-    finalize_stream(acc, is_complete, ctx, event_tx, Some(replay_store)).await
+    finalize_stream(acc, is_complete, ctx, event_gate, Some(replay_store)).await
 }
 
 /// Parse an `OpenAI` Responses Server-Sent Events (`text/event-stream`) byte payload,
@@ -65,6 +66,7 @@ pub async fn parse_responses_stream(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    let mut event_gate = EventGate::passthrough(event_tx);
     let sse_error = |error: SseBodyError| OpenAiError::MalformedResponse(error.to_string());
     let mut acc = StreamAccumulator::default();
     let mut is_complete = false;
@@ -76,7 +78,7 @@ pub async fn parse_responses_stream(
             &mut acc,
             ctx,
             id_alloc,
-            event_tx,
+            &mut event_gate,
         )
         .await?
         {
@@ -85,14 +87,14 @@ pub async fn parse_responses_stream(
         }
     }
 
-    finalize_stream(acc, is_complete, ctx, event_tx, None).await
+    finalize_stream(acc, is_complete, ctx, &mut event_gate, None).await
 }
 
 async fn finalize_stream(
     acc: StreamAccumulator,
     is_complete: bool,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     if !acc.seen_any_event {
@@ -105,7 +107,7 @@ async fn finalize_stream(
             "SSE stream ended before `response.completed`, so the reply is incomplete".to_owned(),
         ));
     }
-    finalize_turn(acc, ctx, event_tx, replay_store).await
+    finalize_turn(acc, ctx, event_gate, replay_store).await
 }
 
 fn read_output_index(payload: &Value) -> Result<Option<usize>, OpenAiError> {
@@ -123,7 +125,7 @@ async fn process_sse_frame(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
 ) -> Result<bool, OpenAiError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -154,11 +156,11 @@ async fn process_sse_frame(
             {
                 acc.response_id = Some(id.to_owned());
             }
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
         }
 
         "response.output_text.delta" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let raw_output_index = read_output_index(&payload)?;
             let item_id = payload
@@ -185,7 +187,7 @@ async fn process_sse_frame(
             }
             if !delta.is_empty() {
                 send_event(
-                    event_tx,
+                    event_gate,
                     ProviderEvent::TextDelta {
                         delta: delta.to_owned(),
                     },
@@ -195,7 +197,7 @@ async fn process_sse_frame(
         }
 
         "response.output_text.done" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let raw_output_index = read_output_index(&payload)?;
                 let item_id = payload
@@ -226,7 +228,7 @@ async fn process_sse_frame(
         }
 
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -248,7 +250,7 @@ async fn process_sse_frame(
                     }
                 }
                 send_event(
-                    event_tx,
+                    event_gate,
                     ProviderEvent::ReasoningDelta {
                         delta: delta.to_owned(),
                     },
@@ -258,7 +260,7 @@ async fn process_sse_frame(
         }
 
         "response.refusal.delta" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                 acc.refusal_buf.push_str(delta);
                 acc.had_refusal = true;
@@ -266,7 +268,7 @@ async fn process_sse_frame(
         }
 
         "response.refusal.done" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             let msg = payload
                 .get("refusal")
                 .and_then(Value::as_str)
@@ -274,7 +276,7 @@ async fn process_sse_frame(
             acc.had_refusal = true;
             acc.refusal_emitted = true;
             send_event(
-                event_tx,
+                event_gate,
                 ProviderEvent::RefusalDiagnostic {
                     message: msg,
                     provider_code: None,
@@ -284,7 +286,7 @@ async fn process_sse_frame(
         }
 
         "response.output_item.added" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             let item_id = payload.pointer("/item/id").and_then(Value::as_str);
             let output_index = acc.resolve_index(read_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
@@ -293,7 +295,7 @@ async fn process_sse_frame(
         }
 
         "response.function_call_arguments.delta" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -303,7 +305,7 @@ async fn process_sse_frame(
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
                 send_event(
-                    event_tx,
+                    event_gate,
                     ProviderEvent::ToolCallArgumentsDelta {
                         logical_call_id,
                         delta_json: delta.to_owned(),
@@ -314,7 +316,7 @@ async fn process_sse_frame(
         }
 
         "response.function_call_arguments.done" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let done_args = payload
@@ -335,7 +337,7 @@ async fn process_sse_frame(
         }
 
         "response.output_item.done" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, event_gate).await?;
             if let Some(item) = payload.get("item") {
                 let item_id = item.get("id").and_then(Value::as_str);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -359,7 +361,8 @@ async fn process_sse_frame(
 
         "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
-            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_tx, false).await?;
+            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_gate, false)
+                .await?;
             if event_type == "response.incomplete" {
                 acc.status.get_or_insert_with(|| "incomplete".to_owned());
             } else if event_type == "response.cancelled" {
@@ -398,15 +401,16 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
-    let acc = read_response_body(json_bytes, ctx, id_alloc, event_tx).await?;
-    finalize_turn(acc, ctx, event_tx, None).await
+    let mut event_gate = EventGate::passthrough(event_tx);
+    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut event_gate).await?;
+    finalize_turn(acc, ctx, &mut event_gate, None).await
 }
 
 async fn read_response_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
 ) -> Result<StreamAccumulator, OpenAiError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(OpenAiError::MalformedResponse(format!(
@@ -435,19 +439,19 @@ async fn read_response_body(
     let mut acc = StreamAccumulator::for_response_body();
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
-    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_tx, true).await?;
+    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_gate, true).await?;
     Ok(acc)
 }
 
 pub(super) async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
 ) -> Result<(), OpenAiError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
         send_event(
-            event_tx,
+            event_gate,
             ProviderEvent::RequestAcknowledged {
                 response_id: acc.response_id.clone(),
                 acknowledged_at_unix_ms: ctx.now_unix_ms,
@@ -459,11 +463,8 @@ pub(super) async fn ensure_acknowledged(
 }
 
 pub(super) async fn send_event(
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), OpenAiError> {
-    event_tx
-        .send(event)
-        .await
-        .map_err(|_| OpenAiError::StreamReceiverClosed)
+    event_gate.send(event).await
 }

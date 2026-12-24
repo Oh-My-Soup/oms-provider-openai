@@ -7,19 +7,33 @@ license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-provider-openai"
 description = "OpenAI Responses and Chat Completions provider for OMS"
 
+[features]
+default = []
+oms-auth = ["dep:oms-auth"]
+
 [dependencies]
+async-trait = "0.1"
+oms-auth = { path = "../oms-auth", optional = true }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
-async-trait = "0.1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
+oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 
 [lints.rust]
 unreachable_pub = "warn"

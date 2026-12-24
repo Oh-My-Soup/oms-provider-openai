@@ -1,0 +1,327 @@
+//! `OpenAI` Codex remote compaction helper (`/responses/compact`), preserving encrypted
+//! compaction payloads as durable `ReplayMode::NativeCompaction` attachments.
+
+use std::collections::BTreeMap;
+
+use oms_contracts::{
+    ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderRequestPlan, ReplayAttachment,
+    ReplayCompatibilityKey, ReplayMode, TokenUsage, TurnId,
+};
+use oms_provider_support::{MAX_SSE_BODY_BYTES, store_verified_payload};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::{
+    config::CodexResponsesConfig,
+    transform::{
+        apply_codex_responses_lite_shape, build_codex_input_and_instructions,
+        collect_codex_include, compute_codex_projection_digest, effective_codex_model,
+        sanitize_input_call_ids,
+    },
+};
+use crate::{
+    config::PROVIDER_MODULE_ID,
+    encode::{EncodeOptions, input_items::serialize_body},
+    error::OpenAiError,
+    parse::parse_token_usage,
+    replay::ReplayPayloadStore,
+};
+
+/// Options controlling a Codex remote compaction (`/responses/compact`) request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexCompactionOptions {
+    /// Optional additional compaction guidance appended to the request instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_instructions: Option<String>,
+    /// Optional logical compaction operation identifier for correlation diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
+impl CodexCompactionOptions {
+    /// Construct default empty compaction options.
+    pub const fn new() -> Self {
+        Self {
+            extra_instructions: None,
+            operation_id: None,
+        }
+    }
+
+    /// Append extra instructions for remote compaction.
+    pub fn with_extra_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.extra_instructions = Some(instructions.into());
+        self
+    }
+
+    /// Attach a logical compaction operation identifier.
+    pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
+    }
+}
+
+/// Encoded request body and metadata for a Codex `/responses/compact` POST.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedCodexCompactionRequest {
+    /// Serialized JSON request body for `/responses/compact`.
+    pub body: Value,
+    /// Exact JSON text of encrypted reasoning items in `body["input"]`, by index.
+    pub verbatim_input: BTreeMap<usize, String>,
+    /// Effective model identifier requested on the wire.
+    pub effective_model: String,
+    /// Projection digest covering `plan.messages`.
+    pub base_projection_digest: oms_contracts::ContentDigest,
+    /// Ordered canonical entry IDs covered by `plan.messages`.
+    pub covered_entries: Vec<u64>,
+    /// Compatibility key scoping the resulting `NativeCompaction` replay attachment.
+    pub compatibility_key: ReplayCompatibilityKey,
+}
+
+impl EncodedCodexCompactionRequest {
+    /// Serialize the wire bytes of `body`, preserving exact JSON text of `verbatim_input` items.
+    pub fn body_bytes(&self) -> Result<Vec<u8>, OpenAiError> {
+        serialize_body(&self.body, &self.verbatim_input)
+            .map_err(|error| OpenAiError::Json(error.to_string()))
+    }
+}
+
+/// Compaction item returned by `OpenAI` / Codex `/responses/compact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CodexCompactionItem {
+    /// Classic encrypted compaction item (`type: "compaction"`, `encrypted_content`).
+    EncryptedCompaction {
+        /// Optional server item ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Opaque encrypted compaction blob returned by the server.
+        encrypted_content: String,
+    },
+    /// Summary-style compaction item (`type: "compaction_summary"`).
+    CompactionSummary {
+        /// Optional server item ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Human-readable summary text when provided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+}
+
+/// Durable payload persisted in [`ReplayPayloadStore`] for a [`ReplayMode::NativeCompaction`]
+/// attachment produced by Codex remote compaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexCompactionReplayPayload {
+    pub turn_id: TurnId,
+    pub covered_entries: Vec<u64>,
+    pub model: String,
+    pub replacement_history: Vec<Value>,
+    pub compaction_item: CodexCompactionItem,
+}
+
+/// Parsed result of a Codex remote compaction (`/responses/compact`) call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexCompactionResult {
+    /// Filtered replacement history items returned by `/responses/compact`.
+    pub replacement_history: Vec<Value>,
+    /// Extracted authoritative compaction item (`compaction` or `compaction_summary`).
+    pub compaction_item: CodexCompactionItem,
+    /// Optional token usage reported by `/responses/compact`.
+    pub usage: Option<TokenUsage>,
+    /// Durable [`ReplayAttachment`] (`ReplayMode::NativeCompaction`) referencing the persisted
+    /// compaction payload when a [`ReplayPayloadStore`] was supplied.
+    pub replay_attachment: Option<ReplayAttachment>,
+}
+
+/// Encode a Codex remote compaction (`/responses/compact`) request body from a canonical
+/// [`ProviderRequestPlan`].
+pub fn encode_codex_compaction_request(
+    config: &CodexResponsesConfig,
+    plan: &ProviderRequestPlan,
+    encode_options: &EncodeOptions<'_>,
+    compaction_options: &CodexCompactionOptions,
+) -> Result<EncodedCodexCompactionRequest, OpenAiError> {
+    config.validate()?;
+
+    let model = effective_codex_model(config, plan).to_owned();
+    let compat_key = config.compatibility_key_for(&model);
+    let covered_entries: Vec<u64> = plan
+        .messages
+        .iter()
+        .map(|message| message.entry_id)
+        .collect();
+    let base_projection_digest = compute_codex_projection_digest(config, plan, &covered_entries);
+
+    let (base_instructions, mut input, _delivered) =
+        build_codex_input_and_instructions(config, plan, &compat_key, encode_options)?;
+    sanitize_input_call_ids(&mut input.items);
+
+    let extra_trimmed = compaction_options
+        .extra_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let instructions = match (base_instructions, extra_trimmed) {
+        (Some(base), Some(extra)) => Some(format!("{base}\n\n{extra}")),
+        (Some(base), None) => Some(base),
+        (None, Some(extra)) => Some(extra.to_owned()),
+        (None, None) => None,
+    };
+
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::String(model.clone()));
+    if let Some(ref routing_key) = plan.cache_routing_key {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(routing_key.as_str().to_owned()),
+        );
+    }
+
+    if config.responses_lite {
+        body.insert("reasoning".to_owned(), json!({ "context": "all_turns" }));
+        body.insert(
+            "include".to_owned(),
+            Value::Array(
+                collect_codex_include(&config.extra_include)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        apply_codex_responses_lite_shape(&mut body, &mut input, instructions.as_deref());
+    } else {
+        if let Some(instr) = instructions {
+            body.insert("instructions".to_owned(), Value::String(instr));
+        }
+        body.insert("input".to_owned(), Value::Array(input.items));
+    }
+
+    Ok(EncodedCodexCompactionRequest {
+        body: Value::Object(body),
+        verbatim_input: input.verbatim,
+        effective_model: model,
+        base_projection_digest,
+        covered_entries,
+        compatibility_key: compat_key,
+    })
+}
+
+/// Parse a Codex `/responses/compact` JSON response body fail-closed (`CS-34`, `CS-37`) and
+/// optionally persist a [`ReplayMode::NativeCompaction`] [`ReplayAttachment`] into `replay_store`.
+pub fn parse_codex_compaction_response(
+    json_bytes: &[u8],
+    turn_id: TurnId,
+    encoded: &EncodedCodexCompactionRequest,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+) -> Result<CodexCompactionResult, OpenAiError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(OpenAiError::MalformedResponse(format!(
+            "Codex compaction response length {} exceeds maximum allowed {} bytes",
+            json_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        OpenAiError::MalformedResponse(format!("invalid Codex compaction JSON body: {error}"))
+    })?;
+    if !payload.is_object() {
+        return Err(OpenAiError::MalformedResponse(
+            "expected top-level JSON object for Codex compaction response".to_owned(),
+        ));
+    }
+
+    let raw_output = payload
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            OpenAiError::MalformedResponse(
+                "Codex compaction response missing `output` array".to_owned(),
+            )
+        })?;
+
+    let replacement_history: Vec<Value> = raw_output
+        .iter()
+        .filter(|item| item.is_object())
+        .cloned()
+        .collect();
+
+    let compaction_item = replacement_history
+        .iter()
+        .rev()
+        .find_map(extract_compaction_item)
+        .ok_or_else(|| {
+            OpenAiError::MalformedResponse(
+                "Codex compaction response missing `compaction` or `compaction_summary` item"
+                    .to_owned(),
+            )
+        })?;
+
+    let usage = payload.get("usage").and_then(parse_token_usage);
+
+    let replay_attachment = if let Some(store) = replay_store {
+        let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
+        let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
+            .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
+        let replay_payload = CodexCompactionReplayPayload {
+            turn_id,
+            covered_entries: encoded.covered_entries.clone(),
+            model: encoded.effective_model.clone(),
+            replacement_history: replacement_history.clone(),
+            compaction_item: compaction_item.clone(),
+        };
+        let bytes = serde_json::to_vec(&replay_payload)
+            .map_err(|error| OpenAiError::Json(error.to_string()))?;
+        let payload_ref = store_verified_payload(Some(store), bytes)?;
+        Some(ReplayAttachment {
+            owner,
+            format_version,
+            scope: format!("turn:{}:native_compaction", turn_id.as_u64()),
+            covered_entries: encoded.covered_entries.clone(),
+            base_projection_digest: encoded.base_projection_digest.clone(),
+            compatibility_key: encoded.compatibility_key.clone(),
+            payload_ref,
+            replay_mode: ReplayMode::NativeCompaction,
+        })
+    } else {
+        None
+    };
+
+    Ok(CodexCompactionResult {
+        replacement_history,
+        compaction_item,
+        usage,
+        replay_attachment,
+    })
+}
+
+fn extract_compaction_item(item: &Value) -> Option<CodexCompactionItem> {
+    let item_type = item.get("type").and_then(Value::as_str)?;
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    match item_type {
+        "compaction" => {
+            let encrypted_content = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())?
+                .to_owned();
+            Some(CodexCompactionItem::EncryptedCompaction {
+                id,
+                encrypted_content,
+            })
+        }
+        "compaction_summary" => {
+            let summary = item
+                .get("summary")
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            Some(CodexCompactionItem::CompactionSummary { id, summary })
+        }
+        _ => None,
+    }
+}
