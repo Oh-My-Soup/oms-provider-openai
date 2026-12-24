@@ -17,4 +17,4 @@ jobs:
     name: Rust
     uses: Oh-My-Soup/oms-next/.github/workflows/rust.yml@main
     with:
-      siblings: oms-contracts oms-engine oms-platform oms-auth
+      siblings: oms-contracts oms-engine oms-platform
