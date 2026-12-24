@@ -14,8 +14,8 @@ use oms_contracts::{
     ContentBlock, ContentDigest, Continuation, DeliveryState, ExecutionContextScope,
     ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId,
     MessageRole, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId, SecretHandleId, SessionId,
-    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId,
+    SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     DEFAULT_OPENAI_RESPONSES_ENDPOINT, FixedClock, InMemoryContributionResolver,
@@ -1409,4 +1409,222 @@ async fn responses_deltas_without_output_index_keep_reasoning_merged_and_preserv
             text("Final answer"),
         ]
     );
+}
+
+fn has_proposed_tool(events: &[ProviderEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+}
+
+#[tokio::test]
+async fn aborted_chat_turn_suppresses_tool_calls_and_reports_termination_reason() {
+    let stream_with = |arguments: &str, finish_reason: &str| {
+        let call = json!({
+            "tool_calls": [{
+                "index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "cleanup", "arguments": arguments}
+            }]
+        });
+        [
+            chat_frame(&call, None),
+            chat_frame(&json!({}), Some(finish_reason)),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat()
+    };
+
+    // Control: the same call with a normal finish reason is proposed and executed.
+    let (control, control_events) = run_chat(&stream_with("", "tool_calls")).await;
+    let control = control.unwrap();
+    assert_eq!(control.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&control_events));
+
+    for (raw_reason, expected_reason) in [
+        ("error", ProviderFinishReason::Error),
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("upstream_abort", ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_chat(&stream_with(arguments, raw_reason)).await;
+            let result = result.unwrap();
+            assert_eq!(
+                result.finish_reason, expected_reason,
+                "raw={raw_reason} args={arguments}"
+            );
+            assert!(
+                result.tool_calls.is_empty(),
+                "raw={raw_reason} args={arguments}"
+            );
+            assert!(
+                !result
+                    .assistant_content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_))),
+                "raw={raw_reason} args={arguments}"
+            );
+            assert!(
+                !has_proposed_tool(&events),
+                "raw={raw_reason} args={arguments}"
+            );
+        }
+
+        // Non-streaming JSON body with the same aborted finish reason also suppresses tool calls.
+        let json_body = json!({
+            "id": "chat_json_1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "cleanup", "arguments": ""}
+                    }]
+                },
+                "finish_reason": raw_reason
+            }]
+        });
+        let (result, events) = run_chat(&json_body.to_string()).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, expected_reason);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert!(!has_proposed_tool(&events));
+    }
+
+    // Partial text before cancellation survives while the aborted tool call is suppressed.
+    let partial_cancelled = [
+        chat_frame(&json!({"content": "Partial"}), None),
+        chat_frame(
+            &json!({
+                "tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": "cleanup", "arguments": ""}
+                }]
+            }),
+            Some("cancelled"),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    let (result, events) = run_chat(&partial_cancelled).await;
+    let result = result.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(result.assistant_content, [text("Partial")]);
+    assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+    assert!(!has_proposed_tool(&events));
+
+    // An unknown finish reason without tool calls maps to Error rather than Stop.
+    let unknown_text =
+        chat_frame(&json!({"content": "Partial"}), Some("unexpected_reason")) + "data: [DONE]\n\n";
+    let result = run_chat(&unknown_text).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Error);
+    assert_eq!(result.assistant_content, [text("Partial")]);
+}
+
+#[tokio::test]
+async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
+    let json_response = |status: &str, arguments: &str| {
+        json!({
+            "id": "resp_1",
+            "status": status,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }]
+        })
+        .to_string()
+    };
+
+    // Control: a completed response proposes the host tool call.
+    let (control, control_events) = run_responses(&json_response("completed", "")).await;
+    let control = control.unwrap();
+    assert_eq!(control.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&control_events));
+
+    for (status, expected_reason) in [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("in_progress", ProviderFinishReason::Error),
+        ("aborted", ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_responses(&json_response(status, arguments)).await;
+            let result = result.unwrap();
+            assert_eq!(
+                result.finish_reason, expected_reason,
+                "status={status} args={arguments}"
+            );
+            assert!(
+                result.tool_calls.is_empty(),
+                "status={status} args={arguments}"
+            );
+            assert_eq!(result.continuation, None);
+            assert_eq!(
+                result.replay_attachments,
+                [] as [oms_contracts::ReplayAttachment; 0]
+            );
+            assert!(
+                !result
+                    .assistant_content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+            );
+            assert!(!has_proposed_tool(&events));
+        }
+    }
+
+    // `status: "incomplete"` with a non-token-limit abort reason also suppresses host tool calls.
+    for (reason, expected_reason) in [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("upstream_error", ProviderFinishReason::Error),
+    ] {
+        let body = json!({
+            "id": "resp_inc",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": "{\"force\":true}"
+            }]
+        })
+        .to_string();
+        let (result, events) = run_responses(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, expected_reason);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert_eq!(result.continuation, None);
+        assert!(!has_proposed_tool(&events));
+    }
+
+    // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
+    // suppresses host tool calls, and drops continuation.
+    for arguments in ["", "{\"force\":true}"] {
+        let partial = frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "Partial"
+        }));
+        let added = frame(&json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }
+        }));
+        let cancelled = frame(&json!({
+            "type": "response.cancelled",
+            "response": {"id": "resp_1", "status": "cancelled"}
+        }));
+        for body in [
+            [partial.as_str(), &added, &cancelled].concat(),
+            [partial.as_str(), &added, &cancelled, "data: [DONE]\n\n"].concat(),
+        ] {
+            let (result, events) = run_responses(&body).await;
+            let result = result.unwrap();
+            assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+            assert_eq!(result.assistant_content, [text("Partial")]);
+            assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+            assert_eq!(result.continuation, None);
+            assert!(!has_proposed_tool(&events));
+        }
+    }
 }

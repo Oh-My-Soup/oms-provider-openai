@@ -215,7 +215,8 @@ async fn process_chat_sse_frame(
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
@@ -308,7 +309,8 @@ async fn read_chat_response_body(
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
@@ -658,6 +660,36 @@ async fn finalize_chat_turn(
         return Ok(result);
     }
 
+    // An errored, cancelled, or unrecognized termination never proposes or executes tool calls.
+    if let Some(finish_reason) = aborted_chat_finish_reason(acc.finish_reason_raw.as_deref()) {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        if !acc.reasoning_buf.is_empty() {
+            assistant_content.push(ContentBlock::Reasoning {
+                text: acc.reasoning_buf,
+                signature: None,
+            });
+        }
+        if !acc.text_buf.is_empty() {
+            assistant_content.push(ContentBlock::Text { text: acc.text_buf });
+        }
+
+        if has_usage {
+            send_chat_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_chat_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // Enforce RFC-0001 B4 correlation invariants across the ENTIRE tool call batch
     // BEFORE emitting ANY `ToolCallProposed` or `Completed` events!
     validate_chat_tool_call_batch(&acc.tool_calls)?;
@@ -909,6 +941,16 @@ fn build_chat_replay_attachments(
     Ok(attachments)
 }
 
+/// Non-normal Chat Completions termination reasons that must never propose or execute tool calls.
+fn aborted_chat_finish_reason(raw_finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
+    match raw_finish_reason? {
+        "stop" | "tool_calls" | "function_call" | "length" | "max_tokens" | "content_filter"
+        | "refusal" => None,
+        "cancelled" => Some(ProviderFinishReason::Cancelled),
+        _ => Some(ProviderFinishReason::Error),
+    }
+}
+
 fn determine_chat_finish_reason(
     has_tool_calls: bool,
     raw_finish_reason: Option<&str>,
@@ -920,19 +962,18 @@ fn determine_chat_finish_reason(
     if had_refusal || raw_finish_reason == Some("refusal") {
         return ProviderFinishReason::Refusal;
     }
+    if let Some(aborted) = aborted_chat_finish_reason(raw_finish_reason) {
+        return aborted;
+    }
     if has_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
-    if let Some(fr) = raw_finish_reason {
-        match fr {
-            "tool_calls" | "function_call" => return ProviderFinishReason::ToolCalls,
-            "length" | "max_tokens" => return ProviderFinishReason::Length,
-            "cancelled" => return ProviderFinishReason::Cancelled,
-            "error" => return ProviderFinishReason::Error,
-            _ => {}
-        }
+    match raw_finish_reason {
+        Some("tool_calls" | "function_call") => ProviderFinishReason::ToolCalls,
+        Some("length" | "max_tokens") => ProviderFinishReason::Length,
+        Some("stop") | None => ProviderFinishReason::Stop,
+        Some(_) => ProviderFinishReason::Error,
     }
-    ProviderFinishReason::Stop
 }
 
 async fn ensure_chat_acknowledged(
