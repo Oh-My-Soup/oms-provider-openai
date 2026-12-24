@@ -14,7 +14,7 @@ use oms_provider_support::{
 };
 use serde_json::{Map, Value, json};
 
-use super::config::CodexResponsesConfig;
+use super::config::{CodexResponsesConfig, validate_codex_model, validate_codex_routing_hint};
 use crate::{
     config::{map_openai_cache_retention, map_openai_service_tier},
     encode::{
@@ -134,6 +134,21 @@ pub fn effective_codex_model<'a>(
     }
 }
 
+/// Resolve and validate the effective model name for a Codex request fail-closed (`CS-34`).
+pub(super) fn validated_effective_codex_model(
+    config: &CodexResponsesConfig,
+    plan: &ProviderRequestPlan,
+) -> Result<String, OpenAiError> {
+    if plan.model.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(OpenAiError::InvalidConfig(
+            "model must not contain ASCII control characters".to_owned(),
+        ));
+    }
+    let model = effective_codex_model(config, plan);
+    validate_codex_model(model)?;
+    Ok(model.to_owned())
+}
+
 /// Deterministically compute the projection digest for `covered_entries` under
 /// [`CodexResponsesConfig`].
 pub fn compute_codex_projection_digest(
@@ -189,7 +204,11 @@ pub fn encode_codex_responses_request_with_options(
         request_options.validate()?;
     }
 
-    let model = effective_codex_model(config, plan).to_owned();
+    let model = validated_effective_codex_model(config, plan)?;
+    let service_tier = options
+        .request_options
+        .and_then(|request_opts| map_openai_service_tier(request_opts.service_tier));
+    validate_codex_routing_hint(&model, service_tier)?;
     let compat_key = config.compatibility_key_for(&model);
     let covered_entries: Vec<u64> = plan
         .messages
@@ -208,9 +227,6 @@ pub fn encode_codex_responses_request_with_options(
     body.insert("store".to_owned(), Value::Bool(false));
     body.insert("stream".to_owned(), Value::Bool(true));
 
-    let service_tier = options
-        .request_options
-        .and_then(|request_opts| map_openai_service_tier(request_opts.service_tier));
     if let Some(tier) = service_tier {
         body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
     }

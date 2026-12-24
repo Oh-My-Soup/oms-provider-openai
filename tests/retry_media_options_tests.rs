@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,8 +14,8 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
-    LogicalCallId, MessageRole, ModelRequestOptions, PromptCacheRoutingKey,
+    ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, PromptCacheRoutingKey,
     ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderRequestPlan, RunId, SamplingParams, SecretHandleId, ServiceTier, SessionId,
     ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
@@ -23,10 +23,11 @@ use oms_contracts::{
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
     DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail, ImageEncodeError,
-    InMemoryImagePayloadResolver, MaxTokensField, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    RetryPolicy, RetrySleeper, encode_chat_completions_request_with_options,
-    encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
+    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MaxTokensField,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, RetryPolicy, RetrySleeper, compute_projection_digest,
+    encode_chat_completions_request_with_options, encode_responses_request_with_options,
+    map_openai_cache_retention, map_openai_service_tier,
 };
 use oms_sdk::{CancelSignal, HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
@@ -1082,4 +1083,259 @@ async fn responses_returns_last_empty_completion_once_when_empty_retry_budget_is
         .filter(|event| matches!(event, ProviderEvent::Completed(_)))
         .count();
     assert_eq!(completed_count, 1);
+}
+
+#[tokio::test]
+async fn responses_store_false_never_emits_continuation_when_response_completed_omits_store_flag() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let broker = Arc::new(StreamingMockBroker::new(vec![sse_response(
+        &responses_text_sse("resp_unstored_proxy", "No continuation"),
+    )]));
+    let config = responses_config()
+        .with_store_responses(Some(false))
+        .with_continuation_ttl_ms(Some(60_000));
+    let provider = OpenAiResponsesProvider::new(config, broker.clone())
+        .unwrap()
+        .with_clock(clock);
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.captured_bodies()[0]["store"], json!(false));
+    assert_eq!(result.response_id.as_deref(), Some("resp_unstored_proxy"));
+    assert_eq!(result.continuation, None);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ContinuationUpdated(_))),
+        "store_responses == Some(false) must suppress ContinuationUpdated even when server omits store: false"
+    );
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Completed(done) => Some(done),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].continuation, None);
+}
+
+fn valid_continuation_plan(config: &OpenAiResponsesConfig) -> ProviderRequestPlan {
+    let mut plan = sample_plan(vec![
+        sample_message(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "First turn".to_owned(),
+            }],
+        ),
+        sample_message(
+            2,
+            MessageRole::Assistant,
+            vec![ContentBlock::Text {
+                text: "First reply".to_owned(),
+            }],
+        ),
+        sample_message(
+            3,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Follow-up".to_owned(),
+            }],
+        ),
+    ]);
+    plan.turn_id = TurnId::new(2);
+    let prefix_digest = compute_projection_digest(config, &plan, &[1, 2]);
+    plan.continuation = Some(Continuation {
+        connection_epoch: ConnectionEpoch::initial(),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp_prev_turn".to_owned()),
+        acknowledged_input: vec![1, 2],
+        projection_digest: prefix_digest,
+        delivered_injection_ids: Some(BTreeSet::new()),
+        expires_at_unix_ms: Some(1_700_003_600_000),
+    });
+    plan
+}
+
+#[tokio::test]
+async fn responses_forbids_continuation_fallback_after_observable_delta_on_in_band_lost_response() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let config = responses_config();
+
+    for (event_frame, expected_code) in [
+        (
+            "event: response.failed\n\
+data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"lost mid-stream\"}}}\n\n",
+            "previous_response_not_found",
+        ),
+        (
+            "event: error\n\
+data: {\"type\":\"error\",\"error\":{\"code\":\"response_not_found\",\"message\":\"expired mid-stream\"}}\n\n",
+            "response_not_found",
+        ),
+    ] {
+        let post_delta_failure_sse = format!(
+            "event: response.created\n\
+data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_midfail\",\"status\":\"in_progress\"}}}}\n\n\
+event: response.output_text.delta\n\
+data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Partial\"}}\n\n\
+{event_frame}"
+        );
+        let broker = Arc::new(StreamingMockBroker::new(vec![
+            sse_response(&post_delta_failure_sse),
+            // Must NEVER be consumed because a delta was already delivered downstream!
+            sse_response(&responses_text_sse("resp_replayed", "Duplicate replay")),
+        ]));
+        let provider = OpenAiResponsesProvider::new(config.clone(), broker.clone())
+            .unwrap()
+            .with_clock(clock.clone());
+
+        let (tx, rx) = mpsc::channel(32);
+        let err = provider
+            .stream_turn_typed(valid_continuation_plan(&config), tx)
+            .await
+            .expect_err("post-delta in-band lost-response error must fail without replaying");
+        let events = drain_events(rx).await;
+
+        assert!(
+            matches!(
+                err,
+                OpenAiError::ProviderResponseFailed { ref code, .. }
+                    if code.as_deref() == Some(expected_code)
+            ),
+            "expected ProviderResponseFailed({expected_code}), got {err:?}"
+        );
+        assert_eq!(
+            broker.captured_requests().len(),
+            1,
+            "R9/R13: continuation fallback must never replay after an observable delta"
+        );
+        assert_eq!(
+            broker.captured_bodies()[0]["previous_response_id"],
+            json!("resp_prev_turn")
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::TextDelta { delta } if delta == "Partial"
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Completed(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_forbids_reasoning_fallback_after_observable_delta_on_in_band_invalid_encrypted_content()
+ {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let post_delta_reasoning_failure_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_reason_mid\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"rejected mid-stream\"}}}\n\n"
+    );
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        sse_response(post_delta_reasoning_failure_sse),
+        // Must NEVER be consumed!
+        sse_response(&responses_text_sse("resp_replayed", "Duplicate replay")),
+    ]));
+    let provider = OpenAiResponsesProvider::new(
+        responses_config().with_reasoning_effort("medium"),
+        broker.clone(),
+    )
+    .unwrap()
+    .with_clock(clock)
+    .with_replay_store(Arc::new(InMemoryReplayPayloadStore::new()));
+
+    let (tx, rx) = mpsc::channel(32);
+    let err = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .expect_err("post-delta invalid_encrypted_content must fail without replaying");
+    let events = drain_events(rx).await;
+
+    assert!(matches!(
+        err,
+        OpenAiError::ProviderResponseFailed { ref code, .. }
+            if code.as_deref() == Some("invalid_encrypted_content")
+    ));
+    assert_eq!(
+        broker.captured_requests().len(),
+        1,
+        "R9/R13: reasoning fallback must never replay after an observable delta"
+    );
+    assert_eq!(
+        broker.captured_bodies()[0]["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::TextDelta { delta } if delta == "Partial"
+    )));
+}
+
+#[tokio::test]
+async fn responses_allows_pre_delta_in_band_lost_response_fallback_without_duplicate_lifecycle_events()
+ {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let config = responses_config();
+    let pre_delta_lost_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_failed_early\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"previous response missing\"}}}\n\n"
+    );
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        sse_response(pre_delta_lost_sse),
+        sse_response(&responses_text_sse("resp_full_history", "Recovered")),
+    ]));
+    let provider = OpenAiResponsesProvider::new(config.clone(), broker.clone())
+        .unwrap()
+        .with_clock(clock);
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(valid_continuation_plan(&config), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    let bodies = broker.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["previous_response_id"], json!("resp_prev_turn"));
+    assert!(bodies[1].get("previous_response_id").is_none());
+    assert_eq!(result.response_id.as_deref(), Some("resp_full_history"));
+
+    let acks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::RequestAcknowledged { response_id, .. } => response_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acks, vec!["resp_full_history".to_owned()]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
 }

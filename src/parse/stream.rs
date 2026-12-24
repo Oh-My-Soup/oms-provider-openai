@@ -23,9 +23,14 @@ use crate::{
 
 /// Read a successful response, as a stream when it is one, and store its replay payloads in
 /// `replay_store`. Events are sent as the frames arrive through `event_gate`.
+///
+/// When `allow_continuation` is `false` (for example on stateless Codex turns or when the request
+/// configured `store: false`), no [`oms_contracts::Continuation`] is minted or emitted even if the
+/// server omits `"store": false` in the echoed response payload.
 pub(crate) async fn parse_response(
     mut body: ResponseBody,
     ctx: &ParseContext,
+    allow_continuation: bool,
     id_alloc: &LogicalCallIdAllocator,
     event_gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
@@ -33,7 +38,7 @@ pub(crate) async fn parse_response(
     if !body.is_sse().await? {
         let json_bytes = body.read_to_end().await?;
         let acc = read_response_body(&json_bytes, ctx, id_alloc, event_gate).await?;
-        return finalize_turn(acc, ctx, event_gate, Some(replay_store)).await;
+        return finalize_turn(acc, ctx, allow_continuation, event_gate, Some(replay_store)).await;
     }
 
     let mut frames = body.into_frames();
@@ -54,7 +59,15 @@ pub(crate) async fn parse_response(
             break;
         }
     }
-    finalize_stream(acc, is_complete, ctx, event_gate, Some(replay_store)).await
+    finalize_stream(
+        acc,
+        is_complete,
+        ctx,
+        allow_continuation,
+        event_gate,
+        Some(replay_store),
+    )
+    .await
 }
 
 /// Parse an `OpenAI` Responses Server-Sent Events (`text/event-stream`) byte payload,
@@ -87,13 +100,14 @@ pub async fn parse_responses_stream(
         }
     }
 
-    finalize_stream(acc, is_complete, ctx, &mut event_gate, None).await
+    finalize_stream(acc, is_complete, ctx, true, &mut event_gate, None).await
 }
 
 async fn finalize_stream(
     acc: StreamAccumulator,
     is_complete: bool,
     ctx: &ParseContext,
+    allow_continuation: bool,
     event_gate: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
@@ -107,7 +121,7 @@ async fn finalize_stream(
             "SSE stream ended before `response.completed`, so the reply is incomplete".to_owned(),
         ));
     }
-    finalize_turn(acc, ctx, event_gate, replay_store).await
+    finalize_turn(acc, ctx, allow_continuation, event_gate, replay_store).await
 }
 
 fn read_output_index(payload: &Value) -> Result<Option<usize>, OpenAiError> {
@@ -155,6 +169,9 @@ async fn process_sse_frame(
                 .filter(|value| !value.trim().is_empty())
             {
                 acc.response_id = Some(id.to_owned());
+            }
+            if payload.pointer("/response/store").and_then(Value::as_bool) == Some(false) {
+                acc.is_unstored = true;
             }
             ensure_acknowledged(acc, ctx, event_gate).await?;
         }
@@ -403,7 +420,7 @@ pub async fn parse_responses_body(
 ) -> Result<ProviderTurnResult, OpenAiError> {
     let mut event_gate = EventGate::passthrough(event_tx);
     let acc = read_response_body(json_bytes, ctx, id_alloc, &mut event_gate).await?;
-    finalize_turn(acc, ctx, &mut event_gate, None).await
+    finalize_turn(acc, ctx, true, &mut event_gate, None).await
 }
 
 async fn read_response_body(

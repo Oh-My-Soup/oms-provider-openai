@@ -25,8 +25,8 @@ use oms_provider_openai::{
     CodexCompactionReplayPayload, CodexReasoningSummary, CodexResponsesConfig,
     CodexResponsesProvider, CodexTextVerbosity, DEFAULT_CODEX_COMPACT_ENDPOINT,
     DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail,
-    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, ModelProvider, OpenAiApiKind,
-    OpenAiError, PROVIDER_MODULE_ID, ReplayPayloadStore, RetryPolicy,
+    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
+    ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID, ReplayPayloadStore, RetryPolicy,
     StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
     encode_codex_compaction_request, encode_codex_responses_request_with_options,
     is_official_codex_endpoint, normalize_codex_reasoning_effort, parse_codex_compaction_response,
@@ -763,6 +763,20 @@ async fn codex_remote_compaction_posts_to_compact_endpoint_and_persists_native_a
             .map(String::as_str),
         Some("model=gpt-5.4")
     );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::SESSION_ID)
+            .map(String::as_str),
+        Some("codex-session-key")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::CLIENT_REQUEST_ID)
+            .map(String::as_str),
+        Some("op-compact-1")
+    );
     let compact_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
     assert_eq!(compact_body["model"], "gpt-5.4");
     assert_eq!(
@@ -789,6 +803,7 @@ async fn codex_remote_compaction_posts_to_compact_endpoint_and_persists_native_a
         .expect("stored compaction payload bytes");
     let decoded: CodexCompactionReplayPayload = serde_json::from_slice(&stored_bytes).unwrap();
     assert_eq!(decoded.compaction_item, compacted.compaction_item);
+    assert_eq!(decoded.operation_id.as_deref(), Some("op-compact-1"));
 
     // Malformed compaction response missing compaction item fails closed.
     let encoded_req = encode_codex_compaction_request(
@@ -1026,13 +1041,421 @@ async fn codex_integrates_with_oms_auth_brokered_oauth_handle_without_exposing_r
     ));
 
     // Wrong provider_instance scope fails closed.
-    let mut wrong_scope_handle = handle;
+    let mut wrong_scope_handle = handle.clone();
     wrong_scope_handle.provider_instance = "oms/provider-other".to_owned();
     assert!(matches!(
         CodexResponsesConfig::from_brokered_handle("gpt-5.4", &wrong_scope_handle, Some(&meta)),
         Err(OpenAiError::InvalidConfig(_))
     ));
 
+    // Mismatched credential metadata (`meta.id != handle.credential_id`, provider, affinity, or
+    // identity_key) fails closed so a different account's `chatgpt-account-id` cannot be bound.
+    let other_secret = CredentialSecret::oauth(
+        OAuthTokenSecret::new(SecretString::new("eyJ.second-account-token.sig").unwrap())
+            .with_account_id("acct_other_workspace_99")
+            .with_email("other-user@example.com")
+            .with_org_id("org-codex-2"),
+    );
+    let other_meta = store
+        .upsert_credential(&ProviderId::openai_codex(), &other_secret, false)
+        .unwrap();
+    assert_ne!(other_meta.id, handle.credential_id);
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&other_meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    let mut wrong_meta_provider = meta.clone();
+    wrong_meta_provider.provider = ProviderId::anthropic();
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&wrong_meta_provider)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    let mut wrong_meta_affinity = meta.clone();
+    wrong_meta_affinity.account_affinity = ProviderAccountAffinity::new("different-acct").unwrap();
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&wrong_meta_affinity)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    let mut wrong_meta_identity = meta.clone();
+    wrong_meta_identity.identity_key = other_meta.identity_key.clone();
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&wrong_meta_identity)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    // Misconfigured brokered handles not using `authorization` / `Bearer ` fail closed.
+    let mut wrong_header_handle = handle.clone();
+    wrong_header_handle.credential_header = "x-api-key".to_owned();
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &wrong_header_handle, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    let mut missing_prefix_handle = handle.clone();
+    missing_prefix_handle.credential_prefix = None;
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &missing_prefix_handle, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    let mut basic_prefix_handle = handle.clone();
+    basic_prefix_handle.credential_prefix = Some("Basic ".to_owned());
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &basic_prefix_handle, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    let mut no_space_bearer_handle = handle.clone();
+    no_space_bearer_handle.credential_prefix = Some("Bearer".to_owned());
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &no_space_bearer_handle, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    // Unsafe model fails closed directly during config construction from handle.
+    assert!(matches!(
+        CodexResponsesConfig::from_brokered_handle("gpt-5.4;tier=ultrafast", &handle, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
     drop(store);
     drop(temp_root);
+}
+
+// ============================================================================
+// Wave 1A Verifier Remediation Regression Tests
+// ============================================================================
+
+#[test]
+fn official_codex_endpoint_rejects_traversal_encoded_paths_backslashes_and_control_chars() {
+    for valid in [
+        "https://chatgpt.com/backend-api",
+        "https://chatgpt.com/backend-api/",
+        "https://chatgpt.com/backend-api/codex/responses",
+        "https://chatgpt.com:443/backend-api/codex/responses/compact",
+        "https://CHATGPT.COM/backend-api/codex/responses?trace=1",
+    ] {
+        assert!(
+            is_official_codex_endpoint(valid),
+            "expected official endpoint `{valid}` to pass"
+        );
+    }
+
+    for malicious in [
+        "https://chatgpt.com/backend-api/../other",
+        "https://chatgpt.com/backend-api/..",
+        "https://chatgpt.com/backend-api/../",
+        "https://chatgpt.com/backend-api/codex/../../other",
+        "https://chatgpt.com/backend-api/%2e%2e/other",
+        "https://chatgpt.com/backend-api/%2E%2E/other",
+        "https://chatgpt.com/backend-api/.%2e/other",
+        "https://chatgpt.com/backend-api/codex%2f..%2fother",
+        "https://chatgpt.com/backend-api/codex%2Fother",
+        "https://chatgpt.com/backend-api/%5c..%5cother",
+        "https://chatgpt.com/backend-api/%5Cother",
+        "https://chatgpt.com/backend-api/..\\other",
+        "https://chatgpt.com/backend-api\\..\\other",
+        "https://chatgpt.com\\backend-api/codex",
+        "https://chatgpt.com/backend-api\r\nX-Evil: 1",
+        "https://chatgpt.com/backend-api\n",
+        "https://chatgpt.com/backend-api\0",
+        "https://chatgpt.com/backend-api\x7f",
+        "https://chatgpt.com/backend-api/codex HTTP/1.1",
+        "https://user@chatgpt.com/backend-api/codex/responses",
+    ] {
+        assert!(
+            !is_official_codex_endpoint(malicious),
+            "malicious endpoint `{malicious:?}` must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_omitting_store_false_in_response_completed_never_emits_continuation_events() {
+    // Neither `response.created` nor `response.completed` echoes `"store": false`.
+    let sse_without_store_flag = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_proxy_no_store\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Stateless reply\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_proxy_no_store\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}}\n\n"
+    );
+    // Also test a non-streaming JSON body omitting `"store": false` (pre-delta EventGate staging).
+    let json_without_store_flag = json!({
+        "id": "resp_proxy_json_no_store",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "JSON stateless reply" }]
+        }],
+        "usage": { "input_tokens": 8, "output_tokens": 4 }
+    });
+
+    let server = LocalCodexMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![sse_without_store_flag.as_bytes().to_vec()],
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            chunks: vec![serde_json::to_vec(&json_without_store_flag).unwrap()],
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-stateless").unwrap();
+    let secret_handle = SecretHandleId::new("codex-stateless-handle").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                secret_handle.clone(),
+                "oauth-stateless-token",
+                vec![server.base_url.clone()],
+                vec!["/codex/responses".to_owned()],
+            )
+            .unwrap()
+            .with_credential_scope(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: affinity.clone(),
+            })
+            .with_allowed_methods(["POST"])
+            .with_max_redirect_policy(RedirectPolicy::DenyAll),
+        )
+        .unwrap();
+
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle);
+    let provider = CodexResponsesProvider::new(cfg, broker).unwrap();
+
+    for expected_id in ["resp_proxy_no_store", "resp_proxy_json_no_store"] {
+        let (tx, rx) = mpsc::channel(32);
+        let result = provider
+            .stream_turn_typed(sample_plan(vec![user_message(1, "Hi")]), tx)
+            .await
+            .unwrap();
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.response_id.as_deref(), Some(expected_id));
+        assert_eq!(result.continuation, None);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::ContinuationUpdated(_))),
+            "Codex must never emit ContinuationUpdated when response omits `store: false`"
+        );
+        let completed_events: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Completed(done) => Some(done),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed_events.len(), 1);
+        assert_eq!(
+            completed_events[0].continuation, None,
+            "Completed event must have continuation == None matching ProviderTurnResult"
+        );
+    }
+
+    server.finish().await;
+}
+
+#[test]
+fn codex_rejects_unsafe_model_values_in_config_plan_and_routing_hint_header() {
+    let affinity = ProviderAccountAffinity::new("codex-model-guard").unwrap();
+    let secret_handle = SecretHandleId::new("codex-model-guard-handle").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+
+    let oversized_model = "m".repeat(MAX_CODEX_HEADER_BYTES + 1);
+    let hint_overflow_model = "m".repeat(MAX_CODEX_HEADER_BYTES - 2);
+    for bad_model in [
+        "",
+        "   ",
+        "gpt-5.4\r\nX-Evil: 1",
+        "gpt-5.4\n",
+        "gpt-5.4\0",
+        "gpt-5.4\x7f",
+        "gpt-5.4;tier=ultrafast",
+        oversized_model.as_str(),
+        hint_overflow_model.as_str(),
+    ] {
+        let bad_cfg = CodexResponsesConfig::new(bad_model, affinity.clone(), secret_handle.clone());
+        assert!(
+            matches!(bad_cfg.validate(), Err(OpenAiError::InvalidConfig(_))),
+            "config.validate() must reject model `{bad_model:?}`"
+        );
+        assert!(matches!(
+            CodexResponsesProvider::new(bad_cfg, broker.clone()),
+            Err(OpenAiError::InvalidConfig(_))
+        ));
+    }
+
+    // Valid config, malicious `plan.model` override must fail closed in transform, compaction, and
+    // direct `build_http_request`.
+    let valid_cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let provider = CodexResponsesProvider::new(valid_cfg.clone(), broker).unwrap();
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+
+    for bad_plan_model in [
+        "gpt-5.4\r\nX-Evil: 1",
+        "\r\n",
+        "gpt-5.4\0",
+        "gpt-5.4;tier=ultrafast",
+        oversized_model.as_str(),
+    ] {
+        let mut plan = sample_plan(vec![user_message(1, "Hi")]);
+        plan.model = bad_plan_model.to_owned();
+        assert!(
+            matches!(
+                encode_codex_responses_request_with_options(&valid_cfg, &plan, &encode_opts),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "encode_codex_responses_request_with_options must reject plan.model `{bad_plan_model:?}`"
+        );
+        assert!(
+            matches!(
+                encode_codex_compaction_request(
+                    &valid_cfg,
+                    &plan,
+                    &encode_opts,
+                    &CodexCompactionOptions::new(),
+                ),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "encode_codex_compaction_request must reject plan.model `{bad_plan_model:?}`"
+        );
+    }
+
+    // Model that fits bare `model=...` (`250` bytes) but overflows `x-codex-routing-hint` once
+    // `;tier=priority` is appended must also fail closed.
+    let mut plan_near_limit = sample_plan(vec![user_message(1, "Hi")]);
+    plan_near_limit.model = "m".repeat(MAX_CODEX_HEADER_BYTES - 10);
+    let fast_opts = ModelRequestOptions::new().with_service_tier(ServiceTier::Fast);
+    let fast_encode_opts = EncodeOptions::new(1_700_000_000_000).with_request_options(&fast_opts);
+    assert!(matches!(
+        encode_codex_responses_request_with_options(
+            &valid_cfg,
+            &plan_near_limit,
+            &fast_encode_opts
+        ),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    // Mutating `EncodedCodexRequest::effective_model` after encoding still fails closed in
+    // `build_http_request`.
+    let clean_plan = sample_plan(vec![user_message(1, "Hi")]);
+    let mut encoded =
+        encode_codex_responses_request_with_options(&valid_cfg, &clean_plan, &encode_opts).unwrap();
+    encoded.effective_model = "gpt-5.4;tier=ultrafast".to_owned();
+    assert!(matches!(
+        provider.build_http_request(&encoded, &clean_plan, None),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when_unset() {
+    let affinity = ProviderAccountAffinity::new("codex-op-id").unwrap();
+    let secret_handle = SecretHandleId::new("codex-op-id-handle").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let provider = CodexResponsesProvider::new(cfg.clone(), broker).unwrap();
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+
+    let oversized_op_id = "o".repeat(MAX_CODEX_HEADER_BYTES + 1);
+    for bad_op_id in [
+        "",
+        "   ",
+        "op\r\nX-Evil: 1",
+        "op\n",
+        "op\0bad",
+        "op\x7f",
+        oversized_op_id.as_str(),
+    ] {
+        let opts = CodexCompactionOptions::new().with_operation_id(bad_op_id);
+        assert!(
+            matches!(
+                encode_codex_compaction_request(&cfg, &plan, &encode_opts, &opts),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "operation_id `{bad_op_id:?}` must fail closed"
+        );
+    }
+
+    // Unset operation_id falls back to session/cache routing key in `x-client-request-id` and
+    // persists `operation_id: None` in `CodexCompactionReplayPayload`.
+    let unset_encoded =
+        encode_codex_compaction_request(&cfg, &plan, &encode_opts, &CodexCompactionOptions::new())
+            .unwrap();
+    assert_eq!(unset_encoded.operation_id, None);
+    let unset_req = provider
+        .build_compaction_http_request(&unset_encoded, &plan, None)
+        .unwrap();
+    assert_eq!(
+        unset_req
+            .headers
+            .get(codex_headers::SESSION_ID)
+            .map(String::as_str),
+        Some("codex-session-key")
+    );
+    assert_eq!(
+        unset_req
+            .headers
+            .get(codex_headers::CLIENT_REQUEST_ID)
+            .map(String::as_str),
+        Some("codex-session-key")
+    );
+
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let compact_reply = serde_json::to_vec(&json!({
+        "output": [{ "type": "compaction", "id": "cmp_unset", "encrypted_content": "enc_1" }]
+    }))
+    .unwrap();
+    let parsed_unset = parse_codex_compaction_response(
+        &compact_reply,
+        TurnId::new(1),
+        &unset_encoded,
+        Some(&replay_store),
+    )
+    .unwrap();
+    let unset_bytes = replay_store
+        .load_bytes(&parsed_unset.replay_attachment.unwrap().payload_ref)
+        .unwrap();
+    let unset_payload: CodexCompactionReplayPayload = serde_json::from_slice(&unset_bytes).unwrap();
+    assert_eq!(unset_payload.operation_id, None);
+
+    // Valid operation_id is trimmed, forwarded in `x-client-request-id`, and stored in replay
+    // payload; mutating it to an invalid value after encoding still fails closed in request build.
+    let mut set_encoded = encode_codex_compaction_request(
+        &cfg,
+        &plan,
+        &encode_opts,
+        &CodexCompactionOptions::new().with_operation_id("  op-compact-42  "),
+    )
+    .unwrap();
+    assert_eq!(set_encoded.operation_id.as_deref(), Some("op-compact-42"));
+    let set_req = provider
+        .build_compaction_http_request(&set_encoded, &plan, None)
+        .unwrap();
+    assert_eq!(
+        set_req
+            .headers
+            .get(codex_headers::CLIENT_REQUEST_ID)
+            .map(String::as_str),
+        Some("op-compact-42")
+    );
+    set_encoded.operation_id = Some("bad\r\nX-Injected: 1".to_owned());
+    assert!(matches!(
+        provider.build_compaction_http_request(&set_encoded, &plan, None),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
 }

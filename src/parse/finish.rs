@@ -28,6 +28,7 @@ use crate::{
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
+    allow_continuation: bool,
     event_gate: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
@@ -293,8 +294,12 @@ pub(super) async fn finalize_turn(
         .await?;
     }
 
-    // Build ephemeral Continuation handle when the server stored the response.
-    let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
+    // Build ephemeral Continuation handle when continuations are permitted and the server stored
+    // the response.
+    let stored_response_id = acc
+        .response_id
+        .as_ref()
+        .filter(|_| allow_continuation && !acc.is_unstored);
     let continuation = stored_response_id.map(|resp_id| Continuation {
         connection_epoch: ctx.connection_epoch,
         remote_conversation_id: None,

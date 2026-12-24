@@ -142,6 +142,11 @@ impl CodexAttestationProvider for StaticCodexAttestationProvider {
 }
 
 pub(crate) fn validate_attestation_value(raw: &str) -> Result<String, OpenAiError> {
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(OpenAiError::InvalidConfig(
+            "x-oai-attestation value must not contain ASCII control characters".to_owned(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(OpenAiError::InvalidConfig(
@@ -152,11 +157,6 @@ pub(crate) fn validate_attestation_value(raw: &str) -> Result<String, OpenAiErro
         return Err(OpenAiError::InvalidConfig(format!(
             "x-oai-attestation value exceeds maximum length of {MAX_ATTESTATION_HEADER_BYTES} bytes"
         )));
-    }
-    if trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
-        return Err(OpenAiError::InvalidConfig(
-            "x-oai-attestation value must not contain ASCII control characters".to_owned(),
-        ));
     }
     Ok(trimmed.to_owned())
 }

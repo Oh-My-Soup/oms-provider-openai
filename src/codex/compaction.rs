@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    config::CodexResponsesConfig,
+    config::{CodexResponsesConfig, validate_codex_routing_hint, validate_header_token},
     transform::{
         apply_codex_responses_lite_shape, build_codex_input_and_instructions,
-        collect_codex_include, compute_codex_projection_digest, effective_codex_model,
-        sanitize_input_call_ids,
+        collect_codex_include, compute_codex_projection_digest, sanitize_input_call_ids,
+        validated_effective_codex_model,
     },
 };
 use crate::{
@@ -69,6 +69,9 @@ pub struct EncodedCodexCompactionRequest {
     pub verbatim_input: BTreeMap<usize, String>,
     /// Effective model identifier requested on the wire.
     pub effective_model: String,
+    /// Optional validated logical compaction operation identifier forwarded via
+    /// `x-client-request-id` and persisted in [`CodexCompactionReplayPayload`].
+    pub operation_id: Option<String>,
     /// Projection digest covering `plan.messages`.
     pub base_projection_digest: oms_contracts::ContentDigest,
     /// Ordered canonical entry IDs covered by `plan.messages`.
@@ -115,6 +118,9 @@ pub struct CodexCompactionReplayPayload {
     pub turn_id: TurnId,
     pub covered_entries: Vec<u64>,
     pub model: String,
+    /// Optional validated logical compaction operation identifier supplied on the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub replacement_history: Vec<Value>,
     pub compaction_item: CodexCompactionItem,
 }
@@ -143,7 +149,15 @@ pub fn encode_codex_compaction_request(
 ) -> Result<EncodedCodexCompactionRequest, OpenAiError> {
     config.validate()?;
 
-    let model = effective_codex_model(config, plan).to_owned();
+    let model = validated_effective_codex_model(config, plan)?;
+    validate_codex_routing_hint(&model, None)?;
+    let operation_id = match compaction_options.operation_id.as_deref() {
+        Some(raw) => {
+            validate_header_token("operation_id", raw)?;
+            Some(raw.trim().to_owned())
+        }
+        None => None,
+    };
     let compat_key = config.compatibility_key_for(&model);
     let covered_entries: Vec<u64> = plan
         .messages
@@ -200,6 +214,7 @@ pub fn encode_codex_compaction_request(
         body: Value::Object(body),
         verbatim_input: input.verbatim,
         effective_model: model,
+        operation_id,
         base_projection_digest,
         covered_entries,
         compatibility_key: compat_key,
@@ -266,6 +281,7 @@ pub fn parse_codex_compaction_response(
             turn_id,
             covered_entries: encoded.covered_entries.clone(),
             model: encoded.effective_model.clone(),
+            operation_id: encoded.operation_id.clone(),
             replacement_history: replacement_history.clone(),
             compaction_item: compaction_item.clone(),
         };

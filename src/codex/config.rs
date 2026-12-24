@@ -8,7 +8,7 @@ use oms_contracts::{
 use oms_provider_support::RetryPolicy;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{CODEX_CLIENT_VERSION, CODEX_ORIGINATOR};
+use super::{CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, codex_headers, codex_routing_hint};
 use crate::{
     config::{
         DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID, model_family,
@@ -442,11 +442,8 @@ impl CodexResponsesConfig {
         if let Some(compact_url) = self.compact_endpoint_url.as_deref() {
             validate_http_url("compact_endpoint_url", compact_url)?;
         }
-        if self.model.trim().is_empty() {
-            return Err(OpenAiError::InvalidConfig(
-                "model must not be empty".to_owned(),
-            ));
-        }
+        validate_codex_model(&self.model)?;
+        validate_codex_routing_hint(&self.model, None)?;
         validate_header_token("originator", &self.originator)?;
         validate_header_token("client_version", &self.client_version)?;
         if let Some(residency) = self.residency.as_deref() {
@@ -512,6 +509,11 @@ impl CodexResponsesConfig {
 }
 
 fn validate_http_url(field: &str, raw: &str) -> Result<(), OpenAiError> {
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "{field} must not contain ASCII control characters"
+        )));
+    }
     let url = raw.trim();
     if url.is_empty() {
         return Err(OpenAiError::InvalidConfig(format!(
@@ -524,25 +526,57 @@ fn validate_http_url(field: &str, raw: &str) -> Result<(), OpenAiError> {
             "{field} must start with https:// or http://"
         )));
     }
-    if url.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+    Ok(())
+}
+
+pub(super) fn validate_header_token(field: &str, raw: &str) -> Result<(), OpenAiError> {
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(OpenAiError::InvalidConfig(format!(
             "{field} must not contain ASCII control characters"
         )));
     }
-    Ok(())
-}
-
-fn validate_header_token(field: &str, raw: &str) -> Result<(), OpenAiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_CODEX_HEADER_BYTES {
         return Err(OpenAiError::InvalidConfig(format!(
             "{field} length must be 1..={MAX_CODEX_HEADER_BYTES} bytes"
         )));
     }
-    if trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
-        return Err(OpenAiError::InvalidConfig(format!(
-            "{field} must not contain ASCII control characters"
-        )));
+    Ok(())
+}
+
+pub(super) fn validate_codex_model(raw: &str) -> Result<(), OpenAiError> {
+    validate_header_token("model", raw)?;
+    if raw.contains(';') {
+        return Err(OpenAiError::InvalidConfig(
+            "model must not contain `;` delimiter characters".to_owned(),
+        ));
     }
     Ok(())
+}
+
+pub(super) fn validate_codex_routing_hint(
+    model: &str,
+    service_tier: Option<&str>,
+) -> Result<String, OpenAiError> {
+    validate_codex_model(model)?;
+    if let Some(tier) = service_tier {
+        if tier.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+            return Err(OpenAiError::InvalidConfig(
+                "service_tier must not contain ASCII control characters".to_owned(),
+            ));
+        }
+        if tier.contains(';') {
+            return Err(OpenAiError::InvalidConfig(
+                "service_tier must not contain `;` delimiter characters".to_owned(),
+            ));
+        }
+    }
+    let hint = codex_routing_hint(model, service_tier);
+    if hint.len() > MAX_CODEX_HEADER_BYTES {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "{} length must not exceed {MAX_CODEX_HEADER_BYTES} bytes",
+            codex_headers::ROUTING_HINT
+        )));
+    }
+    Ok(hint)
 }

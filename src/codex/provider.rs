@@ -23,12 +23,12 @@ use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider
 use tokio::sync::mpsc;
 
 use super::{
-    CodexAttestationProvider, codex_headers, codex_routing_hint,
+    CodexAttestationProvider, codex_headers,
     compaction::{
         CodexCompactionOptions, CodexCompactionResult, EncodedCodexCompactionRequest,
         encode_codex_compaction_request, parse_codex_compaction_response,
     },
-    config::CodexResponsesConfig,
+    config::{CodexResponsesConfig, validate_codex_routing_hint, validate_header_token},
     transform::{
         EncodedCodexRequest, effective_codex_model, encode_codex_responses_request_with_options,
     },
@@ -200,6 +200,11 @@ impl CodexResponsesProvider {
         let Some(raw_value) = provider.attestation_header(account_id).await? else {
             return Ok(None);
         };
+        if raw_value.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+            return Err(OpenAiError::InvalidConfig(
+                "x-oai-attestation value must not contain ASCII control characters".to_owned(),
+            ));
+        }
         if raw_value.trim().is_empty() {
             return Ok(None);
         }
@@ -243,6 +248,13 @@ impl CodexResponsesProvider {
         let body_bytes = encoded.body_bytes()?;
         let mut headers =
             self.build_common_codex_headers(&encoded.effective_model, None, plan, attestation)?;
+        if let Some(ref operation_id) = encoded.operation_id {
+            validate_header_token("operation_id", operation_id)?;
+            headers.insert(
+                codex_headers::CLIENT_REQUEST_ID.to_owned(),
+                operation_id.trim().to_owned(),
+            );
+        }
         headers.insert("content-type".to_owned(), "application/json".to_owned());
         headers.insert("accept".to_owned(), "application/json".to_owned());
 
@@ -271,7 +283,7 @@ impl CodexResponsesProvider {
         );
         headers.insert(
             codex_headers::ROUTING_HINT.to_owned(),
-            codex_routing_hint(model, service_tier),
+            validate_codex_routing_hint(model, service_tier)?,
         );
         if let Some(ref account_id) = self.config.chatgpt_account_id {
             headers.insert(
@@ -283,6 +295,14 @@ impl CodexResponsesProvider {
             headers.insert(codex_headers::RESIDENCY.to_owned(), residency.to_owned());
         }
         if let Some(raw_attestation) = attestation {
+            if raw_attestation
+                .bytes()
+                .any(|byte| byte < 0x20 || byte == 0x7F)
+            {
+                return Err(OpenAiError::InvalidConfig(
+                    "x-oai-attestation value must not contain ASCII control characters".to_owned(),
+                ));
+            }
             if !raw_attestation.trim().is_empty() {
                 let validated = validate_attestation_value(raw_attestation)?;
                 headers.insert(codex_headers::ATTESTATION.to_owned(), validated);
@@ -495,21 +515,20 @@ impl CodexResponsesProvider {
             continuation_ttl_ms: None,
         };
         let mut gate = EventGate::pre_delta(event_tx);
+        // Codex Responses is always stateless (`store: false`), so `allow_continuation` is `false`
+        // to ensure neither `ContinuationUpdated` nor `Completed` ever emits a continuation even
+        // when a server or proxy omits `"store": false` in the echoed response object.
         match parse_response(
             body,
             &parse_ctx,
+            false,
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
         )
         .await
         {
-            Ok(mut result) => {
-                // Codex Responses is always stateless (`store: false`), even if a proxy omits
-                // `"store": false` in the echoed completion object.
-                result.continuation = None;
-                classify_turn_completion(result, gate, &self.config.retry_policy)
-            }
+            Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
             Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
         }
     }

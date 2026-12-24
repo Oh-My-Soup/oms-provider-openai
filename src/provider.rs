@@ -320,7 +320,7 @@ impl OpenAiResponsesProvider {
             }
             let encoded = encode_responses_request_with_options(&self.config, &plan, &options)?;
 
-            let error = match self
+            let failure = match self
                 .send_encoded_with_retry(&encoded, &plan, connection_epoch, &event_tx)
                 .await
             {
@@ -330,9 +330,16 @@ impl OpenAiResponsesProvider {
                     }
                     return Ok(result);
                 }
-                Err(error) => error,
+                Err(failure) => failure,
             };
 
+            // RFC-0001 R9/R13: Never replay once any observable assistant delta has been emitted
+            // downstream (e.g., an in-band `response.failed` / `error` after live output deltas).
+            if failure.emitted_any_delta {
+                return Err(failure.error);
+            }
+
+            let error = failure.error;
             // Each case changes the next request so that the case cannot occur again.
             if encoded.strategy == RequestReplayStrategy::Continuation && error.is_lost_response() {
                 lost_response = true;
@@ -351,7 +358,8 @@ impl OpenAiResponsesProvider {
         plan: &ProviderRequestPlan,
         connection_epoch: ConnectionEpoch,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, OpenAiError> {
+    ) -> Result<ProviderTurnResult, SendEncodedFailure> {
+        let emitted_any_delta = AtomicBool::new(false);
         let policy = self.config.retry_policy;
         run_pre_delta_turn(
             &policy,
@@ -359,9 +367,21 @@ impl OpenAiResponsesProvider {
             self.clock.as_ref(),
             self.retry_sleeper.as_ref(),
             event_tx,
-            |_attempt_num| self.send_encoded_attempt(encoded, plan, connection_epoch, event_tx),
+            |_attempt_num| {
+                self.send_encoded_attempt(
+                    encoded,
+                    plan,
+                    connection_epoch,
+                    event_tx,
+                    &emitted_any_delta,
+                )
+            },
         )
         .await
+        .map_err(|error| SendEncodedFailure {
+            error,
+            emitted_any_delta: emitted_any_delta.load(Ordering::Acquire),
+        })
     }
 
     async fn send_encoded_attempt(
@@ -370,6 +390,7 @@ impl OpenAiResponsesProvider {
         plan: &ProviderRequestPlan,
         connection_epoch: ConnectionEpoch,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        emitted_any_delta: &AtomicBool,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
         let http_req = match self.build_http_request(encoded, plan) {
             Ok(req) => req,
@@ -401,6 +422,7 @@ impl OpenAiResponsesProvider {
         }
 
         let body = ResponseBody::new(stream_resp);
+        let allow_continuation = self.config.store_responses != Some(false);
         let parse_ctx = ParseContext {
             connection_epoch,
             turn_id: plan.turn_id,
@@ -412,19 +434,28 @@ impl OpenAiResponsesProvider {
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
         let mut gate = EventGate::pre_delta(event_tx);
-        match parse_response(
+        let parsed = parse_response(
             body,
             &parse_ctx,
+            allow_continuation,
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
         )
-        .await
-        {
+        .await;
+        if gate.emitted_any_delta() {
+            emitted_any_delta.store(true, Ordering::Release);
+        }
+        match parsed {
             Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
             Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
         }
     }
+}
+
+struct SendEncodedFailure {
+    error: OpenAiError,
+    emitted_any_delta: bool,
 }
 
 #[async_trait]

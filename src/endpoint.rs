@@ -107,20 +107,33 @@ pub fn resolve_codex_compact_endpoint(base_url: &str) -> String {
     }
 }
 
+fn contains_encoded_path_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
+}
+
 /// Strict check that `url` targets the official `OpenAI` Codex backend origin and path boundary
 /// (`https://chatgpt.com/backend-api` or a sub-path underneath it).
 ///
-/// Rejects look-alike hostnames (`https://chatgpt.com.evil.example/backend-api`) and sibling
-/// paths (`https://chatgpt.com/backend-api-evil`).
+/// Rejects look-alike hostnames (`https://chatgpt.com.evil.example/backend-api`), sibling paths
+/// (`https://chatgpt.com/backend-api-evil`), path traversal segments (`..`), percent-encoded
+/// traversal sequences (`%2e`, `%2f`, `%5c`), backslashes (`\`), interior whitespace, and ASCII
+/// control characters (`< 0x20` or `0x7F`).
 pub fn is_official_codex_endpoint(url: &str) -> bool {
+    if url.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return false;
+    }
     let trimmed = url.trim();
+    if trimmed.bytes().any(|byte| byte <= 0x20 || byte == 0x7F) || trimmed.contains('\\') {
+        return false;
+    }
     let Some(without_scheme) = trimmed.strip_prefix("https://") else {
         return false;
     };
-    let (authority, path_and_more) = match without_scheme.find('/') {
-        Some(slash_idx) => (
-            without_scheme.get(..slash_idx).unwrap_or_default(),
-            without_scheme.get(slash_idx..).unwrap_or_default(),
+    let (authority, path_and_more) = match without_scheme.find(['/', '?', '#']) {
+        Some(idx) => (
+            without_scheme.get(..idx).unwrap_or_default(),
+            without_scheme.get(idx..).unwrap_or_default(),
         ),
         None => (without_scheme, ""),
     };
@@ -129,10 +142,11 @@ pub fn is_official_codex_endpoint(url: &str) -> bool {
     {
         return false;
     }
-    let path = path_and_more
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('/');
-    path == "/backend-api" || path.starts_with("/backend-api/")
+    let raw_path = path_and_more.split(['?', '#']).next().unwrap_or_default();
+    if contains_encoded_path_traversal(raw_path)
+        || raw_path.split('/').any(|segment| segment == "..")
+    {
+        return false;
+    }
+    raw_path == "/backend-api" || raw_path.starts_with("/backend-api/")
 }

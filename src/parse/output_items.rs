@@ -345,7 +345,9 @@ pub(super) async fn ingest_response_object(
     if let Some(usage) = response.get("usage").and_then(parse_token_usage) {
         acc.usage = Some(usage);
     }
-    acc.is_unstored = response.get("store").and_then(Value::as_bool) == Some(false);
+    if response.get("store").and_then(Value::as_bool) == Some(false) {
+        acc.is_unstored = true;
+    }
 
     if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
         let item_texts = if output_arr.iter().any(|item| reasoning_item(item).is_some()) {
