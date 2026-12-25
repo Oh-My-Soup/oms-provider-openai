@@ -124,7 +124,7 @@ impl StreamAccumulator {
         index_after(&self.items)
     }
 
-    pub(super) fn record_item_id(&mut self, item_id: Option<&str>, index: usize) {
+    fn record_item_id(&mut self, item_id: Option<&str>, index: usize) {
         if let Some(id) = normalize_item_id(item_id) {
             self.item_id_to_index.insert(id.to_owned(), index);
             self.identified_indices.insert(index);
@@ -196,6 +196,55 @@ impl StreamAccumulator {
         }
 
         self.next_free_index()
+    }
+
+    /// Text of the message that a text event with `piece` names. A new message starts empty.
+    ///
+    /// `None` when the event has no text and names no message, so that it starts none.
+    pub(super) fn message_text(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        piece: &str,
+    ) -> Result<Option<&mut String>, OpenAiError> {
+        if piece.is_empty() && output_index.is_none() && normalize_item_id(item_id).is_none() {
+            return Ok(None);
+        }
+
+        let index = self.resolve_stream_index(output_index, item_id, "message")?;
+        self.record_item_id(item_id, index);
+        let item = self
+            .items
+            .entry(index)
+            .or_insert_with(|| OutputItemState::Text {
+                text: String::new(),
+            });
+        Ok(match item {
+            OutputItemState::Text { text } => Some(text),
+            _ => None,
+        })
+    }
+
+    /// Text of the reasoning item that a reasoning event names. A new item starts empty.
+    pub(super) fn reasoning_text(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+    ) -> Result<Option<&mut String>, OpenAiError> {
+        let index = self.resolve_stream_index(output_index, item_id, "reasoning")?;
+        self.record_item_id(item_id, index);
+        let item = self
+            .items
+            .entry(index)
+            .or_insert_with(|| OutputItemState::Reasoning {
+                text: String::new(),
+                signature: None,
+                signed_item: None,
+            });
+        Ok(match item {
+            OutputItemState::Reasoning { text, .. } => Some(text),
+            _ => None,
+        })
     }
 
     /// Avoid overwriting or silently discarding an item when an explicit index is already
@@ -438,30 +487,44 @@ pub(super) async fn ingest_response_object(
             };
 
             let existed_before = acc.items.contains_key(&target_idx);
-            if let Some(stored_idx) = ingest_output_item(acc, target_idx, item, id_alloc, true)? {
-                claimed_indices.insert(stored_idx);
-                if let Some(item_json) = item_texts.get(idx) {
-                    acc.keep_signed_item(stored_idx, item_json);
-                }
+            let Some(stored_idx) = ingest_output_item(acc, target_idx, item, id_alloc, true)?
+            else {
+                continue;
+            };
 
-                if emit_text_deltas && (!existed_before || stored_idx != target_idx) {
-                    if let Some(OutputItemState::Text { text }) = acc.items.get(&stored_idx) {
-                        if !text.is_empty() {
-                            send_event(
-                                event_gate,
-                                ProviderEvent::TextDelta {
-                                    delta: text.clone(),
-                                },
-                            )
-                            .await?;
-                        }
-                    }
-                }
+            claimed_indices.insert(stored_idx);
+            if let Some(item_json) = item_texts.get(idx) {
+                acc.keep_signed_item(stored_idx, item_json);
+            }
+            if emit_text_deltas && (!existed_before || stored_idx != target_idx) {
+                send_message_text(acc, stored_idx, event_gate).await?;
             }
         }
     }
 
     Ok(())
+}
+
+/// Send the text of the item at `index` as one delta when it is a message with text.
+async fn send_message_text(
+    acc: &StreamAccumulator,
+    index: usize,
+    event_gate: &mut EventGate<'_>,
+) -> Result<(), OpenAiError> {
+    let Some(OutputItemState::Text { text }) = acc.items.get(&index) else {
+        return Ok(());
+    };
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    send_event(
+        event_gate,
+        ProviderEvent::TextDelta {
+            delta: text.clone(),
+        },
+    )
+    .await
 }
 
 pub(super) fn ingest_output_item(
