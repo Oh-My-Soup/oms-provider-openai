@@ -411,7 +411,9 @@ fn build_chat_replay_attachments(
 }
 
 /// Non-normal Chat Completions termination reasons that must never propose or execute tool calls.
-fn aborted_chat_finish_reason(raw_finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
+pub(super) fn aborted_chat_finish_reason(
+    raw_finish_reason: Option<&str>,
+) -> Option<ProviderFinishReason> {
     match raw_finish_reason? {
         "stop" | "tool_calls" | "function_call" | "length" | "max_tokens" | "content_filter"
         | "refusal" => None,

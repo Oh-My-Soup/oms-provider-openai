@@ -476,14 +476,14 @@ fn extract_responses_compaction_item(
             })
         }
         other if other.starts_with("compaction_") => {
-            let has_opaque_payload = item
-                .get("encrypted_content")
-                .or_else(|| item.get("opaque_payload"))
-                .or_else(|| item.get("data"))
-                .is_some_and(|val| match val {
-                    Value::String(text) => !text.is_empty(),
-                    Value::Object(map) => !map.is_empty(),
-                    _ => false,
+            let has_opaque_payload = ["encrypted_content", "opaque_payload", "data"]
+                .into_iter()
+                .any(|field| {
+                    item.get(field).is_some_and(|val| match val {
+                        Value::String(text) => !text.trim().is_empty(),
+                        Value::Object(map) => !map.is_empty(),
+                        _ => false,
+                    })
                 });
             if !has_opaque_payload {
                 return None;

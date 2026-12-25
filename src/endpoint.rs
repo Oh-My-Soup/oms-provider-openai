@@ -48,36 +48,63 @@ impl fmt::Display for OpenAiApiKind {
     }
 }
 
+/// Split `raw` into `(origin, path)` where `origin` is `scheme://authority` when `://` is
+/// present and `path` is the path component with trailing `/` stripped.
+///
+/// Suffix matching and stripping operate strictly on `path` so a hostname such as `codex`,
+/// `wham`, `responses`, or `v1` can never match a leading `/` across the `://` delimiter.
+fn split_origin_and_trimmed_path(raw: &str) -> (&str, &str) {
+    let trimmed = raw.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return ("", trimmed.trim_end_matches('/'));
+    };
+    let after_scheme = scheme_end.saturating_add(3);
+    let remainder = trimmed.get(after_scheme..).unwrap_or_default();
+    match remainder.find(['/', '?', '#']) {
+        Some(offset) if remainder.as_bytes().get(offset) == Some(&b'/') => {
+            let split_idx = after_scheme.saturating_add(offset);
+            (
+                trimmed.get(..split_idx).unwrap_or(trimmed),
+                trimmed
+                    .get(split_idx..)
+                    .unwrap_or_default()
+                    .trim_end_matches('/'),
+            )
+        }
+        _ => (trimmed, ""),
+    }
+}
+
 /// Resolve a base URL or full endpoint into the canonical `/v1/chat/completions` URL:
-/// - If `base_url` ends with `/v1/chat/completions` (or `/chat/completions`), use as-is.
-/// - If `base_url` ends with `/v1` (e.g. `https://llm.example.com/v1`), append `/chat/completions`.
+/// - If the path ends with `/v1/chat/completions` (or `/chat/completions`), use as-is.
+/// - If the path ends with `/v1` (e.g. `https://llm.example.com/v1`), append `/chat/completions`.
 /// - Otherwise append `/v1/chat/completions`.
 pub fn resolve_chat_completions_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return String::new();
     }
-    if trimmed.ends_with("/v1/chat/completions") || trimmed.ends_with("/chat/completions") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/chat/completions")
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if path.ends_with("/v1/chat/completions") || path.ends_with("/chat/completions") {
+        format!("{origin}{path}")
+    } else if path.ends_with("/v1") {
+        format!("{origin}{path}/chat/completions")
     } else {
-        format!("{trimmed}/v1/chat/completions")
+        format!("{origin}{path}/v1/chat/completions")
     }
 }
 
 /// Resolve a base URL or full endpoint into the canonical `/v1/responses` URL.
 pub fn resolve_responses_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return String::new();
     }
-    if trimmed.ends_with("/responses") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/responses")
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if path.ends_with("/responses") {
+        format!("{origin}{path}")
+    } else if path.ends_with("/v1") {
+        format!("{origin}{path}/responses")
     } else {
-        format!("{trimmed}/v1/responses")
+        format!("{origin}{path}/v1/responses")
     }
 }
 
@@ -93,21 +120,22 @@ pub fn resolve_responses_compact_endpoint(base_url: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let (path_part, query_part) = match trimmed.split_once('?') {
-        Some((path, query)) => (path.trim_end_matches('/'), Some(query)),
-        None => (trimmed.trim_end_matches('/'), None),
+    let (raw_base, query_part) = match trimmed.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (trimmed, None),
     };
-    if path_part.is_empty() {
+    if raw_base.trim().trim_end_matches('/').is_empty() {
         return String::new();
     }
-    let resolved_path = if path_part.ends_with("/responses/compact") {
-        path_part.to_owned()
-    } else if path_part.ends_with("/responses") {
-        format!("{path_part}/compact")
-    } else if path_part.ends_with("/v1") {
-        format!("{path_part}/responses/compact")
+    let (origin, path) = split_origin_and_trimmed_path(raw_base);
+    let resolved_path = if path.ends_with("/responses/compact") {
+        format!("{origin}{path}")
+    } else if path.ends_with("/responses") {
+        format!("{origin}{path}/compact")
+    } else if path.ends_with("/v1") {
+        format!("{origin}{path}/responses/compact")
     } else {
-        format!("{path_part}/v1/responses/compact")
+        format!("{origin}{path}/v1/responses/compact")
     };
     match query_part {
         Some(query) => format!("{resolved_path}?{query}"),
@@ -156,8 +184,8 @@ pub fn normalize_canonical_codex_usage_base_url(base_url: Option<&str>) -> Strin
     DEFAULT_CODEX_BASE_URL.to_owned()
 }
 
-fn strip_codex_endpoint_suffix(base: &str) -> &str {
-    let trimmed = base.trim().trim_end_matches('/');
+fn strip_codex_endpoint_suffix(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
     trimmed
         .strip_suffix("/codex/responses/compact")
         .or_else(|| trimmed.strip_suffix("/codex/responses"))
@@ -172,87 +200,87 @@ fn strip_codex_endpoint_suffix(base: &str) -> &str {
 /// Resolve a Codex account-API base URL into the `/wham/usage` endpoint URL.
 ///
 /// Empty inputs default to [`DEFAULT_CODEX_USAGE_ENDPOINT`]. Trailing Codex streaming paths
-/// (`/codex/responses`, `/codex`) and sibling `/wham/*` paths are stripped cleanly before
-/// appending `/wham/usage`.
+/// (`/codex/responses`, `/codex`) and sibling `/wham/*` paths are stripped cleanly from the URL
+/// path component before appending `/wham/usage`.
 pub fn resolve_codex_usage_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return DEFAULT_CODEX_USAGE_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/wham/usage") {
-        return trimmed.to_owned();
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if path.ends_with("/wham/usage") {
+        return format!("{origin}{path}");
     }
-    let root = strip_codex_endpoint_suffix(trimmed);
-    format!("{root}/wham/usage")
+    let root = strip_codex_endpoint_suffix(path);
+    format!("{origin}{root}/wham/usage")
 }
 
 /// Resolve a Codex account-API base URL into the `/wham/rate-limit-reset-credits` listing URL.
 pub fn resolve_codex_reset_credits_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return DEFAULT_CODEX_RESET_CREDITS_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/wham/rate-limit-reset-credits") {
-        return trimmed.to_owned();
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if path.ends_with("/wham/rate-limit-reset-credits") {
+        return format!("{origin}{path}");
     }
-    let root = strip_codex_endpoint_suffix(trimmed);
-    format!("{root}/wham/rate-limit-reset-credits")
+    let root = strip_codex_endpoint_suffix(path);
+    format!("{origin}{root}/wham/rate-limit-reset-credits")
 }
 
 /// Resolve a Codex account-API base URL into the `/wham/rate-limit-reset-credits/consume` URL.
 pub fn resolve_codex_reset_credits_consume_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return DEFAULT_CODEX_RESET_CREDITS_CONSUME_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/wham/rate-limit-reset-credits/consume") {
-        return trimmed.to_owned();
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if path.ends_with("/wham/rate-limit-reset-credits/consume") {
+        return format!("{origin}{path}");
     }
-    let root = strip_codex_endpoint_suffix(trimmed);
-    format!("{root}/wham/rate-limit-reset-credits/consume")
+    let root = strip_codex_endpoint_suffix(path);
+    format!("{origin}{root}/wham/rate-limit-reset-credits/consume")
 }
 
 /// Resolve a base URL or full endpoint into the canonical `OpenAI` Codex `/codex/responses` URL:
 /// - Empty/whitespace resolves to [`DEFAULT_CODEX_RESPONSES_ENDPOINT`].
-/// - If `base_url` ends with `/codex/responses/compact`, strip `/compact`.
-/// - If `base_url` ends with `/codex/responses`, use as-is.
-/// - If `base_url` ends with `/codex`, append `/responses`.
+/// - If the path ends with `/codex/responses/compact`, strip `/compact`.
+/// - If the path ends with `/codex/responses`, use as-is.
+/// - If the path ends with `/codex`, append `/responses`.
 /// - Otherwise append `/codex/responses`.
 pub fn resolve_codex_responses_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned();
     }
-    if let Some(responses) = trimmed.strip_suffix("/codex/responses/compact") {
-        format!("{responses}/codex/responses")
-    } else if trimmed.ends_with("/codex/responses") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/codex") {
-        format!("{trimmed}/responses")
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if let Some(root) = path.strip_suffix("/codex/responses/compact") {
+        format!("{origin}{root}/codex/responses")
+    } else if path.ends_with("/codex/responses") {
+        format!("{origin}{path}")
+    } else if path.ends_with("/codex") {
+        format!("{origin}{path}/responses")
     } else {
-        format!("{trimmed}/codex/responses")
+        format!("{origin}{path}/codex/responses")
     }
 }
 
 /// Resolve a base URL or Codex Responses endpoint into the canonical `/responses/compact` URL:
 /// - Empty/whitespace resolves to [`DEFAULT_CODEX_COMPACT_ENDPOINT`].
-/// - If `base_url` ends with `/responses/compact`, use as-is.
-/// - If `base_url` ends with `/responses`, append `/compact`.
-/// - If `base_url` ends with `/codex`, append `/responses/compact`.
+/// - If the path ends with `/responses/compact`, use as-is.
+/// - If the path ends with `/responses`, append `/compact`.
+/// - If the path ends with `/codex`, append `/responses/compact`.
 /// - Otherwise append `/codex/responses/compact`.
 pub fn resolve_codex_compact_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if base_url.trim().trim_end_matches('/').is_empty() {
         return DEFAULT_CODEX_COMPACT_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/responses/compact") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/responses") {
-        format!("{trimmed}/compact")
-    } else if trimmed.ends_with("/codex") {
-        format!("{trimmed}/responses/compact")
+    let (origin, path) = split_origin_and_trimmed_path(base_url);
+    if path.ends_with("/responses/compact") {
+        format!("{origin}{path}")
+    } else if path.ends_with("/responses") {
+        format!("{origin}{path}/compact")
+    } else if path.ends_with("/codex") {
+        format!("{origin}{path}/responses/compact")
     } else {
-        format!("{trimmed}/codex/responses/compact")
+        format!("{origin}{path}/codex/responses/compact")
     }
 }
 

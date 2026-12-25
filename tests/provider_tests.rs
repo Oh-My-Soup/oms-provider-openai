@@ -1,5 +1,5 @@
 //! Comprehensive unit and fixture tests for `oms-provider-openai`
-//! (RFC-0001 v5 §§4.4 Slot 1, 7 Phase 1D, R9–R11, R19, B4, B5, Scenarios 2 & 12).
+//! (RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5, Scenarios 2 & 12).
 
 #![forbid(unsafe_code)]
 

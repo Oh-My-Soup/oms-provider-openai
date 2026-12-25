@@ -1,5 +1,6 @@
 //! [`CodexResponsesProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1) over
-//! [`oms_sdk::HttpCredentialBroker`] for the `OpenAI` Codex `ChatGPT` `OAuth` backend (`[P0-05]`).
+//! [`oms_sdk::HttpCredentialBroker`] for the `OpenAI` Codex `ChatGPT` `OAuth` backend
+//! (RFC-0001 §4.3, §4.4 Slot 1, R19).
 
 use std::{
     collections::BTreeMap,

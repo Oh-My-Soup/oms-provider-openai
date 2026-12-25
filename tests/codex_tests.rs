@@ -1,4 +1,4 @@
-//! Comprehensive tests for `[P0-05]` `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend:
+//! Comprehensive tests for the `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend:
 //! endpoint resolution, identity/security validation (`R19`), request transformation, attestation
 //! headers, remote compaction (`/responses/compact`), real local mock HTTP server streaming with
 //! [`oms_security_runtime::ScopedHttpCredentialBroker`], and optional `oms-auth` integration.
@@ -31,8 +31,11 @@ use oms_provider_openai::{
     codex_routing_hint, encode_codex_compaction_request,
     encode_codex_responses_request_with_options, is_official_codex_endpoint,
     normalize_codex_reasoning_effort, normalize_openai_prompt_cache_key,
-    parse_codex_compaction_response, resolve_codex_compact_endpoint,
-    resolve_codex_responses_endpoint, sanitize_codex_call_id,
+    parse_codex_compaction_response, resolve_chat_completions_endpoint,
+    resolve_codex_compact_endpoint, resolve_codex_reset_credits_consume_endpoint,
+    resolve_codex_reset_credits_endpoint, resolve_codex_responses_endpoint,
+    resolve_codex_usage_endpoint, resolve_responses_compact_endpoint, resolve_responses_endpoint,
+    sanitize_codex_call_id,
 };
 use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker};
 use serde_json::{Value, json};
@@ -1128,7 +1131,7 @@ async fn codex_integrates_with_oms_auth_brokered_oauth_handle_without_exposing_r
 }
 
 // ============================================================================
-// Wave 1A Verifier Remediation Regression Tests
+// Endpoint Boundary, Continuation, Header Validation, and Broker Registration Regression Tests
 // ============================================================================
 
 #[test]
@@ -1658,4 +1661,244 @@ fn codex_compaction_parser_rejects_empty_compaction_summary_and_skips_malformed_
         }
     );
     assert_eq!(parsed.replacement_history.len(), 1);
+}
+
+#[test]
+fn endpoint_resolvers_match_suffixes_strictly_on_path_and_never_rewrite_authority() {
+    // Hosts whose names match endpoint suffixes (`codex`, `wham`, `responses`, `v1`, `chat`)
+    // must never have their authority stripped or matched across the `://` delimiter.
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex"),
+        "https://codex/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("http://codex"),
+        "http://codex/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex/"),
+        "https://codex/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex/responses"),
+        "https://codex/responses/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex/responses/compact"),
+        "https://codex/responses/compact/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://codex"),
+        "https://codex/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://codex/responses"),
+        "https://codex/responses/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://codex"),
+        "https://codex/wham/rate-limit-reset-credits/consume"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://codex/responses/compact"),
+        "https://codex/responses/compact/wham/rate-limit-reset-credits/consume"
+    );
+
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://codex"),
+        "https://codex/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://codex/responses"),
+        "https://codex/responses/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://codex/responses/compact"),
+        "https://codex/responses/compact/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://codex"),
+        "https://codex/codex/responses/compact"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://responses"),
+        "https://responses/codex/responses/compact"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://responses/compact"),
+        "https://responses/compact/codex/responses/compact"
+    );
+
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://wham"),
+        "https://wham/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://wham/usage"),
+        "https://wham/usage/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://wham"),
+        "https://wham/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://wham/rate-limit-reset-credits"),
+        "https://wham/rate-limit-reset-credits/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://wham"),
+        "https://wham/wham/rate-limit-reset-credits/consume"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint(
+            "https://wham/rate-limit-reset-credits/consume"
+        ),
+        "https://wham/rate-limit-reset-credits/consume/wham/rate-limit-reset-credits/consume"
+    );
+
+    // Non-Codex OpenAI resolvers also match suffixes strictly against the path component.
+    assert_eq!(
+        resolve_responses_endpoint("https://responses"),
+        "https://responses/v1/responses"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://v1"),
+        "https://v1/v1/responses"
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://responses"),
+        "https://responses/v1/responses/compact"
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://responses/compact"),
+        "https://responses/compact/v1/responses/compact"
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://v1?api-version=2025-04-01"),
+        "https://v1/v1/responses/compact?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint("https://v1"),
+        "https://v1/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint("https://chat/completions"),
+        "https://chat/completions/v1/chat/completions"
+    );
+}
+
+#[cfg(feature = "oms-auth")]
+#[test]
+fn codex_broker_registration_specs_preserve_input_origin_for_suffix_named_hosts() {
+    use oms_provider_openai::{
+        codex_broker_registration_spec, codex_quota_broker_registration_spec,
+    };
+    use oms_security_runtime::path_matches_prefixes;
+
+    for (input, expected_origin, expected_quota_prefixes, expected_turn_prefixes) in [
+        (
+            "https://codex",
+            "https://codex",
+            vec![
+                "/wham/usage",
+                "/wham/rate-limit-reset-credits",
+                "/wham/rate-limit-reset-credits/consume",
+            ],
+            vec!["/codex/responses", "/codex/responses/compact"],
+        ),
+        (
+            "http://codex",
+            "http://codex",
+            vec![
+                "/wham/usage",
+                "/wham/rate-limit-reset-credits",
+                "/wham/rate-limit-reset-credits/consume",
+            ],
+            vec!["/codex/responses", "/codex/responses/compact"],
+        ),
+        (
+            "https://codex/responses",
+            "https://codex",
+            vec![
+                "/responses/wham/usage",
+                "/responses/wham/rate-limit-reset-credits",
+                "/responses/wham/rate-limit-reset-credits/consume",
+            ],
+            vec![
+                "/responses/codex/responses",
+                "/responses/codex/responses/compact",
+            ],
+        ),
+        (
+            "https://codex/responses/compact",
+            "https://codex",
+            vec![
+                "/responses/compact/wham/usage",
+                "/responses/compact/wham/rate-limit-reset-credits",
+                "/responses/compact/wham/rate-limit-reset-credits/consume",
+            ],
+            vec![
+                "/responses/compact/codex/responses",
+                "/responses/compact/codex/responses/compact",
+            ],
+        ),
+        (
+            "https://wham",
+            "https://wham",
+            vec![
+                "/wham/usage",
+                "/wham/rate-limit-reset-credits",
+                "/wham/rate-limit-reset-credits/consume",
+            ],
+            vec!["/codex/responses", "/codex/responses/compact"],
+        ),
+        (
+            "https://responses",
+            "https://responses",
+            vec![
+                "/wham/usage",
+                "/wham/rate-limit-reset-credits",
+                "/wham/rate-limit-reset-credits/consume",
+            ],
+            vec!["/codex/responses", "/codex/responses/compact"],
+        ),
+    ] {
+        let quota_spec = codex_quota_broker_registration_spec(input).unwrap();
+        assert_eq!(
+            quota_spec.allowed_origins,
+            vec![expected_origin],
+            "quota spec must preserve input origin for `{input}`"
+        );
+        assert_eq!(
+            quota_spec.allowed_path_prefixes, expected_quota_prefixes,
+            "unexpected quota path prefixes for `{input}`"
+        );
+        assert!(!path_matches_prefixes(
+            "/",
+            &quota_spec.allowed_path_prefixes
+        ));
+        assert!(!path_matches_prefixes(
+            "/other",
+            &quota_spec.allowed_path_prefixes
+        ));
+
+        let turn_spec = codex_broker_registration_spec(input).unwrap();
+        assert_eq!(
+            turn_spec.allowed_origins,
+            vec![expected_origin],
+            "turn spec must preserve input origin for `{input}`"
+        );
+        assert_eq!(
+            turn_spec.allowed_path_prefixes, expected_turn_prefixes,
+            "unexpected turn path prefixes for `{input}`"
+        );
+        assert!(!path_matches_prefixes(
+            "/",
+            &turn_spec.allowed_path_prefixes
+        ));
+        assert!(!path_matches_prefixes(
+            "/other",
+            &turn_spec.allowed_path_prefixes
+        ));
+    }
 }

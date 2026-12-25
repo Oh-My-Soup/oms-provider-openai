@@ -38,10 +38,11 @@ use oms_provider_openai::{
     encode_codex_responses_request_with_options, encode_responses_compaction_request,
     encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
     normalize_canonical_codex_usage_base_url, normalize_openai_prompt_cache_key,
-    parse_chat_completions_stream, parse_chat_completions_stream_with_guard,
-    parse_codex_reset_credits_json, parse_codex_usage_json, parse_openai_cache_retention,
-    parse_openai_duration_ms, parse_openai_service_tier, parse_rate_limit_headers,
-    parse_responses_body, parse_responses_compaction_response, parse_responses_stream,
+    parse_chat_completions_body_with_guard, parse_chat_completions_stream,
+    parse_chat_completions_stream_with_guard, parse_codex_reset_credits_json,
+    parse_codex_usage_json, parse_openai_cache_retention, parse_openai_duration_ms,
+    parse_openai_service_tier, parse_rate_limit_headers, parse_responses_body,
+    parse_responses_body_with_guard, parse_responses_compaction_response, parse_responses_stream,
     parse_responses_stream_with_guard, pick_soonest_expiring_credit,
     resolve_codex_reset_credits_consume_endpoint, resolve_codex_reset_credits_endpoint,
     resolve_codex_usage_endpoint, resolve_responses_compact_endpoint,
@@ -1998,7 +1999,7 @@ async fn codex_quota_fetcher_integrates_with_oms_auth_brokered_handle_without_ex
 }
 
 // ============================================================================
-// Verifier Remediation Regression Tests
+// Compaction Replay, Reasoning Fallback, Quota Bounds, and Stream Isolation Regression Tests
 // ============================================================================
 
 #[test]
@@ -3319,4 +3320,708 @@ async fn chat_completions_refusal_and_content_filter_isolate_held_back_think_spl
                 .any(|ev| matches!(ev, ProviderEvent::RefusalDiagnostic { .. }))
         );
     }
+}
+
+#[tokio::test]
+async fn responses_refusal_content_filter_and_cancelled_isolate_held_back_healer_and_one_shot_output()
+ {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-resp-isolation").unwrap(),
+        SecretHandleId::new("handle-resp-isolation").unwrap(),
+    );
+    let ctx = sample_parse_ctx(&cfg);
+    let id_alloc = LogicalCallIdAllocator::default();
+
+    // 1. Streaming held-back `<thi` tag prefix must NOT flush as a visible TextDelta when the
+    // terminal response object echoes the message under `content_filter`, `cancelled` (with or
+    // without an explicit `"status": "cancelled"` field), or `completed` with a `refusal` part.
+    let delta_holdback = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hold\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_hold\",\"delta\":\"<thi\"}\n\n",
+    );
+    let echoed_message = json!({
+        "type": "message",
+        "id": "msg_hold",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "<thi" }]
+    });
+    let echoed_refusal_message = json!({
+        "type": "message",
+        "id": "msg_hold",
+        "role": "assistant",
+        "content": [
+            { "type": "output_text", "text": "<thi" },
+            { "type": "refusal", "refusal": "Policy refused response." }
+        ]
+    });
+
+    let cases: [(&str, String, ProviderFinishReason); 5] = [
+        (
+            "content_filter",
+            format!(
+                "{delta_holdback}event: response.incomplete\ndata: {}\n\n",
+                json!({
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_hold",
+                        "status": "incomplete",
+                        "incomplete_details": { "reason": "content_filter" },
+                        "output": [echoed_message]
+                    }
+                })
+            ),
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            "cancelled_with_status",
+            format!(
+                "{delta_holdback}event: response.cancelled\ndata: {}\n\n",
+                json!({
+                    "type": "response.cancelled",
+                    "response": {
+                        "id": "resp_hold",
+                        "status": "cancelled",
+                        "output": [echoed_message]
+                    }
+                })
+            ),
+            ProviderFinishReason::Cancelled,
+        ),
+        (
+            "cancelled_without_status",
+            format!(
+                "{delta_holdback}event: response.cancelled\ndata: {}\n\n",
+                json!({
+                    "type": "response.cancelled",
+                    "response": {
+                        "id": "resp_hold",
+                        "output": [echoed_message]
+                    }
+                })
+            ),
+            ProviderFinishReason::Cancelled,
+        ),
+        (
+            "completed_with_refusal_part",
+            format!(
+                "{delta_holdback}event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_hold",
+                        "status": "completed",
+                        "output": [echoed_refusal_message]
+                    }
+                })
+            ),
+            ProviderFinishReason::Refusal,
+        ),
+        (
+            "output_item_done_with_refusal_part",
+            format!(
+                "{delta_holdback}event: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": echoed_refusal_message
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_hold",
+                        "status": "completed",
+                        "output": [echoed_refusal_message]
+                    }
+                })
+            ),
+            ProviderFinishReason::Refusal,
+        ),
+    ];
+
+    for (label, raw_sse, expected_reason) in cases {
+        let (tx, rx) = mpsc::channel(32);
+        let result = parse_responses_stream_with_guard(
+            raw_sse.as_bytes(),
+            &ctx,
+            &id_alloc,
+            &tx,
+            StreamGuardConfig::default(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("case `{label}` must isolate/cancel cleanly: {err:?}"));
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason, "case `{label}`");
+        assert_eq!(result.assistant_content, Vec::new(), "case `{label}`");
+        assert_eq!(result.tool_calls, Vec::new(), "case `{label}`");
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. } | ProviderEvent::ReasoningDelta { .. }
+            )),
+            "case `{label}` must not leak held-back markup as deltas: {events:?}"
+        );
+    }
+
+    // Cancelled turn with already-streamed prefix + held-back `<thi` retains only the streamed
+    // prefix without flushing `<thi`.
+    let partial_cancelled_sse = format!(
+        "event: response.created\ndata: {}\n\n\
+event: response.output_text.delta\ndata: {}\n\n\
+event: response.output_text.delta\ndata: {}\n\n\
+event: response.cancelled\ndata: {}\n\n",
+        json!({ "type": "response.created", "response": { "id": "resp_part_cancel", "status": "in_progress" } }),
+        json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_pc", "delta": "Safe prefix " }),
+        json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_pc", "delta": "<thi" }),
+        json!({
+            "type": "response.cancelled",
+            "response": {
+                "id": "resp_part_cancel",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_pc",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Safe prefix <thi" }]
+                }]
+            }
+        })
+    );
+    let (tx_pc, rx_pc) = mpsc::channel(32);
+    let res_pc = parse_responses_stream_with_guard(
+        partial_cancelled_sse.as_bytes(),
+        &ctx,
+        &id_alloc,
+        &tx_pc,
+        StreamGuardConfig::default(),
+    )
+    .await
+    .unwrap();
+    drop(tx_pc);
+    let ev_pc = drain_events(rx_pc).await;
+    assert_eq!(res_pc.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(
+        res_pc.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Safe prefix ".to_owned(),
+        }]
+    );
+    assert!(
+        !ev_pc
+            .iter()
+            .any(|ev| matches!(ev, ProviderEvent::TextDelta { delta } if delta.contains("<thi"))),
+        "cancelled turn must not flush held-back `<thi` prefix: {ev_pc:?}"
+    );
+
+    // 2. Held-back `</thi` closing-tag prefix inside `<think>` that trips `ThinkingLoopDetector`
+    // on a normal `response.completed` must NOT abort `content_filter`, `cancelled`, or `refusal`
+    // Responses turns when `response.output` echoes the message.
+    let unit = "Rechecking the exact same reasoning step </thi";
+    let prefix_before_holdback = format!(
+        "<think>{}{}Rechecking the exact same reasoning step ",
+        unit.repeat(2),
+        unit
+    );
+    let full_loop_text = format!("{prefix_before_holdback}</thi");
+    let guard_cfg = StreamGuardConfig::default().with_thinking_loop(Some(
+        ThinkingLoopConfig::new().with_exact_check_stride_bytes(1),
+    ));
+    let build_loop_stream = |terminal_event: &str, response_obj: Value| {
+        format!(
+            "event: response.created\ndata: {}\n\n\
+event: response.output_text.delta\ndata: {}\n\n\
+event: response.output_text.delta\ndata: {}\n\n\
+event: {terminal_event}\ndata: {}\n\n",
+            json!({ "type": "response.created", "response": { "id": "resp_loop_hold", "status": "in_progress" } }),
+            json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_lh", "delta": prefix_before_holdback }),
+            json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_lh", "delta": "</thi" }),
+            json!({ "type": terminal_event, "response": response_obj }),
+        )
+    };
+    let echoed_loop_msg = json!({
+        "type": "message",
+        "id": "msg_lh",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": full_loop_text }]
+    });
+
+    // Control: normal completion flushes `</thi` and trips `ThinkingLoopDetected`.
+    let control_sse = build_loop_stream(
+        "response.completed",
+        json!({
+            "id": "resp_loop_hold",
+            "status": "completed",
+            "output": [echoed_loop_msg]
+        }),
+    );
+    let (tx_ctrl, _rx_ctrl) = mpsc::channel(32);
+    let ctrl_err = parse_responses_stream_with_guard(
+        control_sse.as_bytes(),
+        &ctx,
+        &id_alloc,
+        &tx_ctrl,
+        guard_cfg,
+    )
+    .await
+    .expect_err("normal completion must trip ThinkingLoopDetected on flushed tail");
+    assert!(ctrl_err.is_thinking_loop_detected());
+
+    for (label, terminal_event, response_obj, expected_reason) in [
+        (
+            "content_filter_loop",
+            "response.incomplete",
+            json!({
+                "id": "resp_loop_hold",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "content_filter" },
+                "output": [echoed_loop_msg]
+            }),
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            "cancelled_loop",
+            "response.cancelled",
+            json!({
+                "id": "resp_loop_hold",
+                "output": [echoed_loop_msg]
+            }),
+            ProviderFinishReason::Cancelled,
+        ),
+        (
+            "refusal_second_item_loop",
+            "response.completed",
+            json!({
+                "id": "resp_loop_hold",
+                "status": "completed",
+                "output": [
+                    echoed_loop_msg,
+                    {
+                        "type": "message",
+                        "id": "msg_ref_2",
+                        "role": "assistant",
+                        "content": [{ "type": "refusal", "refusal": "Policy refused turn." }]
+                    }
+                ]
+            }),
+            ProviderFinishReason::Refusal,
+        ),
+    ] {
+        let sse = build_loop_stream(terminal_event, response_obj);
+        let (tx, rx) = mpsc::channel(32);
+        let result =
+            parse_responses_stream_with_guard(sse.as_bytes(), &ctx, &id_alloc, &tx, guard_cfg)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("case `{label}` must not abort with ThinkingLoopDetected: {err:?}")
+                });
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason, "case `{label}`");
+        assert!(
+            !events.iter().any(
+                |ev| matches!(ev, ProviderEvent::ReasoningDelta { delta } if delta == "</thi")
+            ),
+            "case `{label}` must not flush held-back `</thi` tail as ReasoningDelta"
+        );
+    }
+
+    // 3. Non-streaming JSON responses with `content_filter`, `cancelled`, or `refusal` (even in a
+    // trailing output item) must NOT run `heal_one_shot_text`, trip `ThinkingLoopDetected`, or
+    // emit `TextDelta`/`ReasoningDelta`.
+    let one_shot_loop_body = format!("{full_loop_text}</think>Leaked visible text");
+    for (label, body, expected_reason) in [
+        (
+            "json_content_filter_status",
+            json!({
+                "id": "resp_json_cf",
+                "status": "content_filter",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": one_shot_loop_body }]
+                }]
+            }),
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            "json_content_filter_reason",
+            json!({
+                "id": "resp_json_cf_reason",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "content_filter" },
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": one_shot_loop_body }]
+                }]
+            }),
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            "json_cancelled",
+            json!({
+                "id": "resp_json_cancel",
+                "status": "cancelled",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": one_shot_loop_body }]
+                }]
+            }),
+            ProviderFinishReason::Cancelled,
+        ),
+        (
+            "json_refusal_trailing_item",
+            json!({
+                "id": "resp_json_ref",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": one_shot_loop_body }]
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_2",
+                        "role": "assistant",
+                        "content": [{ "type": "refusal", "refusal": "Policy blocked output." }]
+                    }
+                ]
+            }),
+            ProviderFinishReason::Refusal,
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        let result = parse_responses_body_with_guard(&bytes, &ctx, &id_alloc, &tx, guard_cfg)
+            .await
+            .unwrap_or_else(|err| panic!("case `{label}` must isolate cleanly: {err:?}"));
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason, "case `{label}`");
+        assert_eq!(result.assistant_content, Vec::new(), "case `{label}`");
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. } | ProviderEvent::ReasoningDelta { .. }
+            )),
+            "case `{label}` must not emit TextDelta or ReasoningDelta: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_completions_same_frame_and_body_refusal_filter_and_cancelled_suppress_deltas_and_loop_checks()
+ {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-chat-same-frame").unwrap(),
+        SecretHandleId::new("handle-chat-same-frame").unwrap(),
+    );
+    let ctx = sample_parse_ctx(&cfg);
+    let id_alloc = LogicalCallIdAllocator::default();
+    let guard_cfg = StreamGuardConfig::default().with_thinking_loop(Some(
+        ThinkingLoopConfig::new().with_exact_check_stride_bytes(1),
+    ));
+    let loop_reasoning = "Rechecking the exact same reasoning step ".repeat(6);
+    let loop_content = format!("<think>{loop_reasoning}</think>Leaked assistant text");
+
+    // 1. Same-frame SSE payloads where `finish_reason` is `content_filter`/`refusal`/`cancelled`
+    // OR `delta.refusal` / a structured `refusal` part appears alongside `content`/`reasoning`.
+    for (label, delta, finish_reason, expected_reason) in [
+        (
+            "sse_content_filter_with_content_and_reasoning",
+            json!({
+                "role": "assistant",
+                "reasoning_content": loop_reasoning,
+                "content": loop_content
+            }),
+            "content_filter",
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            "sse_refusal_finish_reason_with_content",
+            json!({
+                "role": "assistant",
+                "content": loop_content
+            }),
+            "refusal",
+            ProviderFinishReason::Refusal,
+        ),
+        (
+            "sse_delta_refusal_alongside_content",
+            json!({
+                "role": "assistant",
+                "refusal": "Policy blocked request.",
+                "reasoning_content": loop_reasoning,
+                "content": loop_content
+            }),
+            "stop",
+            ProviderFinishReason::Refusal,
+        ),
+        (
+            "sse_structured_refusal_after_text_part",
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": loop_content },
+                    { "type": "refusal", "refusal": "Structured policy block." }
+                ]
+            }),
+            "stop",
+            ProviderFinishReason::Refusal,
+        ),
+        (
+            "sse_cancelled_same_frame",
+            json!({
+                "role": "assistant",
+                "reasoning_content": loop_reasoning,
+                "content": loop_content
+            }),
+            "cancelled",
+            ProviderFinishReason::Cancelled,
+        ),
+    ] {
+        let sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "chat_same_frame",
+                "choices": [{
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason
+                }]
+            })
+        );
+        let cb_seen = Arc::new(Mutex::new(String::new()));
+        let cb_clone = Arc::clone(&cb_seen);
+        let cb: oms_provider_openai::ThinkingCallback = Arc::new(move |chunk: &str| {
+            cb_clone.lock().unwrap().push_str(chunk);
+        });
+        let (tx, rx) = mpsc::channel(32);
+        let result = parse_chat_completions_stream_with_guard(
+            sse.as_bytes(),
+            &ctx,
+            &id_alloc,
+            &tx,
+            Some(&cb),
+            guard_cfg,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("case `{label}` must isolate cleanly: {err:?}"));
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason, "case `{label}`");
+        assert_eq!(result.assistant_content, Vec::new(), "case `{label}`");
+        assert_eq!(cb_seen.lock().unwrap().as_str(), "", "case `{label}`");
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            )),
+            "case `{label}` must suppress all content/reasoning/tool deltas: {events:?}"
+        );
+    }
+
+    // 2. Non-streaming JSON Chat Completions bodies with the same conditions.
+    for (label, message, finish_reason, expected_reason) in [
+        (
+            "body_content_filter",
+            json!({
+                "role": "assistant",
+                "reasoning_content": loop_reasoning,
+                "content": loop_content
+            }),
+            "content_filter",
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            "body_refusal_alongside_content",
+            json!({
+                "role": "assistant",
+                "refusal": "Policy refused body.",
+                "reasoning_content": loop_reasoning,
+                "content": loop_content
+            }),
+            "stop",
+            ProviderFinishReason::Refusal,
+        ),
+        (
+            "body_structured_refusal_after_text",
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": loop_content },
+                    { "type": "refusal", "refusal": "Structured refusal in body." }
+                ]
+            }),
+            "stop",
+            ProviderFinishReason::Refusal,
+        ),
+        (
+            "body_cancelled",
+            json!({
+                "role": "assistant",
+                "reasoning_content": loop_reasoning,
+                "content": loop_content
+            }),
+            "cancelled",
+            ProviderFinishReason::Cancelled,
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "id": "chat_body_isolated",
+            "choices": [{
+                "index": 0,
+                "message": message,
+                "finish_reason": finish_reason
+            }]
+        }))
+        .unwrap();
+        let cb_seen = Arc::new(Mutex::new(String::new()));
+        let cb_clone = Arc::clone(&cb_seen);
+        let cb: oms_provider_openai::ThinkingCallback = Arc::new(move |chunk: &str| {
+            cb_clone.lock().unwrap().push_str(chunk);
+        });
+        let (tx, rx) = mpsc::channel(32);
+        let result = parse_chat_completions_body_with_guard(
+            &body,
+            &ctx,
+            &id_alloc,
+            &tx,
+            Some(&cb),
+            guard_cfg,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("case `{label}` must isolate cleanly: {err:?}"));
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason, "case `{label}`");
+        assert_eq!(result.assistant_content, Vec::new(), "case `{label}`");
+        assert_eq!(cb_seen.lock().unwrap().as_str(), "", "case `{label}`");
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            )),
+            "case `{label}` must suppress all content/reasoning/tool deltas: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn responses_compaction_opaque_items_reject_whitespace_payloads_and_avoid_field_shadowing() {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-opaque-compact").unwrap(),
+        SecretHandleId::new("handle-opaque-compact").unwrap(),
+    );
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+    let encoded = encode_responses_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &ResponsesCompactionOptions::new(),
+    )
+    .unwrap();
+
+    // Whitespace-only strings and empty objects across opaque payload fields must fail closed.
+    for invalid_payload in [
+        br#"{"id":"cmp_op_0","output":[{"type":"compaction_v2","encrypted_content":"   "}]}"#.as_slice(),
+        br#"{"id":"cmp_op_1","output":[{"type":"compaction_v2","opaque_payload":" \t\n "}]}"#.as_slice(),
+        br#"{"id":"cmp_op_2","output":[{"type":"compaction_v2","data":"   "}]}"#.as_slice(),
+        br#"{"id":"cmp_op_3","output":[{"type":"compaction_v2","data":{}}]}"#.as_slice(),
+        br#"{"id":"cmp_op_4","output":[{"type":"compaction_v2","encrypted_content":null,"opaque_payload":"  ","data":{}}]}"#.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                parse_responses_compaction_response(
+                    invalid_payload,
+                    TurnId::new(1),
+                    &encoded,
+                    None,
+                ),
+                Err(OpenAiError::MalformedResponse(_))
+            ),
+            "whitespace/empty opaque compaction item must fail closed"
+        );
+    }
+
+    // Empty, null, whitespace, or empty-object `encrypted_content` / `opaque_payload` must NOT
+    // shadow a valid later payload field (`opaque_payload` or `data`).
+    let null_shadow_opaque = r#"{"type":"compaction_v2","id":"op_1","encrypted_content":null,"opaque_payload":"opaque_blob_1"}"#;
+    let body_1 = format!(r#"{{"id":"resp_op_1","output":[{null_shadow_opaque}]}}"#);
+    let parsed_1 =
+        parse_responses_compaction_response(body_1.as_bytes(), TurnId::new(1), &encoded, None)
+            .unwrap();
+    assert_eq!(
+        parsed_1.compaction_item,
+        ResponsesCompactionItem::Opaque {
+            item_type: "compaction_v2".to_owned(),
+            id: Some("op_1".to_owned()),
+            raw_json: null_shadow_opaque.to_owned(),
+        }
+    );
+
+    let empty_shadow_data_obj = r#"{"type":"compaction_future","id":"op_2","encrypted_content":"","opaque_payload":"   ","data":{"version":2,"blob":"abc"}}"#;
+    let body_2 = format!(r#"{{"id":"resp_op_2","output":[{empty_shadow_data_obj}]}}"#);
+    let parsed_2 =
+        parse_responses_compaction_response(body_2.as_bytes(), TurnId::new(1), &encoded, None)
+            .unwrap();
+    assert_eq!(
+        parsed_2.compaction_item,
+        ResponsesCompactionItem::Opaque {
+            item_type: "compaction_future".to_owned(),
+            id: Some("op_2".to_owned()),
+            raw_json: empty_shadow_data_obj.to_owned(),
+        }
+    );
+
+    let empty_obj_shadow_data_str = r#"{"type":"compaction_v3","id":"op_3","encrypted_content":{},"data":"valid_data_payload"}"#;
+    let body_3 = format!(r#"{{"id":"resp_op_3","output":[{empty_obj_shadow_data_str}]}}"#);
+    let parsed_3 =
+        parse_responses_compaction_response(body_3.as_bytes(), TurnId::new(1), &encoded, None)
+            .unwrap();
+    assert_eq!(
+        parsed_3.compaction_item,
+        ResponsesCompactionItem::Opaque {
+            item_type: "compaction_v3".to_owned(),
+            id: Some("op_3".to_owned()),
+            raw_json: empty_obj_shadow_data_str.to_owned(),
+        }
+    );
+
+    // Malformed whitespace-only `compaction_*` item alongside a valid `compaction` item is
+    // stripped from `replacement_history` rather than forwarded.
+    let mixed = br#"{"id":"resp_op_mix","output":[{"type":"compaction_v2","encrypted_content":"   "},{"type":"compaction","id":"cmp_good","encrypted_content":"enc_real"}]}"#;
+    let parsed_mixed =
+        parse_responses_compaction_response(mixed, TurnId::new(1), &encoded, None).unwrap();
+    assert_eq!(parsed_mixed.replacement_history.len(), 1);
+    assert_eq!(
+        parsed_mixed.compaction_item,
+        ResponsesCompactionItem::EncryptedCompaction {
+            id: Some("cmp_good".to_owned()),
+            encrypted_content: "enc_real".to_owned(),
+            created_by: None,
+        }
+    );
 }

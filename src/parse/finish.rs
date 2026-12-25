@@ -36,8 +36,7 @@ pub(super) async fn finalize_turn(
 
     // A refused or filtered turn never proposes tool calls and returns no content,
     // replay attachments or continuation.
-    let is_content_filter = acc.incomplete_reason.as_deref() == Some("content_filter")
-        || acc.status.as_deref() == Some("content_filter");
+    let is_content_filter = acc.is_content_filter();
 
     if is_content_filter || acc.had_refusal {
         if !acc.refusal_emitted {
@@ -500,7 +499,7 @@ pub fn build_replay_attachments(
 }
 
 /// Non-normal Responses termination statuses that must never propose or execute tool calls.
-fn aborted_responses_finish_reason(
+pub(super) fn aborted_responses_finish_reason(
     status: Option<&str>,
     incomplete_reason: Option<&str>,
 ) -> Option<ProviderFinishReason> {

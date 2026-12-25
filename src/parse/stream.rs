@@ -9,8 +9,8 @@ use super::{
     ERROR_FORMAT, MAX_SSE_BODY_BYTES, ParseContext,
     finish::finalize_turn,
     output_items::{
-        OutputItemState, StreamAccumulator, ingest_output_item, ingest_response_object,
-        reasoning_item,
+        OutputItemState, ResponseIngestMode, StreamAccumulator, ingest_message_refusals,
+        ingest_output_item, ingest_response_object, reasoning_item,
     },
     wire_index,
 };
@@ -200,6 +200,9 @@ async fn process_sse_frame(
 
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let raw_output_index = read_output_index(&payload)?;
             let item_id = payload
@@ -256,6 +259,9 @@ async fn process_sse_frame(
 
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
                 let raw_output_index = read_output_index(&payload)?;
                 let item_id = payload
@@ -304,6 +310,9 @@ async fn process_sse_frame(
 
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
                 acc.stream_guard.push_reasoning(delta)?;
@@ -367,12 +376,19 @@ async fn process_sse_frame(
             let item_id = payload.pointer("/item/id").and_then(Value::as_str);
             let output_index = acc.resolve_index(read_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
+                ingest_message_refusals(acc, item, event_gate).await?;
+                if acc.is_isolated_or_aborted() {
+                    return Ok(false);
+                }
                 ingest_output_item(acc, output_index, item, id_alloc, false, event_gate).await?;
             }
         }
 
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -394,6 +410,9 @@ async fn process_sse_frame(
 
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let done_args = payload
@@ -416,6 +435,10 @@ async fn process_sse_frame(
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
             if let Some(item) = payload.get("item") {
+                ingest_message_refusals(acc, item, event_gate).await?;
+                if acc.is_isolated_or_aborted() {
+                    return Ok(false);
+                }
                 let item_id = item.get("id").and_then(Value::as_str);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                 let raw_output_index = read_output_index(&payload)?;
@@ -441,13 +464,12 @@ async fn process_sse_frame(
 
         "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
-            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_gate, false)
-                .await?;
-            if event_type == "response.incomplete" {
-                acc.status.get_or_insert_with(|| "incomplete".to_owned());
-            } else if event_type == "response.cancelled" {
-                acc.status = Some("cancelled".to_owned());
-            }
+            let mode = match event_type {
+                "response.incomplete" => ResponseIngestMode::StreamIncomplete,
+                "response.cancelled" => ResponseIngestMode::StreamCancelled,
+                _ => ResponseIngestMode::StreamCompleted,
+            };
+            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_gate, mode).await?;
             return Ok(true);
         }
 
@@ -538,7 +560,16 @@ async fn read_response_body(
     let mut acc = StreamAccumulator::for_response_body(guard_config);
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
-    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_gate, true).await?;
+    ingest_response_object(
+        &mut acc,
+        &payload,
+        json,
+        ctx,
+        id_alloc,
+        event_gate,
+        ResponseIngestMode::Body,
+    )
+    .await?;
     Ok(acc)
 }
 

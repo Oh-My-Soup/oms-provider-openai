@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 mod finish;
 
 pub use self::finish::ChatCompletionsReplayPayload;
-use self::finish::finalize_chat_turn;
+use self::finish::{aborted_chat_finish_reason, finalize_chat_turn};
 use crate::{
     config::LogicalCallIdAllocator,
     error::{MalformedCorrelationKind, OpenAiError},
@@ -435,6 +435,32 @@ async fn ingest_chat_delta_or_message(
             acc.had_refusal = true;
         }
     }
+    if let Some(parts) = obj.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                if let Some(refusal) = part
+                    .get("refusal")
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    acc.refusal_buf.push_str(refusal);
+                    acc.had_refusal = true;
+                }
+            }
+        }
+    }
+
+    // Gate reasoning/text healing, loop checks, and delta emission once the turn is already
+    // refused, content-filtered, or cancelled.
+    if acc.had_refusal
+        || matches!(
+            acc.finish_reason_raw.as_deref(),
+            Some("content_filter" | "refusal" | "cancelled")
+        )
+    {
+        return Ok(());
+    }
 
     // 1. Explicit `reasoning_content` or `reasoning` field (vLLM, DeepSeek, OpenRouter, SGLang).
     let explicit_reasoning = obj
@@ -478,15 +504,7 @@ async fn ingest_chat_delta_or_message(
                     }
                 }
                 "refusal" => {
-                    if let Some(refusal) = part
-                        .get("refusal")
-                        .or_else(|| part.get("text"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                    {
-                        acc.refusal_buf.push_str(refusal);
-                        acc.had_refusal = true;
-                    }
+                    // Already recorded during refusal pre-scan above.
                 }
                 _ => {
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -518,6 +536,9 @@ async fn ingest_chat_delta_or_message(
     }
 
     // 3. Streamed or complete `tool_calls` reassembled by `index`.
+    if aborted_chat_finish_reason(acc.finish_reason_raw.as_deref()).is_some() {
+        return Ok(());
+    }
     if let Some(tc_arr) = obj.get("tool_calls").and_then(Value::as_array) {
         for (arr_pos, tc_item) in tc_arr.iter().enumerate() {
             let raw_id = tc_item

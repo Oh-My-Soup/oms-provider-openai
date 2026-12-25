@@ -1,4 +1,4 @@
-//! `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend (`[P0-05]`, RFC-0001 §4.3, §4.4 Slot 1,
+//! `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend (RFC-0001 §4.3, §4.4 Slot 1,
 //! R19, B4, B5).
 //!
 //! Activates [`crate::DEFAULT_CODEX_RESPONSES_ENDPOINT`] cleanly with:

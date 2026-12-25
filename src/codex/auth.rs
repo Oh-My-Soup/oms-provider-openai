@@ -24,12 +24,19 @@ use crate::{
 pub fn codex_broker_registration_spec(
     base_or_endpoint_url: &str,
 ) -> Result<BrokerRegistrationSpec, OpenAiError> {
-    validate_codex_registration_base_url(base_or_endpoint_url)?;
+    let expected_origin = validate_codex_registration_base_url(base_or_endpoint_url)?;
     let responses_url = resolve_codex_responses_endpoint(base_or_endpoint_url);
     let compact_url = resolve_codex_compact_endpoint(&responses_url);
 
     let (origin, responses_path) = split_endpoint_origin_and_path(&responses_url)?;
     let (compact_origin, compact_path) = split_endpoint_origin_and_path(&compact_url)?;
+    if let Some(ref input_origin) = expected_origin {
+        if origin != *input_origin || compact_origin != *input_origin {
+            return Err(OpenAiError::InvalidConfig(
+                "resolved Codex endpoint origin must match input base URL origin".to_owned(),
+            ));
+        }
+    }
     if compact_origin != origin {
         return Err(OpenAiError::InvalidConfig(
             "Codex compaction endpoint origin must match Responses endpoint origin".to_owned(),
@@ -55,7 +62,7 @@ pub fn codex_broker_registration_spec(
 pub fn codex_quota_broker_registration_spec(
     base_url: &str,
 ) -> Result<BrokerRegistrationSpec, OpenAiError> {
-    validate_codex_registration_base_url(base_url)?;
+    let expected_origin = validate_codex_registration_base_url(base_url)?;
     let usage_url = resolve_codex_usage_endpoint(base_url);
     let credits_url = resolve_codex_reset_credits_endpoint(base_url);
     let consume_url = resolve_codex_reset_credits_consume_endpoint(base_url);
@@ -63,6 +70,16 @@ pub fn codex_quota_broker_registration_spec(
     let (origin, usage_path) = split_endpoint_origin_and_path(&usage_url)?;
     let (credits_origin, credits_path) = split_endpoint_origin_and_path(&credits_url)?;
     let (consume_origin, consume_path) = split_endpoint_origin_and_path(&consume_url)?;
+    if let Some(ref input_origin) = expected_origin {
+        if origin != *input_origin
+            || credits_origin != *input_origin
+            || consume_origin != *input_origin
+        {
+            return Err(OpenAiError::InvalidConfig(
+                "resolved Codex quota endpoint origin must match input base URL origin".to_owned(),
+            ));
+        }
+    }
     if credits_origin != origin || consume_origin != origin {
         return Err(OpenAiError::InvalidConfig(
             "Codex quota endpoints must share a single origin".to_owned(),
@@ -171,16 +188,17 @@ impl CodexResponsesConfig {
     }
 }
 
-fn validate_codex_registration_base_url(raw: &str) -> Result<(), OpenAiError> {
+fn validate_codex_registration_base_url(raw: &str) -> Result<Option<String>, OpenAiError> {
     if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(OpenAiError::InvalidConfig(
             "Codex endpoint URL must not contain ASCII control characters".to_owned(),
         ));
     }
-    if !raw.trim().is_empty() {
-        let _ = split_origin_and_path(raw)?;
+    if raw.trim().is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    let (origin, _path) = split_origin_and_path(raw)?;
+    Ok(Some(origin))
 }
 
 fn split_endpoint_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
