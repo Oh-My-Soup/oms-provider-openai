@@ -48,6 +48,9 @@ struct StoredNativeCompactionEnvelope {
 /// - When `plan.messages` has already pruned the compacted prefix and its first message chains
 ///   directly off `covered_entries.last()` (`parent_entry_id == covered_entries.last()`), returns
 ///   `(0, replay)` so callers prepend `replacement_history` ahead of `plan.messages`.
+/// - Matching attachments are ranked by `(consumed_prefix_len, covered_entries.len())` so a newer
+///   compaction replacing entries still present in `plan.messages` always beats a stale attachment
+///   covering an already-pruned earlier prefix.
 /// - Missing, tampered, or incompatible attachments are silently ignored so full canonical
 ///   history fallback proceeds with zero plaintext downgrade of encrypted compaction payloads.
 pub(crate) fn load_native_compaction_prefix(
@@ -73,9 +76,10 @@ pub(crate) fn load_native_compaction_prefix(
         };
         let covered_len = attachment.covered_entries.len();
 
+        let rank = (consumed_len, covered_len);
         let should_consider = best_match
             .as_ref()
-            .is_none_or(|(best_covered, _, _)| covered_len >= *best_covered);
+            .is_none_or(|(best_consumed, best_covered, _)| rank >= (*best_consumed, *best_covered));
         if !should_consider {
             continue;
         }
@@ -91,8 +95,8 @@ pub(crate) fn load_native_compaction_prefix(
         }
 
         best_match = Some((
-            covered_len,
             consumed_len,
+            covered_len,
             NativeCompactionReplay {
                 replacement_history: envelope.replacement_history,
                 verbatim_items: envelope.verbatim_items,
@@ -100,7 +104,7 @@ pub(crate) fn load_native_compaction_prefix(
         ));
     }
 
-    best_match.map(|(_, consumed_len, replay)| (consumed_len, replay))
+    best_match.map(|(consumed_len, _, replay)| (consumed_len, replay))
 }
 
 fn match_compaction_attachment_prefix(

@@ -139,12 +139,15 @@ impl StreamGuard {
         Ok(chunk)
     }
 
-    /// Flush held-back bytes in [`StreamMarkupHealer`] at a clean text-item or stream boundary.
+    /// Flush held-back bytes in [`StreamMarkupHealer`] and reset its per-item parser state at a
+    /// clean text-item or stream boundary so unclosed code fences, inline backticks, line
+    /// indentation, or escape flags cannot bleed across items.
     pub(crate) fn flush_text(&mut self) -> Result<StreamHealChunk, OpenAiError> {
         let Some(healer) = self.healer.as_mut() else {
             return Ok(StreamHealChunk::default());
         };
         let chunk = healer.flush();
+        healer.reset();
         if !chunk.thinking_delta.is_empty() {
             self.push_reasoning(&chunk.thinking_delta)?;
         }

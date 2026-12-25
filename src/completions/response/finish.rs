@@ -46,15 +46,6 @@ pub(super) async fn finalize_chat_turn(
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
-    // Flush any trailing bytes held in `<think>` tag lookahead buffer.
-    let flushed = acc.think_splitter.finish();
-    if !flushed.thinking_delta.is_empty() {
-        emit_thinking_delta(&mut acc, &flushed.thinking_delta, event_gate, thinking_cb).await?;
-    }
-    if !flushed.text_delta.is_empty() {
-        emit_healed_chat_text(&mut acc, &flushed.text_delta, event_gate, thinking_cb).await?;
-    }
-
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
 
@@ -142,8 +133,16 @@ pub(super) async fn finalize_chat_turn(
         return Ok(result);
     }
 
-    // Flush any held-back bytes in StreamMarkupHealer and run final EOF thinking-loop scan
-    // strictly on normal (non-refused, non-aborted) completions.
+    // Flush any trailing bytes held in `<think>` tag lookahead buffer and StreamMarkupHealer,
+    // and run final EOF thinking-loop scan strictly on normal (non-refused, non-aborted)
+    // completions.
+    let flushed = acc.think_splitter.finish();
+    if !flushed.thinking_delta.is_empty() {
+        emit_thinking_delta(&mut acc, &flushed.thinking_delta, event_gate, thinking_cb).await?;
+    }
+    if !flushed.text_delta.is_empty() {
+        emit_healed_chat_text(&mut acc, &flushed.text_delta, event_gate, thinking_cb).await?;
+    }
     let healer_tail = acc.stream_guard.flush_text()?;
     if !healer_tail.thinking_delta.is_empty() {
         record_checked_thinking_delta(

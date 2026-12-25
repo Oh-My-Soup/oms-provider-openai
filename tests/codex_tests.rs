@@ -1508,20 +1508,39 @@ fn codex_compaction_normalizes_long_prompt_cache_key_to_match_responses_request(
 
 #[cfg(feature = "oms-auth")]
 #[test]
-fn codex_broker_registration_specs_reject_query_or_fragment_before_path_and_whitespace() {
+fn codex_broker_registration_specs_reject_queries_fragments_and_path_traversal() {
     use oms_provider_openai::{
         codex_broker_registration_spec, codex_quota_broker_registration_spec,
     };
+    use oms_security_runtime::path_matches_prefixes;
 
     for malformed in [
         "https://chatgpt.com?x=/wham/usage",
         "https://chatgpt.com#x=/wham/usage",
         "https://chatgpt.com?x=/codex/responses",
         "https://chatgpt.com#x=/codex/responses",
+        "https://chatgpt.com/?x=1",
+        "https://chatgpt.com/#x=1",
+        "https://chatgpt.com/backend-api?x=1",
+        "https://chatgpt.com/backend-api#x=1",
+        "https://chatgpt.com/backend-api/codex/responses?trace=1",
+        "https://chatgpt.com/backend-api/wham/usage#section",
+        "https://chatgpt.com/backend-api/../other",
+        "https://chatgpt.com/backend-api/..",
+        "https://chatgpt.com/backend-api/./codex",
+        "https://chatgpt.com/backend-api/.",
+        "https://chatgpt.com/backend-api/%2e%2e/other",
+        "https://chatgpt.com/backend-api/%2E%2E/other",
+        "https://chatgpt.com/backend-api/codex%2fother",
+        "https://chatgpt.com/backend-api/codex%2Fother",
+        "https://chatgpt.com/backend-api/%5cother",
+        "https://chatgpt.com/backend-api/%5Cother",
         "https://user@chatgpt.com/backend-api/wham/usage",
         "https://chatgpt.com evil/backend-api/wham/usage",
         "https://chatgpt.com\\backend-api/wham/usage",
         "https://chatgpt.com/backend-api\r\nX-Evil: 1",
+        "\r\n",
+        "\0",
         "ftp://chatgpt.com/backend-api",
     ] {
         assert!(
@@ -1540,25 +1559,103 @@ fn codex_broker_registration_specs_reject_query_or_fragment_before_path_and_whit
         );
     }
 
-    let quota_spec =
-        codex_quota_broker_registration_spec("https://chatgpt.com/backend-api").unwrap();
-    assert_eq!(quota_spec.allowed_origins, vec!["https://chatgpt.com"]);
-    assert_eq!(
-        quota_spec.allowed_path_prefixes,
-        vec![
-            "/backend-api/wham/usage",
-            "/backend-api/wham/rate-limit-reset-credits",
-            "/backend-api/wham/rate-limit-reset-credits/consume",
-        ]
-    );
+    for quota_input in [
+        "",
+        "https://chatgpt.com/backend-api",
+        "https://chatgpt.com/backend-api/",
+        "https://chatgpt.com/backend-api/codex/responses",
+        "https://chatgpt.com/backend-api/wham/usage",
+        "https://chatgpt.com/backend-api/wham/usage/",
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume",
+    ] {
+        let quota_spec = codex_quota_broker_registration_spec(quota_input).unwrap();
+        assert_eq!(quota_spec.allowed_origins, vec!["https://chatgpt.com"]);
+        assert_eq!(
+            quota_spec.allowed_path_prefixes,
+            vec![
+                "/backend-api/wham/usage",
+                "/backend-api/wham/rate-limit-reset-credits",
+                "/backend-api/wham/rate-limit-reset-credits/consume",
+            ],
+            "unexpected quota prefixes for input `{quota_input}`"
+        );
+        assert!(!path_matches_prefixes(
+            "/backend-api/conversation",
+            &quota_spec.allowed_path_prefixes
+        ));
+        assert!(!path_matches_prefixes(
+            "/",
+            &quota_spec.allowed_path_prefixes
+        ));
+    }
 
-    let turn_spec = codex_broker_registration_spec("https://chatgpt.com/backend-api").unwrap();
-    assert_eq!(turn_spec.allowed_origins, vec!["https://chatgpt.com"]);
+    for turn_input in [
+        "",
+        "https://chatgpt.com/backend-api",
+        "https://chatgpt.com/backend-api/codex",
+        "https://chatgpt.com/backend-api/codex/responses",
+        "https://chatgpt.com/backend-api/codex/responses/compact",
+    ] {
+        let turn_spec = codex_broker_registration_spec(turn_input).unwrap();
+        assert_eq!(turn_spec.allowed_origins, vec!["https://chatgpt.com"]);
+        assert_eq!(
+            turn_spec.allowed_path_prefixes,
+            vec![
+                "/backend-api/codex/responses",
+                "/backend-api/codex/responses/compact",
+            ],
+            "unexpected turn prefixes for input `{turn_input}`"
+        );
+        assert!(!path_matches_prefixes(
+            "/backend-api/conversation",
+            &turn_spec.allowed_path_prefixes
+        ));
+        assert!(!path_matches_prefixes(
+            "/",
+            &turn_spec.allowed_path_prefixes
+        ));
+    }
+}
+
+#[test]
+fn codex_compaction_parser_rejects_empty_compaction_summary_and_skips_malformed_items() {
+    let affinity = ProviderAccountAffinity::new("codex-empty-summary").unwrap();
+    let secret_handle = SecretHandleId::new("codex-empty-summary-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+    let encoded = encode_codex_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+
+    for empty_payload in [
+        br#"{"output":[{"type":"compaction_summary"}]}"#.as_slice(),
+        br#"{"output":[{"type":"compaction_summary","summary":""}]}"#.as_slice(),
+        br#"{"output":[{"type":"compaction_summary","summary":"   ","text":"  "}]}"#.as_slice(),
+        br#"{"output":[{"type":"compaction","encrypted_content":"   "}]}"#.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                parse_codex_compaction_response(empty_payload, TurnId::new(1), &encoded, None),
+                Err(OpenAiError::MalformedResponse(_))
+            ),
+            "empty Codex compaction item must fail closed"
+        );
+    }
+
+    let mixed_payload = br#"{"output":[{"type":"compaction","id":"cmp_ok","encrypted_content":"enc_good"},{"type":"compaction_summary"}]}"#;
+    let parsed =
+        parse_codex_compaction_response(mixed_payload, TurnId::new(1), &encoded, None).unwrap();
     assert_eq!(
-        turn_spec.allowed_path_prefixes,
-        vec![
-            "/backend-api/codex/responses",
-            "/backend-api/codex/responses/compact",
-        ]
+        parsed.compaction_item,
+        CodexCompactionItem::EncryptedCompaction {
+            id: Some("cmp_ok".to_owned()),
+            encrypted_content: "enc_good".to_owned(),
+        }
     );
+    assert_eq!(parsed.replacement_history.len(), 1);
 }

@@ -11,9 +11,9 @@ use super::config::{ChatGptAccountId, CodexResponsesConfig};
 use crate::{
     config::PROVIDER_MODULE_ID,
     endpoint::{
-        resolve_codex_compact_endpoint, resolve_codex_reset_credits_consume_endpoint,
-        resolve_codex_reset_credits_endpoint, resolve_codex_responses_endpoint,
-        resolve_codex_usage_endpoint,
+        contains_encoded_path_traversal, resolve_codex_compact_endpoint,
+        resolve_codex_reset_credits_consume_endpoint, resolve_codex_reset_credits_endpoint,
+        resolve_codex_responses_endpoint, resolve_codex_usage_endpoint,
     },
     error::OpenAiError,
 };
@@ -24,11 +24,17 @@ use crate::{
 pub fn codex_broker_registration_spec(
     base_or_endpoint_url: &str,
 ) -> Result<BrokerRegistrationSpec, OpenAiError> {
+    validate_codex_registration_base_url(base_or_endpoint_url)?;
     let responses_url = resolve_codex_responses_endpoint(base_or_endpoint_url);
     let compact_url = resolve_codex_compact_endpoint(&responses_url);
 
-    let (origin, responses_path) = split_origin_and_path(&responses_url)?;
-    let (_compact_origin, compact_path) = split_origin_and_path(&compact_url)?;
+    let (origin, responses_path) = split_endpoint_origin_and_path(&responses_url)?;
+    let (compact_origin, compact_path) = split_endpoint_origin_and_path(&compact_url)?;
+    if compact_origin != origin {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex compaction endpoint origin must match Responses endpoint origin".to_owned(),
+        ));
+    }
 
     let mut prefixes = vec![responses_path];
     if !prefixes.contains(&compact_path) {
@@ -49,13 +55,19 @@ pub fn codex_broker_registration_spec(
 pub fn codex_quota_broker_registration_spec(
     base_url: &str,
 ) -> Result<BrokerRegistrationSpec, OpenAiError> {
+    validate_codex_registration_base_url(base_url)?;
     let usage_url = resolve_codex_usage_endpoint(base_url);
     let credits_url = resolve_codex_reset_credits_endpoint(base_url);
     let consume_url = resolve_codex_reset_credits_consume_endpoint(base_url);
 
-    let (origin, usage_path) = split_origin_and_path(&usage_url)?;
-    let (_credits_origin, credits_path) = split_origin_and_path(&credits_url)?;
-    let (_consume_origin, consume_path) = split_origin_and_path(&consume_url)?;
+    let (origin, usage_path) = split_endpoint_origin_and_path(&usage_url)?;
+    let (credits_origin, credits_path) = split_endpoint_origin_and_path(&credits_url)?;
+    let (consume_origin, consume_path) = split_endpoint_origin_and_path(&consume_url)?;
+    if credits_origin != origin || consume_origin != origin {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex quota endpoints must share a single origin".to_owned(),
+        ));
+    }
 
     let mut prefixes = vec![usage_path];
     for candidate in [credits_path, consume_path] {
@@ -159,6 +171,28 @@ impl CodexResponsesConfig {
     }
 }
 
+fn validate_codex_registration_base_url(raw: &str) -> Result<(), OpenAiError> {
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex endpoint URL must not contain ASCII control characters".to_owned(),
+        ));
+    }
+    if !raw.trim().is_empty() {
+        let _ = split_origin_and_path(raw)?;
+    }
+    Ok(())
+}
+
+fn split_endpoint_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
+    let (origin, path) = split_origin_and_path(url)?;
+    if path == "/" {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex broker registration endpoint must scope to a non-root path prefix".to_owned(),
+        ));
+    }
+    Ok((origin, path))
+}
+
 fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
     if url.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(OpenAiError::InvalidConfig(
@@ -171,6 +205,17 @@ fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
             "Codex endpoint URL must not contain whitespace or backslash characters".to_owned(),
         ));
     }
+    if trimmed.contains(['?', '#']) {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex endpoint URL must not contain query or fragment components".to_owned(),
+        ));
+    }
+    if contains_encoded_path_traversal(trimmed) {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex endpoint URL must not contain percent-encoded path traversal sequences"
+                .to_owned(),
+        ));
+    }
     let (scheme, remainder) = if let Some(rest) = trimmed.strip_prefix("https://") {
         ("https", rest)
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -180,10 +225,10 @@ fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
             "Codex endpoint URL must start with https:// or http://".to_owned(),
         ));
     };
-    let (authority, raw_rest) = match remainder.find(['/', '?', '#']) {
-        Some(delim_idx) => (
-            remainder.get(..delim_idx).unwrap_or_default(),
-            remainder.get(delim_idx..).unwrap_or_default(),
+    let (authority, raw_path) = match remainder.find('/') {
+        Some(slash_idx) => (
+            remainder.get(..slash_idx).unwrap_or_default(),
+            remainder.get(slash_idx..).unwrap_or_default(),
         ),
         None => (remainder, "/"),
     };
@@ -192,16 +237,18 @@ fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
             "Codex endpoint URL must contain a valid host without embedded userinfo".to_owned(),
         ));
     }
-    if !raw_rest.starts_with('/') {
+    if !raw_path.starts_with('/') {
         return Err(OpenAiError::InvalidConfig(
-            "Codex endpoint URL must include a path starting with `/` before any query or fragment"
-                .to_owned(),
+            "Codex endpoint URL must include a path starting with `/`".to_owned(),
         ));
     }
-    let path_only = raw_rest
-        .split(['?', '#'])
-        .next()
-        .filter(|path| !path.is_empty())
-        .unwrap_or("/");
-    Ok((format!("{scheme}://{authority}"), path_only.to_owned()))
+    if raw_path
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex endpoint URL path must not contain `.` or `..` traversal segments".to_owned(),
+        ));
+    }
+    Ok((format!("{scheme}://{authority}"), raw_path.to_owned()))
 }

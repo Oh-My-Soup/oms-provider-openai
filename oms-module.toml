@@ -13,11 +13,11 @@ slot = "provider"
 version_range = "^0.1.0"
 protocol_range = "^0.1.0"
 negotiated_features = [
-    "streaming_sse",
+    "continuation_fallback",
     "json_fallback",
     "parallel_tool_calls",
-    "continuation_fallback",
     "replay_attachments",
+    "streaming_sse",
 ]
 
 [[interfaces.capabilities]]

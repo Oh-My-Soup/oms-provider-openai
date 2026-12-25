@@ -156,19 +156,24 @@ pub fn normalize_canonical_codex_usage_base_url(base_url: Option<&str>) -> Strin
     DEFAULT_CODEX_BASE_URL.to_owned()
 }
 
-fn strip_codex_streaming_suffix(base: &str) -> &str {
+fn strip_codex_endpoint_suffix(base: &str) -> &str {
     let trimmed = base.trim().trim_end_matches('/');
     trimmed
         .strip_suffix("/codex/responses/compact")
         .or_else(|| trimmed.strip_suffix("/codex/responses"))
         .or_else(|| trimmed.strip_suffix("/codex"))
+        .or_else(|| trimmed.strip_suffix("/wham/rate-limit-reset-credits/consume"))
+        .or_else(|| trimmed.strip_suffix("/wham/rate-limit-reset-credits"))
+        .or_else(|| trimmed.strip_suffix("/wham/usage"))
+        .or_else(|| trimmed.strip_suffix("/wham"))
         .unwrap_or(trimmed)
 }
 
 /// Resolve a Codex account-API base URL into the `/wham/usage` endpoint URL.
 ///
-/// Empty inputs default to [`DEFAULT_CODEX_USAGE_ENDPOINT`]. Trailing streaming paths such as
-/// `/codex/responses` are stripped cleanly before appending `/wham/usage`.
+/// Empty inputs default to [`DEFAULT_CODEX_USAGE_ENDPOINT`]. Trailing Codex streaming paths
+/// (`/codex/responses`, `/codex`) and sibling `/wham/*` paths are stripped cleanly before
+/// appending `/wham/usage`.
 pub fn resolve_codex_usage_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -177,7 +182,7 @@ pub fn resolve_codex_usage_endpoint(base_url: &str) -> String {
     if trimmed.ends_with("/wham/usage") {
         return trimmed.to_owned();
     }
-    let root = strip_codex_streaming_suffix(trimmed);
+    let root = strip_codex_endpoint_suffix(trimmed);
     format!("{root}/wham/usage")
 }
 
@@ -190,7 +195,7 @@ pub fn resolve_codex_reset_credits_endpoint(base_url: &str) -> String {
     if trimmed.ends_with("/wham/rate-limit-reset-credits") {
         return trimmed.to_owned();
     }
-    let root = strip_codex_streaming_suffix(trimmed);
+    let root = strip_codex_endpoint_suffix(trimmed);
     format!("{root}/wham/rate-limit-reset-credits")
 }
 
@@ -203,12 +208,13 @@ pub fn resolve_codex_reset_credits_consume_endpoint(base_url: &str) -> String {
     if trimmed.ends_with("/wham/rate-limit-reset-credits/consume") {
         return trimmed.to_owned();
     }
-    let root = strip_codex_streaming_suffix(trimmed);
+    let root = strip_codex_endpoint_suffix(trimmed);
     format!("{root}/wham/rate-limit-reset-credits/consume")
 }
 
 /// Resolve a base URL or full endpoint into the canonical `OpenAI` Codex `/codex/responses` URL:
 /// - Empty/whitespace resolves to [`DEFAULT_CODEX_RESPONSES_ENDPOINT`].
+/// - If `base_url` ends with `/codex/responses/compact`, strip `/compact`.
 /// - If `base_url` ends with `/codex/responses`, use as-is.
 /// - If `base_url` ends with `/codex`, append `/responses`.
 /// - Otherwise append `/codex/responses`.
@@ -217,7 +223,9 @@ pub fn resolve_codex_responses_endpoint(base_url: &str) -> String {
     if trimmed.is_empty() {
         return DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/codex/responses") {
+    if let Some(responses) = trimmed.strip_suffix("/codex/responses/compact") {
+        format!("{responses}/codex/responses")
+    } else if trimmed.ends_with("/codex/responses") {
         trimmed.to_owned()
     } else if trimmed.ends_with("/codex") {
         format!("{trimmed}/responses")
@@ -248,7 +256,7 @@ pub fn resolve_codex_compact_endpoint(base_url: &str) -> String {
     }
 }
 
-fn contains_encoded_path_traversal(path: &str) -> bool {
+pub(crate) fn contains_encoded_path_traversal(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
 }

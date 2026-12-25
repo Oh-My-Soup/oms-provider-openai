@@ -38,10 +38,11 @@ use oms_provider_openai::{
     encode_codex_responses_request_with_options, encode_responses_compaction_request,
     encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
     normalize_canonical_codex_usage_base_url, normalize_openai_prompt_cache_key,
-    parse_chat_completions_stream, parse_codex_reset_credits_json, parse_codex_usage_json,
-    parse_openai_cache_retention, parse_openai_duration_ms, parse_openai_service_tier,
-    parse_rate_limit_headers, parse_responses_body, parse_responses_compaction_response,
-    parse_responses_stream, parse_responses_stream_with_guard, pick_soonest_expiring_credit,
+    parse_chat_completions_stream, parse_chat_completions_stream_with_guard,
+    parse_codex_reset_credits_json, parse_codex_usage_json, parse_openai_cache_retention,
+    parse_openai_duration_ms, parse_openai_service_tier, parse_rate_limit_headers,
+    parse_responses_body, parse_responses_compaction_response, parse_responses_stream,
+    parse_responses_stream_with_guard, pick_soonest_expiring_credit,
     resolve_codex_reset_credits_consume_endpoint, resolve_codex_reset_credits_endpoint,
     resolve_codex_usage_endpoint, resolve_responses_compact_endpoint,
 };
@@ -2590,4 +2591,732 @@ async fn quota_fetcher_enforces_streaming_size_limit_before_buffering_and_preser
         "oversized consume error reader must stop once MAX_QUOTA_RESPONSE_BYTES is reached (delivered={})",
         delivered_503.load(Ordering::Relaxed)
     );
+}
+
+#[test]
+fn native_compaction_replay_prefers_prefix_consuming_checkpoint_over_pruned_earlier_checkpoint() {
+    let affinity = ProviderAccountAffinity::new("acct-compact-ranking").unwrap();
+    let handle = SecretHandleId::new("handle-compact-ranking").unwrap();
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        affinity.clone(),
+        handle.clone(),
+    );
+    let codex_cfg = CodexResponsesConfig::new("gpt-5.4", affinity, handle);
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let encode_opts = EncodeOptions::new(1_700_000_000_000).with_replay_store(&replay_store);
+
+    let persist_compaction = |entries: Vec<CanonicalMessage>, turn: u64, item_json: &str| {
+        let mut plan = sample_plan(entries);
+        plan.turn_id = TurnId::new(turn);
+        let encoded = encode_responses_compaction_request(
+            &cfg,
+            &plan,
+            &encode_opts,
+            &ResponsesCompactionOptions::new(),
+        )
+        .unwrap();
+        let body = format!(r#"{{"id":"resp_rank_{turn}","output":[{item_json}]}}"#);
+        parse_responses_compaction_response(
+            body.as_bytes(),
+            TurnId::new(turn),
+            &encoded,
+            Some(&replay_store),
+        )
+        .unwrap()
+        .replay_attachment
+        .expect("compaction attachment persisted")
+    };
+
+    let stale_pruned_item =
+        r#"{"type":"compaction", "id":"cmp_pruned_four", "encrypted_content":"enc_pruned_four"}"#;
+    let newer_prefix_item =
+        r#"{"type":"compaction", "id":"cmp_active_two", "encrypted_content":"enc_active_two"}"#;
+    let shorter_pruned_item =
+        r#"{"type":"compaction", "id":"cmp_pruned_two", "encrypted_content":"enc_pruned_two"}"#;
+
+    let att_pruned_four = persist_compaction(
+        vec![
+            user_message(1, "Entry one"),
+            assistant_message(2, "Entry two"),
+            user_message(3, "Entry three"),
+            assistant_message(4, "Entry four"),
+        ],
+        1,
+        stale_pruned_item,
+    );
+    let att_active_two = persist_compaction(
+        vec![
+            user_message(5, "Entry five already compacted"),
+            assistant_message(6, "Entry six already compacted"),
+        ],
+        2,
+        newer_prefix_item,
+    );
+    let att_pruned_two = persist_compaction(
+        vec![
+            user_message(3, "Entry three"),
+            assistant_message(4, "Entry four"),
+        ],
+        3,
+        shorter_pruned_item,
+    );
+
+    // Multi-compaction session: messages [1..=4] were pruned, messages [5, 6] are still present in
+    // `plan.messages = [5, 6, 7]`. Regardless of attachment ordering, `att_active_two`
+    // (`consumed_len = 2, covered_len = 2`) must beat stale `att_pruned_four`
+    // (`consumed_len = 0, covered_len = 4`) so [5, 6] are NOT re-sent uncompacted.
+    for ordering in [
+        vec![att_pruned_four.clone(), att_active_two.clone()],
+        vec![att_active_two.clone(), att_pruned_four.clone()],
+    ] {
+        let mut plan = sample_plan(vec![
+            user_message(5, "Entry five already compacted"),
+            assistant_message(6, "Entry six already compacted"),
+            user_message(7, "Newest live turn"),
+        ]);
+        plan.replay_attachments = ordering;
+
+        let encoded = encode_responses_request_with_options(&cfg, &plan, &encode_opts).unwrap();
+        let raw = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        assert!(
+            raw.contains(newer_prefix_item),
+            "newer prefix-consuming compaction must win over pruned earlier compaction: {raw}"
+        );
+        assert!(!raw.contains("cmp_pruned_four"));
+        assert!(!raw.contains("Entry five already compacted"));
+        assert!(!raw.contains("Entry six already compacted"));
+        assert!(raw.contains("Newest live turn"));
+
+        // Verify Codex Responses transformer shares the identical ranking rule.
+        let mut codex_plan = plan.clone();
+        for att in &mut codex_plan.replay_attachments {
+            att.compatibility_key = codex_cfg.compatibility_key_for("gpt-5.4");
+        }
+        let codex_encoded =
+            encode_codex_responses_request_with_options(&codex_cfg, &codex_plan, &encode_opts)
+                .unwrap();
+        let codex_raw = String::from_utf8(codex_encoded.body_bytes().unwrap()).unwrap();
+        assert!(
+            codex_raw.contains(newer_prefix_item),
+            "Codex replay must also prefer prefix-consuming compaction: {codex_raw}"
+        );
+        assert!(!codex_raw.contains("Entry five already compacted"));
+        assert!(codex_raw.contains("Newest live turn"));
+    }
+
+    // When both attachments are pruned (`consumed_len = 0`), longer `covered_entries` wins
+    // regardless of order.
+    for ordering in [
+        vec![att_pruned_two.clone(), att_pruned_four.clone()],
+        vec![att_pruned_four.clone(), att_pruned_two.clone()],
+    ] {
+        let mut pruned_plan = sample_plan(vec![user_message(5, "Only post-prune entry")]);
+        pruned_plan.replay_attachments = ordering;
+        let encoded =
+            encode_responses_request_with_options(&cfg, &pruned_plan, &encode_opts).unwrap();
+        let raw = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        assert!(raw.contains(stale_pruned_item));
+        assert!(!raw.contains("cmp_pruned_two"));
+    }
+
+    // If the higher-ranked prefix-consuming attachment payload is tampered, fallback cleanly
+    // selects the remaining verified pruned attachment regardless of order.
+    replay_store.store_bytes(att_active_two.payload_ref.clone(), b"{}".to_vec());
+    for ordering in [
+        vec![att_pruned_four.clone(), att_active_two.clone()],
+        vec![att_active_two, att_pruned_four],
+    ] {
+        let mut plan = sample_plan(vec![
+            user_message(5, "Entry five already compacted"),
+            assistant_message(6, "Entry six already compacted"),
+            user_message(7, "Newest live turn"),
+        ]);
+        plan.replay_attachments = ordering;
+        let encoded = encode_responses_request_with_options(&cfg, &plan, &encode_opts).unwrap();
+        let raw = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        assert!(
+            raw.contains(stale_pruned_item),
+            "tampered newer attachment must fall back to verified earlier attachment: {raw}"
+        );
+        assert!(raw.contains("Entry five already compacted"));
+        assert!(raw.contains("Newest live turn"));
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_guard_resets_healer_state_between_text_items() {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-stream-reset").unwrap(),
+        SecretHandleId::new("handle-stream-reset").unwrap(),
+    );
+    let ctx = sample_parse_ctx(&cfg);
+    let id_alloc = LogicalCallIdAllocator::default();
+
+    let build_two_item_sse = |id: &str, item_zero: &str, item_one: &str, include_done: bool| {
+        let mut sse = format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({
+                "type": "response.created",
+                "response": { "id": id, "status": "in_progress" }
+            })
+        );
+        writeln!(
+            sse,
+            "event: response.output_text.delta\ndata: {}\n",
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": item_zero
+            })
+        )
+        .unwrap();
+        if include_done {
+            writeln!(
+                sse,
+                "event: response.output_text.done\ndata: {}\n",
+                json!({
+                    "type": "response.output_text.done",
+                    "output_index": 0,
+                    "text": item_zero
+                })
+            )
+            .unwrap();
+        }
+        writeln!(
+            sse,
+            "event: response.output_text.delta\ndata: {}\n",
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 1,
+                "delta": item_one
+            })
+        )
+        .unwrap();
+        if include_done {
+            writeln!(
+                sse,
+                "event: response.output_text.done\ndata: {}\n",
+                json!({
+                    "type": "response.output_text.done",
+                    "output_index": 1,
+                    "text": item_one
+                })
+            )
+            .unwrap();
+        }
+        writeln!(
+            sse,
+            "event: response.completed\ndata: {}\n",
+            json!({
+                "type": "response.completed",
+                "response": { "id": id, "status": "completed" }
+            })
+        )
+        .unwrap();
+        sse
+    };
+
+    for include_done in [true, false] {
+        // Unclosed fenced code block in item zero must NOT leak `<think>` or DSML in item one.
+        let fenced_bleed_sse = build_two_item_sse(
+            "resp_fenced_bleed",
+            "```rust\nlet x = 1;",
+            concat!(
+                "<think>Secret reasoning</think>Clean visible reply.",
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\">ls</｜DSML｜invoke></｜DSML｜function_calls>"
+            ),
+            include_done,
+        );
+        let (tx, rx) = mpsc::channel(64);
+        let res = parse_responses_stream(fenced_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+        let events = drain_events(rx).await;
+        let streamed_reasoning: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ProviderEvent::ReasoningDelta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_reasoning, "Secret reasoning");
+        assert!(res.assistant_content.contains(&ContentBlock::Text {
+            text: "Clean visible reply.".to_owned(),
+        }));
+        for block in &res.assistant_content {
+            if let ContentBlock::Text { text } = block {
+                assert!(!text.contains("<think>"));
+                assert!(!text.contains("DSML"));
+            }
+        }
+
+        // Unclosed inline backtick in item zero must NOT suppress `<think>` healing in item one.
+        let inline_bleed_sse = build_two_item_sse(
+            "resp_inline_bleed",
+            "Inspect `unclosed_code",
+            "<think>Inline secret</think>Clean second item.",
+            include_done,
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        let res = parse_responses_stream(inline_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+            .await
+            .unwrap();
+        assert!(res.assistant_content.contains(&ContentBlock::Reasoning {
+            text: "Inline secret".to_owned(),
+            signature: None,
+        }));
+        assert!(res.assistant_content.contains(&ContentBlock::Text {
+            text: "Clean second item.".to_owned(),
+        }));
+
+        // Item zero ending without a trailing newline must NOT break fenced ```thinking at start
+        // of item one.
+        let indent_bleed_sse = build_two_item_sse(
+            "resp_indent_bleed",
+            "First item without trailing newline",
+            "```thinking\nFenced inner thought\n```\nAfter fenced thought.",
+            include_done,
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        let res = parse_responses_stream(indent_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+            .await
+            .unwrap();
+        assert!(res.assistant_content.contains(&ContentBlock::Reasoning {
+            text: "Fenced inner thought\n".to_owned(),
+            signature: None,
+        }));
+        assert!(res.assistant_content.contains(&ContentBlock::Text {
+            text: "\nAfter fenced thought.".to_owned(),
+        }));
+
+        // Unclosed fenced code block in item zero must NOT leave Harmony tokens unhealed in item
+        // one and trigger a false HarmonyLeakDetected abort.
+        let harmony_bleed_sse = build_two_item_sse(
+            "resp_harmony_bleed",
+            "```text\nunclosed fence",
+            "<|channel|>analysis<|message|>Plan quietly.<|end|><|start|>assistant<|channel|>final<|message|>Healed final text.",
+            include_done,
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        let res = parse_responses_stream(harmony_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+            .await
+            .expect("item one Harmony markup must be healed instead of false-aborting");
+        assert!(res.assistant_content.contains(&ContentBlock::Reasoning {
+            text: "Plan quietly.".to_owned(),
+            signature: None,
+        }));
+        assert!(res.assistant_content.contains(&ContentBlock::Text {
+            text: "Healed final text.".to_owned(),
+        }));
+
+        // Trailing backslash in item zero must NOT escape an opening inline backtick in item one.
+        let escape_bleed_sse = build_two_item_sse(
+            "resp_escape_bleed",
+            "Trailing slash\\",
+            "`literal <think>preserved</think>`",
+            include_done,
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        let res = parse_responses_stream(escape_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+            .await
+            .unwrap();
+        assert!(res.assistant_content.contains(&ContentBlock::Text {
+            text: "`literal <think>preserved</think>`".to_owned(),
+        }));
+        assert!(
+            !res.assistant_content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Reasoning { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_reset_consume_fails_closed_on_non_success_http_status_even_with_reset_code() {
+    let json_headers = BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+    let broker = Arc::new(QueuedBroker::new(vec![
+        (500, json_headers.clone(), br#"{"code":"reset"}"#.to_vec()),
+        (
+            503,
+            json_headers.clone(),
+            br#"{"code":"  reset  "}"#.to_vec(),
+        ),
+        (403, json_headers.clone(), br#"{"code":"RESET"}"#.to_vec()),
+        (
+            409,
+            json_headers.clone(),
+            br#"{"code":"already_redeemed"}"#.to_vec(),
+        ),
+        (
+            400,
+            json_headers.clone(),
+            br#"{"code":"no_credit"}"#.to_vec(),
+        ),
+        (200, json_headers.clone(), br#"{"code":"reset"}"#.to_vec()),
+        (
+            200,
+            json_headers,
+            br#"{"code":"already_redeemed"}"#.to_vec(),
+        ),
+    ]));
+
+    let cfg = OpenAiQuotaFetcherConfig::new(
+        ProviderAccountAffinity::new("acct-consume-status").unwrap(),
+        SecretHandleId::new("handle-consume-status").unwrap(),
+    );
+    let fetcher = OpenAiQuotaFetcher::new(cfg, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+
+    for (expected_status, expected_code) in [
+        (500u16, "http_500"),
+        (503u16, "http_503"),
+        (403u16, "http_403"),
+    ] {
+        let res = fetcher
+            .consume_codex_reset_credit("cred_err", "req_err")
+            .await
+            .unwrap();
+        assert!(
+            !res.ok,
+            "non-2xx HTTP {expected_status} with `reset` code must fail closed"
+        );
+        assert_eq!(res.status, expected_status);
+        assert_eq!(res.code, expected_code);
+    }
+
+    let conflict = fetcher
+        .consume_codex_reset_credit("cred_conflict", "req_conflict")
+        .await
+        .unwrap();
+    assert!(!conflict.ok);
+    assert_eq!(conflict.status, 409);
+    assert_eq!(conflict.code, "already_redeemed");
+
+    let no_credit = fetcher
+        .consume_codex_reset_credit("cred_none", "req_none")
+        .await
+        .unwrap();
+    assert!(!no_credit.ok);
+    assert_eq!(no_credit.status, 400);
+    assert_eq!(no_credit.code, "no_credit");
+
+    let ok_reset = fetcher
+        .consume_codex_reset_credit("cred_ok", "req_ok")
+        .await
+        .unwrap();
+    assert!(ok_reset.ok);
+    assert_eq!(ok_reset.status, 200);
+    assert_eq!(ok_reset.code, "reset");
+
+    let ok_noop = fetcher
+        .consume_codex_reset_credit("cred_noop", "req_noop")
+        .await
+        .unwrap();
+    assert!(!ok_noop.ok);
+    assert_eq!(ok_noop.status, 200);
+    assert_eq!(ok_noop.code, "already_redeemed");
+}
+
+#[test]
+fn responses_compaction_parser_rejects_empty_compaction_summary_items() {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-empty-summary").unwrap(),
+        SecretHandleId::new("handle-empty-summary").unwrap(),
+    );
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+    let encoded = encode_responses_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &ResponsesCompactionOptions::new(),
+    )
+    .unwrap();
+
+    for empty_payload in [
+        br#"{"id":"cmp_empty_0","output":[{"type":"compaction_summary"}]}"#.as_slice(),
+        br#"{"id":"cmp_empty_1","output":[{"type":"compaction_summary","summary":""}]}"#.as_slice(),
+        br#"{"id":"cmp_empty_2","output":[{"type":"compaction_summary","summary":"   ","text":"  ","encrypted_content":""}]}"#.as_slice(),
+        br#"{"id":"cmp_empty_3","output":[{"type":"compaction_summary","encrypted_content":"   "}]}"#.as_slice(),
+        br#"{"id":"cmp_empty_4","output":[{"type":"compaction","encrypted_content":"   "}]}"#.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                parse_responses_compaction_response(empty_payload, TurnId::new(1), &encoded, None),
+                Err(OpenAiError::MalformedResponse(_))
+            ),
+            "empty compaction item must fail closed"
+        );
+    }
+
+    // Empty `summary` falls back cleanly to non-empty `text`.
+    let text_fallback = br#"{"id":"cmp_text_ok","output":[{"type":"compaction_summary","id":"sum_text","summary":"","text":"Fallback summary text"}]}"#;
+    let parsed_text =
+        parse_responses_compaction_response(text_fallback, TurnId::new(1), &encoded, None).unwrap();
+    assert_eq!(
+        parsed_text.compaction_item,
+        ResponsesCompactionItem::CompactionSummary {
+            id: Some("sum_text".to_owned()),
+            summary: Some("Fallback summary text".to_owned()),
+            encrypted_content: None,
+        }
+    );
+
+    // Encrypted-only `compaction_summary` succeeds cleanly.
+    let encrypted_only = br#"{"id":"cmp_enc_ok","output":[{"type":"compaction_summary","id":"sum_enc","encrypted_content":"enc_summary_blob"}]}"#;
+    let parsed_enc =
+        parse_responses_compaction_response(encrypted_only, TurnId::new(1), &encoded, None)
+            .unwrap();
+    assert_eq!(
+        parsed_enc.compaction_item,
+        ResponsesCompactionItem::CompactionSummary {
+            id: Some("sum_enc".to_owned()),
+            summary: None,
+            encrypted_content: Some("enc_summary_blob".to_owned()),
+        }
+    );
+
+    // An empty `compaction_summary` alongside a valid `compaction` item is stripped from
+    // `replacement_history` instead of being forwarded verbatim.
+    let mixed = br#"{"id":"cmp_mixed","output":[{"type":"compaction_summary"},{"type":"compaction","id":"cmp_valid","encrypted_content":"enc_real"}]}"#;
+    let parsed_mixed =
+        parse_responses_compaction_response(mixed, TurnId::new(1), &encoded, None).unwrap();
+    assert_eq!(parsed_mixed.replacement_history.len(), 1);
+    assert_eq!(
+        parsed_mixed.compaction_item,
+        ResponsesCompactionItem::EncryptedCompaction {
+            id: Some("cmp_valid".to_owned()),
+            encrypted_content: "enc_real".to_owned(),
+            created_by: None,
+        }
+    );
+}
+
+#[test]
+fn codex_quota_endpoint_resolvers_strip_sibling_wham_suffixes_without_double_paths() {
+    let expected_usage = "https://chatgpt.com/backend-api/wham/usage";
+    let expected_credits = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+    let expected_consume = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
+
+    for input in [
+        "https://chatgpt.com/backend-api",
+        "https://chatgpt.com/backend-api/",
+        "https://chatgpt.com/backend-api/codex",
+        "https://chatgpt.com/backend-api/codex/responses",
+        "https://chatgpt.com/backend-api/codex/responses/compact",
+        "https://chatgpt.com/backend-api/wham",
+        "https://chatgpt.com/backend-api/wham/",
+        expected_usage,
+        "https://chatgpt.com/backend-api/wham/usage/",
+        expected_credits,
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/",
+        expected_consume,
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume/",
+    ] {
+        assert_eq!(
+            resolve_codex_usage_endpoint(input),
+            expected_usage,
+            "resolve_codex_usage_endpoint failed for `{input}`"
+        );
+        assert_eq!(
+            resolve_codex_reset_credits_endpoint(input),
+            expected_credits,
+            "resolve_codex_reset_credits_endpoint failed for `{input}`"
+        );
+        assert_eq!(
+            resolve_codex_reset_credits_consume_endpoint(input),
+            expected_consume,
+            "resolve_codex_reset_credits_consume_endpoint failed for `{input}`"
+        );
+    }
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let fetcher = OpenAiQuotaFetcher::new(
+        OpenAiQuotaFetcherConfig::with_base_url(
+            expected_usage,
+            ProviderAccountAffinity::new("acct-wham-sibling").unwrap(),
+            SecretHandleId::new("handle-wham-sibling").unwrap(),
+        ),
+        broker,
+    )
+    .unwrap();
+    assert_eq!(
+        fetcher.build_codex_usage_request().unwrap().url,
+        expected_usage
+    );
+    assert_eq!(
+        fetcher.build_codex_reset_credits_request().unwrap().url,
+        expected_credits
+    );
+    assert_eq!(
+        fetcher
+            .build_codex_reset_consume_request("cred_1", "req_1")
+            .unwrap()
+            .url,
+        expected_consume
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_refusal_and_content_filter_isolate_held_back_think_splitter_bytes() {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-chat-refusal").unwrap(),
+        SecretHandleId::new("handle-chat-refusal").unwrap(),
+    );
+    let ctx = sample_parse_ctx(&cfg);
+    let id_alloc = LogicalCallIdAllocator::default();
+
+    // Trailing partial `<think>` prefix held in ThinkTagStreamSplitter must NOT flush as a
+    // visible `TextDelta` when the turn ends with `content_filter` or `refusal`.
+    let content_filter_sse = concat!(
+        "data: {\"id\":\"chat_cf_hold\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<thi\"}}]}\n\n",
+        "data: {\"id\":\"chat_cf_hold\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let refusal_sse = concat!(
+        "data: {\"id\":\"chat_ref_hold\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<thi\"}}]}\n\n",
+        "data: {\"id\":\"chat_ref_hold\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Blocked by safety policy.\"},\"finish_reason\":\"refusal\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    for (raw_sse, expected_reason) in [
+        (content_filter_sse, ProviderFinishReason::ContentFilter),
+        (refusal_sse, ProviderFinishReason::Refusal),
+    ] {
+        let cb_seen = Arc::new(Mutex::new(String::new()));
+        let cb_clone = Arc::clone(&cb_seen);
+        let cb: oms_provider_openai::ThinkingCallback = Arc::new(move |delta: &str| {
+            cb_clone.lock().unwrap().push_str(delta);
+        });
+        let (tx, rx) = mpsc::channel(32);
+        let result = parse_chat_completions_stream_with_guard(
+            raw_sse.as_bytes(),
+            &ctx,
+            &id_alloc,
+            &tx,
+            Some(&cb),
+            StreamGuardConfig::default(),
+        )
+        .await
+        .expect("filtered/refused turn must isolate cleanly");
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason);
+        assert_eq!(result.assistant_content, Vec::new());
+        assert_eq!(result.tool_calls, Vec::new());
+        assert_eq!(cb_seen.lock().unwrap().as_str(), "");
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. } | ProviderEvent::ReasoningDelta { .. }
+            )),
+            "refused/filtered turn must not flush held-back think_splitter bytes as deltas: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ProviderEvent::RefusalDiagnostic { .. }))
+        );
+    }
+
+    // A held-back `</thi` closing-tag prefix inside `<think>` that would trip
+    // `ThinkingLoopDetector` on a normal completion must NOT abort a `content_filter` or
+    // `refusal` turn with `ThinkingLoopDetected`.
+    let unit = "Rechecking the exact same reasoning step </thi";
+    let prefix_before_holdback = format!(
+        "<think>{}{}Rechecking the exact same reasoning step ",
+        unit.repeat(2),
+        unit
+    );
+    let build_loop_sse = |final_delta: Value, finish_reason: &str| {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "chat_think_hold",
+                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": prefix_before_holdback } }]
+            }),
+            json!({
+                "id": "chat_think_hold",
+                "choices": [{ "index": 0, "delta": { "content": "</thi" } }]
+            }),
+            json!({
+                "id": "chat_think_hold",
+                "choices": [{ "index": 0, "delta": final_delta, "finish_reason": finish_reason }]
+            }),
+        )
+    };
+
+    let guard_cfg = StreamGuardConfig::default().with_thinking_loop(Some(
+        ThinkingLoopConfig::new().with_exact_check_stride_bytes(1),
+    ));
+
+    // Control: on a normal `"stop"` turn, flushing the held-back `</thi` tail trips the loop detector.
+    let stop_sse = build_loop_sse(json!({}), "stop");
+    let (tx_ctrl, _rx_ctrl) = mpsc::channel(32);
+    let ctrl_err = parse_chat_completions_stream_with_guard(
+        stop_sse.as_bytes(),
+        &ctx,
+        &id_alloc,
+        &tx_ctrl,
+        None,
+        guard_cfg,
+    )
+    .await
+    .expect_err("normal stop turn must trip ThinkingLoopDetected on flushed tail");
+    assert!(ctrl_err.is_thinking_loop_detected());
+
+    // On `content_filter` and `refusal`, isolation runs BEFORE `think_splitter.finish()`, so
+    // the held-back `</thi` tail is never flushed and the turn isolates cleanly instead of aborting.
+    for (final_delta, finish_reason, expected_reason) in [
+        (
+            json!({}),
+            "content_filter",
+            ProviderFinishReason::ContentFilter,
+        ),
+        (
+            json!({ "refusal": "Policy blocked." }),
+            "refusal",
+            ProviderFinishReason::Refusal,
+        ),
+    ] {
+        let isolated_sse = build_loop_sse(final_delta, finish_reason);
+        let (tx, rx) = mpsc::channel(32);
+        let result = parse_chat_completions_stream_with_guard(
+            isolated_sse.as_bytes(),
+            &ctx,
+            &id_alloc,
+            &tx,
+            None,
+            guard_cfg,
+        )
+        .await
+        .expect("refused/filtered turn must isolate cleanly without ThinkingLoopDetected abort");
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.finish_reason, expected_reason);
+        assert_eq!(result.assistant_content, Vec::new());
+        assert_eq!(result.tool_calls, Vec::new());
+        assert!(
+            !events.iter().any(
+                |ev| matches!(ev, ProviderEvent::ReasoningDelta { delta } if delta == "</thi")
+            ),
+            "held-back closing tag prefix must not be flushed as trailing ReasoningDelta"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ProviderEvent::RefusalDiagnostic { .. }))
+        );
+    }
 }

@@ -260,7 +260,13 @@ pub fn parse_codex_compaction_response(
 
     let replacement_history: Vec<Value> = raw_output
         .iter()
-        .filter(|item| item.is_object())
+        .filter(|item| {
+            item.is_object()
+                && (!matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("compaction" | "compaction_summary")
+                ) || extract_compaction_item(item).is_some())
+        })
         .cloned()
         .collect();
 
@@ -327,7 +333,7 @@ fn extract_compaction_item(item: &Value) -> Option<CodexCompactionItem> {
             let encrypted_content = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())?
+                .filter(|value| !value.trim().is_empty())?
                 .to_owned();
             Some(CodexCompactionItem::EncryptedCompaction {
                 id,
@@ -337,9 +343,21 @@ fn extract_compaction_item(item: &Value) -> Option<CodexCompactionItem> {
         "compaction_summary" => {
             let summary = item
                 .get("summary")
-                .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                })
                 .map(ToOwned::to_owned);
+            let has_encrypted_content = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty());
+            if summary.is_none() && !has_encrypted_content {
+                return None;
+            }
             Some(CodexCompactionItem::CompactionSummary { id, summary })
         }
         _ => None,

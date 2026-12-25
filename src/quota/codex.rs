@@ -55,7 +55,8 @@ pub struct CodexResetCreditList {
 /// Outcome of `POST /wham/rate-limit-reset-credits/consume`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexResetConsumeResult {
-    /// `true` strictly when `code == "reset"` (a rate-limit window was actually reset).
+    /// `true` strictly when HTTP status is 2xx and `code == "reset"` (a rate-limit window was
+    /// actually reset).
     pub ok: bool,
     /// Backend business outcome code (`"reset"`, `"already_redeemed"`, `"no_credit"`,
     /// `"nothing_to_reset"`, or `"http_<status>"`).
@@ -325,6 +326,7 @@ pub(super) fn parse_codex_reset_consume_json(
     json_bytes: &[u8],
     status: u16,
 ) -> CodexResetConsumeResult {
+    let is_success_status = (200..300).contains(&status);
     let parsed_code = serde_json::from_slice::<Value>(json_bytes)
         .ok()
         .and_then(|val| {
@@ -334,15 +336,16 @@ pub(super) fn parse_codex_reset_consume_json(
                 .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned)
         });
-    let code = parsed_code.unwrap_or_else(|| {
-        if (200..300).contains(&status) {
-            "reset".to_owned()
-        } else {
+    let code = match parsed_code {
+        Some(raw) if !is_success_status && raw.eq_ignore_ascii_case("reset") => {
             format!("http_{status}")
         }
-    });
+        Some(raw) => raw,
+        None if is_success_status => "reset".to_owned(),
+        None => format!("http_{status}"),
+    };
     CodexResetConsumeResult {
-        ok: code == "reset",
+        ok: is_success_status && code == "reset",
         code,
         status,
     }

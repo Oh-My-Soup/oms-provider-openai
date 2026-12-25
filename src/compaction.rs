@@ -436,7 +436,7 @@ fn extract_responses_compaction_item(
             let encrypted_content = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())?
+                .filter(|value| !value.trim().is_empty())?
                 .to_owned();
             let created_by = item
                 .get("created_by")
@@ -453,14 +453,22 @@ fn extract_responses_compaction_item(
         "compaction_summary" => {
             let summary = item
                 .get("summary")
-                .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                })
                 .map(ToOwned::to_owned);
             let encrypted_content = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.trim().is_empty())
                 .map(ToOwned::to_owned);
+            if summary.is_none() && encrypted_content.is_none() {
+                return None;
+            }
             Some(ResponsesCompactionItem::CompactionSummary {
                 id,
                 summary,
