@@ -1,0 +1,1799 @@
+//! Integration tests for the `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend:
+//! endpoint resolution, identity/security validation (`R19`), request transformation, attestation
+//! headers, remote compaction (`/responses/compact`), and loopback HTTP streaming behind a
+//! scoped credential broker boundary.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
+    ContentBlock, ContentDigest, CredentialScope, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, ModuleId,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayAttachment, ReplayMode, RunId,
+    SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput,
+    ToolResultBlock, TurnId,
+};
+use oms_provider_openai::{
+    AnyOpenAiProvider, CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId,
+    CodexAttestationProvider, CodexCompactionItem, CodexCompactionOptions,
+    CodexCompactionReplayPayload, CodexReasoningSummary, CodexResponsesConfig,
+    CodexResponsesProvider, CodexTextVerbosity, DEFAULT_CODEX_COMPACT_ENDPOINT,
+    DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail,
+    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
+    ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID, ReplayPayloadStore, RetryPolicy,
+    SignedReasoningPayload, StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
+    encode_codex_compaction_request, encode_codex_responses_request_with_options,
+    is_official_codex_endpoint, normalize_codex_reasoning_effort, parse_codex_compaction_response,
+    resolve_codex_compact_endpoint, resolve_codex_responses_endpoint, sanitize_codex_call_id,
+};
+use oms_provider_support::store_verified_payload;
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
+
+// ============================================================================
+// Self-Contained Scoped Loopback Broker Fixture (Zero `oms-engine` Dev-Dep)
+// ============================================================================
+
+#[derive(Clone)]
+struct RegisteredTestSecret {
+    value: String,
+    allowed_origins: Vec<String>,
+    allowed_paths: Vec<String>,
+    scope: Option<CredentialScope>,
+}
+
+#[derive(Default)]
+struct LoopbackCredentialBroker {
+    secrets: Mutex<BTreeMap<SecretHandleId, RegisteredTestSecret>>,
+}
+
+impl LoopbackCredentialBroker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn register_secret(
+        &self,
+        handle: SecretHandleId,
+        value: impl Into<String>,
+        allowed_origins: Vec<String>,
+        allowed_paths: Vec<String>,
+        scope: CredentialScope,
+    ) {
+        self.secrets.lock().unwrap().insert(
+            handle,
+            RegisteredTestSecret {
+                value: value.into(),
+                allowed_origins,
+                allowed_paths,
+                scope: Some(scope),
+            },
+        );
+    }
+}
+
+fn split_http_url(url: &str) -> Result<(String, String, String), SdkError> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        SdkError::InvalidArgument(format!("loopback broker requires http://: {url}"))
+    })?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (
+            rest.get(..idx).unwrap_or_default().to_owned(),
+            rest.get(idx..).unwrap_or("/").to_owned(),
+        ),
+        None => (rest.to_owned(), "/".to_owned()),
+    };
+    let origin = format!("http://{host_port}");
+    Ok((origin, host_port, path))
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LoopbackCredentialBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "LoopbackCredentialBroker only supports streaming requests".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (origin, host_port, path) = split_http_url(&req.url)?;
+        let mut headers = req.headers.clone();
+
+        if let Some(ref handle) = req.secret_handle {
+            let entry = self
+                .secrets
+                .lock()
+                .unwrap()
+                .get(handle)
+                .cloned()
+                .ok_or_else(|| SdkError::NotFound(format!("unknown secret handle: {handle}")))?;
+            if !entry
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == &origin)
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "origin `{origin}` not allowed"
+                )));
+            }
+            if !entry
+                .allowed_paths
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "path `{path}` not allowed"
+                )));
+            }
+            if entry.scope.as_ref() != req.credential_scope.as_ref() {
+                return Err(SdkError::CapabilityDenied(
+                    "credential scope mismatch".to_owned(),
+                ));
+            }
+            if let Some(ref header_name) = req.credential_header {
+                let prefix = req.credential_prefix.as_deref().unwrap_or("");
+                headers.insert(header_name.clone(), format!("{prefix}{}", entry.value));
+            }
+        }
+
+        let mut stream = TcpStream::connect(&host_port)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let mut wire = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            req.method,
+            path,
+            host_port,
+            req.body.len()
+        );
+        for (name, value) in &headers {
+            wire.push_str(name);
+            wire.push_str(": ");
+            wire.push_str(value);
+            wire.push_str("\r\n");
+        }
+        wire.push_str("\r\n");
+        stream
+            .write_all(wire.as_bytes())
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+        stream
+            .write_all(&req.body)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let mut raw_response = Vec::new();
+        stream
+            .read_to_end(&mut raw_response)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let header_end = raw_response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| SdkError::Internal("malformed mock HTTP response".to_owned()))?;
+        let head = String::from_utf8_lossy(raw_response.get(..header_end).unwrap_or_default());
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(500);
+        let mut resp_headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                resp_headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
+            }
+        }
+
+        let body_bytes = raw_response
+            .get(header_end.saturating_add(4)..)
+            .unwrap_or_default();
+        let is_chunked = resp_headers
+            .get("transfer-encoding")
+            .is_some_and(|val| val.to_ascii_lowercase().contains("chunked"));
+        let decoded_chunks = if is_chunked {
+            decode_chunked_body(body_bytes)
+        } else if body_bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![body_bytes.to_vec()]
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            for chunk in decoded_chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers: resp_headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+fn decode_chunked_body(mut rest: &[u8]) -> Vec<Vec<u8>> {
+    let mut chunks = Vec::new();
+    while let Some(pos) = rest.windows(2).position(|window| window == b"\r\n") {
+        let size_str = String::from_utf8_lossy(rest.get(..pos).unwrap_or_default());
+        let Ok(size) = usize::from_str_radix(size_str.trim(), 16) else {
+            break;
+        };
+        rest = rest.get(pos.saturating_add(2)..).unwrap_or_default();
+        if size == 0 {
+            break;
+        }
+        let data = rest.get(..size).unwrap_or_default().to_vec();
+        chunks.push(data);
+        rest = rest.get(size.saturating_add(2)..).unwrap_or_default();
+    }
+    chunks
+}
+
+// ============================================================================
+// Local Mock HTTP/1.1 Server Fixture (Real TCP Loopback)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CapturedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct MockHttpReply {
+    status_line: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct LocalCodexMockServer {
+    base_url: String,
+    captured: Arc<Mutex<Vec<CapturedHttpRequest>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl LocalCodexMockServer {
+    async fn start(replies: Vec<MockHttpReply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured.clone();
+        let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let next_reply = queue.lock().unwrap().pop_front();
+                let Some(reply) = next_reply else {
+                    break;
+                };
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let captured_req = read_http_request(&mut socket).await;
+                captured_clone.lock().unwrap().push(captured_req);
+
+                let mut head = format!("HTTP/1.1 {}\r\n", reply.status_line);
+                for (name, value) in &reply.headers {
+                    head.push_str(name);
+                    head.push_str(": ");
+                    head.push_str(value);
+                    head.push_str("\r\n");
+                }
+                head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                socket.write_all(head.as_bytes()).await.unwrap();
+                for chunk in &reply.chunks {
+                    let chunk_head = format!("{:x}\r\n", chunk.len());
+                    socket.write_all(chunk_head.as_bytes()).await.unwrap();
+                    socket.write_all(chunk).await.unwrap();
+                    socket.write_all(b"\r\n").await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+
+        Self {
+            base_url,
+            captured,
+            handle,
+        }
+    }
+
+    fn captured(&self) -> Vec<CapturedHttpRequest> {
+        self.captured.lock().unwrap().clone()
+    }
+
+    async fn finish(self) {
+        self.handle.await.unwrap();
+    }
+}
+
+async fn read_http_request(socket: &mut TcpStream) -> CapturedHttpRequest {
+    let mut raw = Vec::new();
+    let mut scratch = [0u8; 4096];
+    let header_end = loop {
+        let bytes_read = socket.read(&mut scratch).await.unwrap();
+        assert!(bytes_read > 0, "unexpected EOF while reading HTTP headers");
+        raw.extend_from_slice(&scratch[..bytes_read]);
+        if let Some(pos) = find_crlf_crlf(&raw) {
+            break pos;
+        }
+    };
+
+    let header_text = std::str::from_utf8(&raw[..header_end]).unwrap();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap().to_owned();
+    let path = parts.next().unwrap().to_owned();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|val| val.parse().ok())
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len().saturating_sub(body_start) < content_length {
+        let bytes_read = socket.read(&mut scratch).await.unwrap();
+        if bytes_read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&scratch[..bytes_read]);
+    }
+    let body = raw[body_start..body_start + content_length].to_vec();
+
+    CapturedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }
+}
+
+fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn sample_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(1),
+        attempt_id: AttemptId::initial(),
+        model: "gpt-5.4".to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: Some(PromptCacheRoutingKey::new("codex-session-key").unwrap()),
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-codex").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"codex-plan"),
+    }
+}
+
+fn user_message(entry_id: u64, text: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(1),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    events
+}
+
+// ============================================================================
+// Endpoint Resolution, Identity Validation & Redaction
+// ============================================================================
+
+#[test]
+fn codex_endpoint_resolution_and_official_origin_boundary_checks() {
+    assert_eq!(
+        resolve_codex_responses_endpoint(""),
+        DEFAULT_CODEX_RESPONSES_ENDPOINT
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://chatgpt.com/backend-api/"),
+        "https://chatgpt.com/backend-api/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://chatgpt.com/backend-api/codex"),
+        "https://chatgpt.com/backend-api/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://chatgpt.com/backend-api/codex/responses"),
+        "https://chatgpt.com/backend-api/codex/responses"
+    );
+
+    assert_eq!(
+        resolve_codex_compact_endpoint(""),
+        DEFAULT_CODEX_COMPACT_ENDPOINT
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://chatgpt.com/backend-api/codex/responses"),
+        "https://chatgpt.com/backend-api/codex/responses/compact"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("http://127.0.0.1:8080"),
+        "http://127.0.0.1:8080/codex/responses/compact"
+    );
+
+    assert!(is_official_codex_endpoint(DEFAULT_CODEX_RESPONSES_ENDPOINT));
+    assert!(is_official_codex_endpoint(
+        "https://chatgpt.com/backend-api"
+    ));
+    assert!(!is_official_codex_endpoint(
+        "http://chatgpt.com/backend-api/codex/responses"
+    ));
+    assert!(!is_official_codex_endpoint(
+        "https://chatgpt.com.evil.example/backend-api/codex/responses"
+    ));
+    assert!(!is_official_codex_endpoint(
+        "https://chatgpt.com/backend-api-evil/codex/responses"
+    ));
+
+    assert_eq!(codex_routing_hint("gpt-5.4", None), "model=gpt-5.4");
+    assert_eq!(
+        codex_routing_hint("gpt-5.4", Some("priority")),
+        "model=gpt-5.4;tier=priority"
+    );
+}
+
+#[test]
+fn codex_identities_and_attestation_reject_header_injection_and_redact_debug() {
+    let account = ChatGptAccountId::new("acct_codex_workspace_99").unwrap();
+    assert_eq!(account.as_str(), "acct_codex_workspace_99");
+    assert!(!format!("{account:?}").contains("acct_codex_workspace_99"));
+    assert!(ChatGptAccountId::new("").is_err());
+    assert!(ChatGptAccountId::new(" leading").is_err());
+    assert!(ChatGptAccountId::new("acct\r\nX-Evil: 1").is_err());
+
+    let attestation = StaticCodexAttestationProvider::new("attest-secret-envelope-xyz").unwrap();
+    assert!(!format!("{attestation:?}").contains("attest-secret-envelope-xyz"));
+    assert!(StaticCodexAttestationProvider::new("").is_err());
+    assert!(StaticCodexAttestationProvider::new("bad\nheader").is_err());
+
+    // `no_constraint` residency sentinel is automatically stripped so Codex never answers 404.
+    let cfg = CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("codex-acct-1").unwrap(),
+        SecretHandleId::new("codex-oauth-handle").unwrap(),
+    )
+    .with_residency("no_constraint");
+    assert_eq!(cfg.residency, None);
+    assert!(cfg.validate().is_ok());
+
+    let bad_redirect = cfg.with_redirect_policy(RedirectPolicy::AllowListedOrigins {
+        origins: vec!["https://evil.example".to_owned()],
+    });
+    assert!(bad_redirect.validate().is_err());
+}
+
+// ============================================================================
+// Codex Request Transformer & Call-ID Sanitization
+// ============================================================================
+
+#[test]
+fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_params() {
+    assert_eq!(normalize_codex_reasoning_effort("none"), Some("none"));
+    assert_eq!(normalize_codex_reasoning_effort("high"), Some("high"));
+    assert_eq!(normalize_codex_reasoning_effort("max"), Some("xhigh"));
+    assert_eq!(normalize_codex_reasoning_effort("off"), None);
+
+    assert_eq!(sanitize_codex_call_id("call_valid_01"), "call_valid_01");
+    let oversized = "x".repeat(90);
+    let sanitized_long = sanitize_codex_call_id(&oversized);
+    assert!(sanitized_long.len() <= 64);
+    assert!(
+        sanitized_long
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    );
+
+    let png_bytes = b"\x89PNG\r\n\x1a\ncodex-image";
+    let img_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(png_bytes));
+    let mut img_resolver = InMemoryImagePayloadResolver::new();
+    img_resolver.insert(img_ref.clone(), png_bytes.to_vec());
+
+    let cfg = CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("codex-acct").unwrap(),
+        SecretHandleId::new("codex-oauth-handle").unwrap(),
+    )
+    .with_chatgpt_account_id(ChatGptAccountId::new("acct_ws_1").unwrap())
+    .with_instructions_override("Base Codex instructions.")
+    .with_reasoning_effort("high")
+    .with_reasoning_summary(Some(CodexReasoningSummary::Concise))
+    .with_text_verbosity(CodexTextVerbosity::Medium)
+    .with_extra_include(vec![
+        "reasoning.encrypted_content".to_owned(),
+        "web_search_call.action.sources".to_owned(),
+    ]);
+
+    let plan = sample_plan(vec![
+        CanonicalMessage {
+            entry_id: 1,
+            parent_entry_id: None,
+            turn_id: TurnId::new(1),
+            role: MessageRole::System,
+            content: vec![ContentBlock::Text {
+                text: "System rule hoisted into instructions.".to_owned(),
+            }],
+            created_at_unix_ms: 1_700_000_000_001,
+            injection_receipts: Vec::new(),
+        },
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "Analyze screenshot".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: img_ref,
+                    media_type: "image/png".to_owned(),
+                },
+            ],
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+    ]);
+
+    let sampling = SamplingParams::new()
+        .with_temperature(0.7)
+        .unwrap()
+        .with_top_p(0.8)
+        .unwrap()
+        .with_max_output_tokens(4096)
+        .unwrap()
+        .with_stop_sequences(vec!["END".to_owned()])
+        .unwrap();
+    let req_opts = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent)
+        .with_sampling(sampling)
+        .unwrap();
+
+    let encode_opts = EncodeOptions::new(1_700_000_000_500)
+        .with_image_resolver(&img_resolver)
+        .with_image_detail(ImageDetail::High)
+        .with_request_options(&req_opts);
+
+    let encoded = encode_codex_responses_request_with_options(&cfg, &plan, &encode_opts).unwrap();
+    let body = &encoded.body;
+
+    assert_eq!(body["model"], "gpt-5.4");
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(
+        body["instructions"],
+        "Base Codex instructions.\n\nSystem rule hoisted into instructions."
+    );
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["reasoning"]["summary"], "concise");
+    assert_eq!(body["text"]["verbosity"], "medium");
+    assert_eq!(
+        body["include"],
+        json!([
+            "reasoning.encrypted_content",
+            "web_search_call.action.sources"
+        ])
+    );
+    assert_eq!(body["service_tier"], "priority");
+    assert_eq!(body["prompt_cache_retention"], "24h");
+    assert_eq!(body["prompt_cache_key"], "codex-session-key");
+
+    // Unsupported Codex parameters are strictly stripped!
+    assert!(body.get("previous_response_id").is_none());
+    assert!(body.get("max_output_tokens").is_none());
+    assert!(body.get("max_completion_tokens").is_none());
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("top_p").is_none());
+    assert!(body.get("stop").is_none());
+
+    // System message was hoisted out of `input`; only the user multimodal message remains.
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[0]["content"][1]["type"], "input_image");
+    assert_eq!(input[0]["content"][1]["detail"], "high");
+
+    // Responses Lite mode moves instructions + tools into leading developer items and strips image detail.
+    let lite_cfg = cfg.with_responses_lite(true);
+    let lite_encoded =
+        encode_codex_responses_request_with_options(&lite_cfg, &plan, &encode_opts).unwrap();
+    let lite_body = &lite_encoded.body;
+    assert!(lite_body.get("instructions").is_none());
+    assert!(lite_body.get("tools").is_none());
+    assert_eq!(lite_body["parallel_tool_calls"], false);
+    assert_eq!(lite_body["tool_choice"], "auto");
+    assert_eq!(lite_body["reasoning"]["context"], "all_turns");
+    let lite_input = lite_body["input"].as_array().unwrap();
+    assert_eq!(lite_input[0]["type"], "additional_tools");
+    assert_eq!(lite_input[1]["role"], "developer");
+    assert!(lite_input[2]["content"][1].get("detail").is_none());
+}
+
+// ============================================================================
+// End-to-End Local Mock HTTP Server + Scoped Loopback Broker
+// ============================================================================
+
+struct FailingAttestationProvider;
+
+#[async_trait]
+impl CodexAttestationProvider for FailingAttestationProvider {
+    async fn attestation_header(
+        &self,
+        _account_id: &ChatGptAccountId,
+    ) -> Result<Option<String>, OpenAiError> {
+        Ok(Some("bad\r\nX-Injected: 1".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn codex_streams_sse_with_brokered_oauth_headers_retry_and_attestation_over_local_http_server()
+ {
+    let raw_oauth_token = "eyJ.codex-oauth-access-secret-never-in-provider-struct.sig";
+    let reasoning_item = r#"{"type":"reasoning","id":"rs_codex_1","summary":[{"type":"summary_text","text":"Checking"}],"encrypted_content":"enc_codex_blob_01"}"#;
+    let sse_chunk_1 = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex_live\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Hello from \"}\n\n"
+    );
+    let sse_chunk_2 = format!(
+        "event: response.output_item.done\n\
+data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{reasoning_item}}}\n\n\
+event: response.output_text.delta\n\
+data: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Codex!\"}}\n\n\
+event: response.completed\n\
+data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_codex_live\",\"status\":\"completed\",\"store\":false,\"usage\":{{\"input_tokens\":22,\"output_tokens\":7,\"output_tokens_details\":{{\"reasoning_tokens\":3}}}}}}}}\n\n"
+    );
+
+    let server = LocalCodexMockServer::start(vec![
+        // Attempt 1: transient 429 with Retry-After: 0 triggers pre-delta retry!
+        MockHttpReply {
+            status_line: "429 Too Many Requests",
+            headers: vec![("Content-Type", "application/json"), ("Retry-After", "0")],
+            chunks: vec![
+                br#"{"error":{"code":"rate_limit_exceeded","message":"Try again"}}"#.to_vec(),
+            ],
+        },
+        // Attempt 2: real chunked SSE streaming response!
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![sse_chunk_1.as_bytes().to_vec(), sse_chunk_2.into_bytes()],
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-primary").unwrap();
+    let secret_handle = SecretHandleId::new("codex-oauth-live-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        raw_oauth_token,
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
+
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
+            .with_chatgpt_account_id(ChatGptAccountId::new("acct_live_987").unwrap())
+            .with_residency("eu")
+            .with_instructions_override("Be concise.")
+            .with_reasoning_effort("medium")
+            .with_retry_policy(
+                RetryPolicy::default()
+                    .with_max_attempts(3)
+                    .with_base_delay(Duration::from_millis(1))
+                    .with_max_delay(Duration::from_millis(10)),
+            );
+
+    // Ensure raw OAuth token NEVER exists in config Debug or JSON!
+    assert!(!format!("{cfg:?}").contains(raw_oauth_token));
+    assert!(
+        !serde_json::to_string(&cfg)
+            .unwrap()
+            .contains(raw_oauth_token)
+    );
+
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let attestation = Arc::new(StaticCodexAttestationProvider::new("oai-attest-v1-token").unwrap());
+    let codex_provider = CodexResponsesProvider::new(cfg.clone(), broker.clone())
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)))
+        .with_replay_store(replay_store.clone())
+        .with_attestation_provider(attestation);
+
+    let any_provider = AnyOpenAiProvider::from(codex_provider);
+    assert_eq!(any_provider.api_kind(), OpenAiApiKind::CodexResponses);
+    let dyn_provider: Arc<dyn ModelProvider> = any_provider.into_arc_provider();
+
+    let plan = sample_plan(vec![user_message(1, "Say hi")]);
+    let options = ModelRequestOptions::new().with_service_tier(ServiceTier::Fast);
+    let (tx, rx) = mpsc::channel(32);
+    let result = dyn_provider
+        .stream_turn_with_options(plan.with_options(options), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(captured.len(), 2, "429 attempt 1 + 200 SSE attempt 2");
+    for req in &captured {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/codex/responses");
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer eyJ.codex-oauth-access-secret-never-in-provider-struct.sig")
+        );
+        assert_eq!(
+            req.headers
+                .get(codex_headers::ACCOUNT_ID)
+                .map(String::as_str),
+            Some("acct_live_987")
+        );
+        assert_eq!(
+            req.headers
+                .get(codex_headers::ORIGINATOR)
+                .map(String::as_str),
+            Some(CODEX_ORIGINATOR)
+        );
+        assert_eq!(
+            req.headers.get(codex_headers::VERSION).map(String::as_str),
+            Some(CODEX_CLIENT_VERSION)
+        );
+        assert_eq!(
+            req.headers
+                .get(codex_headers::ROUTING_HINT)
+                .map(String::as_str),
+            Some("model=gpt-5.4;tier=priority")
+        );
+        assert_eq!(
+            req.headers
+                .get(codex_headers::RESIDENCY)
+                .map(String::as_str),
+            Some("eu")
+        );
+        assert_eq!(
+            req.headers
+                .get(codex_headers::ATTESTATION)
+                .map(String::as_str),
+            Some("oai-attest-v1-token")
+        );
+        assert_eq!(
+            req.headers
+                .get(codex_headers::SESSION_ID)
+                .map(String::as_str),
+            Some("codex-session-key")
+        );
+        let wire_body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(wire_body["store"], false);
+        assert_eq!(wire_body["stream"], true);
+        assert_eq!(wire_body["service_tier"], "priority");
+        assert_eq!(wire_body["instructions"], "Be concise.");
+        assert_eq!(wire_body["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    assert_eq!(result.response_id.as_deref(), Some("resp_codex_live"));
+    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        result.continuation, None,
+        "Codex store:false must never mint a continuation"
+    );
+    assert!(result.assistant_content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Text { text } if text == "Hello from Codex!"
+    )));
+    assert!(result.replay_attachments.iter().any(|att| {
+        att.replay_mode == ReplayMode::SignedBlock
+            && replay_store.load_bytes(&att.payload_ref).is_some()
+    }));
+
+    let text_deltas: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_deltas, vec!["Hello from ", "Codex!"]);
+
+    // Rejects malicious attestation header value containing CRLF injection fail-closed.
+    let bad_provider = CodexResponsesProvider::new(cfg, broker)
+        .unwrap()
+        .with_attestation_provider(Arc::new(FailingAttestationProvider));
+    let (tx_bad, _rx_bad) = mpsc::channel(4);
+    let err = bad_provider
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Hi")]), tx_bad)
+        .await
+        .expect_err("CRLF in attestation value must fail closed");
+    assert!(matches!(err, OpenAiError::InvalidConfig(_)));
+}
+
+// ============================================================================
+// Codex Remote Compaction Helper (`/responses/compact`)
+// ============================================================================
+
+#[tokio::test]
+async fn codex_remote_compaction_posts_to_compact_endpoint_and_persists_native_attachment() {
+    let compact_response_json = json!({
+        "output": [
+            {
+                "type": "compaction",
+                "id": "cmp_001",
+                "encrypted_content": "enc_compact_payload_abc"
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Compacted state ready." }]
+            }
+        ],
+        "usage": {
+            "input_tokens": 500,
+            "output_tokens": 40,
+            "input_tokens_details": { "cached_tokens": 200 },
+            "output_tokens_details": { "reasoning_tokens": 0 }
+        }
+    });
+
+    let server = LocalCodexMockServer::start(vec![MockHttpReply {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "application/json")],
+        chunks: vec![serde_json::to_vec(&compact_response_json).unwrap()],
+    }])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-compact-acct").unwrap();
+    let secret_handle = SecretHandleId::new("codex-compact-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-compact-token",
+        vec![server.base_url.clone()],
+        vec![
+            "/codex/responses".to_owned(),
+            "/codex/responses/compact".to_owned(),
+        ],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
+
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
+            .with_chatgpt_account_id(ChatGptAccountId::new("acct_compact_1").unwrap())
+            .with_instructions_override("Base instructions.");
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let provider = CodexResponsesProvider::new(cfg.clone(), broker)
+        .unwrap()
+        .with_replay_store(replay_store.clone());
+
+    let plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+    ]);
+    let compact_opts = CodexCompactionOptions::new()
+        .with_extra_instructions("Preserve architectural decisions.")
+        .with_operation_id("op-compact-1");
+
+    let compacted = provider.compact_remote(&plan, &compact_opts).await.unwrap();
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].path, "/codex/responses/compact");
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer oauth-compact-token")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::ACCOUNT_ID)
+            .map(String::as_str),
+        Some("acct_compact_1")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::ROUTING_HINT)
+            .map(String::as_str),
+        Some("model=gpt-5.4")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::SESSION_ID)
+            .map(String::as_str),
+        Some("codex-session-key")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::CLIENT_REQUEST_ID)
+            .map(String::as_str),
+        Some("op-compact-1")
+    );
+    let compact_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(compact_body["model"], "gpt-5.4");
+    assert_eq!(
+        compact_body["instructions"],
+        "Base instructions.\n\nPreserve architectural decisions."
+    );
+    assert!(compact_body.get("stream").is_none());
+
+    assert_eq!(compacted.replacement_history.len(), 2);
+    assert_eq!(
+        compacted.compaction_item,
+        CodexCompactionItem::EncryptedCompaction {
+            id: Some("cmp_001".to_owned()),
+            encrypted_content: "enc_compact_payload_abc".to_owned(),
+        }
+    );
+    assert_eq!(compacted.usage.unwrap().input_tokens, 500);
+    let attachment = compacted
+        .replay_attachment
+        .expect("NativeCompaction attachment must be persisted");
+    assert_eq!(attachment.replay_mode, ReplayMode::NativeCompaction);
+    let stored_bytes = replay_store
+        .load_bytes(&attachment.payload_ref)
+        .expect("stored compaction payload bytes");
+    let decoded: CodexCompactionReplayPayload = serde_json::from_slice(&stored_bytes).unwrap();
+    assert_eq!(decoded.compaction_item, compacted.compaction_item);
+    assert_eq!(decoded.operation_id.as_deref(), Some("op-compact-1"));
+
+    // Malformed compaction response missing compaction item fails closed.
+    let encoded_req = encode_codex_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &compact_opts,
+    )
+    .unwrap();
+    let bad_resp = br#"{"output":[{"type":"message","role":"assistant","content":[]}]}"#;
+    let err = parse_codex_compaction_response(bad_resp, TurnId::new(1), &encoded_req, None)
+        .expect_err("compaction response without compaction item must fail closed");
+    assert!(matches!(err, OpenAiError::MalformedResponse(_)));
+
+    // Projection constraints protect compatible NativeCompaction attachments.
+    let mut plan_with_compaction = plan;
+    plan_with_compaction.replay_attachments = vec![attachment];
+    let constraints = provider.compute_projection_constraints(&plan_with_compaction);
+    assert!(
+        !constraints.protected_spans.is_empty(),
+        "NativeCompaction attachment must register a protected span"
+    );
+}
+
+#[tokio::test]
+async fn codex_omits_attestation_without_account_id_and_replays_encrypted_reasoning_verbatim() {
+    let raw_reasoning_item = r#"{"type":"reasoning", "id":"rs_codex_v", "summary":[{"type":"summary_text","text":"Think"}], "encrypted_content":"enc_verbatim_codex_\u0041"}"#;
+    let turn_1_sse = format!(
+        "event: response.created\n\
+data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_c1\",\"status\":\"in_progress\",\"store\":false}}}}\n\n\
+event: response.output_item.done\n\
+data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{raw_reasoning_item}}}\n\n\
+event: response.output_text.delta\n\
+data: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Turn 1 answer\"}}\n\n\
+event: response.completed\n\
+data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_c1\",\"status\":\"completed\",\"store\":false}}}}\n\n"
+    );
+    let turn_2_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_c2\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Turn 2 answer\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_c2\",\"status\":\"completed\",\"store\":false}}\n\n"
+    );
+
+    let server = LocalCodexMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![turn_1_sse.into_bytes()],
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![turn_2_sse.as_bytes().to_vec()],
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-no-acct").unwrap();
+    let secret_handle = SecretHandleId::new("codex-oauth-handle-2").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-token-no-acct",
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
+
+    // No `chatgpt_account_id` set, even though an attestation provider is attached:
+    // both `chatgpt-account-id` and `x-oai-attestation` must be omitted cleanly!
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
+            .with_reasoning_effort("medium");
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let provider = CodexResponsesProvider::new(cfg, broker)
+        .unwrap()
+        .with_replay_store(replay_store)
+        .with_attestation_provider(Arc::new(FailingAttestationProvider));
+
+    let plan_1 = sample_plan(vec![user_message(1, "First question")]);
+    let (tx_1, _rx_1) = mpsc::channel(16);
+    let result_1 = provider.stream_turn_typed(plan_1, tx_1).await.unwrap();
+
+    let mut plan_2 = sample_plan(vec![
+        user_message(1, "First question"),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: result_1.assistant_content,
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+        user_message(3, "Follow-up"),
+    ]);
+    plan_2.turn_id = TurnId::new(2);
+    plan_2.replay_attachments = result_1.replay_attachments;
+
+    let (tx_2, _rx_2) = mpsc::channel(16);
+    let result_2 = provider.stream_turn_typed(plan_2, tx_2).await.unwrap();
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(result_2.response_id.as_deref(), Some("resp_c2"));
+    assert_eq!(captured.len(), 2);
+    assert!(!captured[0].headers.contains_key(codex_headers::ACCOUNT_ID));
+    assert!(!captured[0].headers.contains_key(codex_headers::ATTESTATION));
+
+    // Turn 2 body must carry the verbatim encrypted reasoning JSON (preserving spaces and `\u0041`).
+    let turn_2_raw = String::from_utf8(captured[1].body.clone()).unwrap();
+    assert!(
+        turn_2_raw.contains(raw_reasoning_item),
+        "Codex turn 2 must replay encrypted reasoning verbatim: {turn_2_raw}"
+    );
+}
+
+// ============================================================================
+// Endpoint Validation, Stateless Guarantee & Rejected-Reasoning Fallback Tests
+// ============================================================================
+
+#[test]
+fn official_codex_endpoint_rejects_traversal_encoded_paths_backslashes_and_control_chars() {
+    for valid in [
+        "https://chatgpt.com/backend-api",
+        "https://chatgpt.com/backend-api/",
+        "https://chatgpt.com/backend-api/codex/responses",
+        "https://chatgpt.com:443/backend-api/codex/responses/compact",
+        "https://CHATGPT.COM/backend-api/codex/responses?trace=1",
+    ] {
+        assert!(
+            is_official_codex_endpoint(valid),
+            "expected official endpoint `{valid}` to pass"
+        );
+    }
+
+    for malicious in [
+        "https://chatgpt.com/backend-api/../other",
+        "https://chatgpt.com/backend-api/..",
+        "https://chatgpt.com/backend-api/../",
+        "https://chatgpt.com/backend-api/codex/../../other",
+        "https://chatgpt.com/backend-api/%2e%2e/other",
+        "https://chatgpt.com/backend-api/%2E%2E/other",
+        "https://chatgpt.com/backend-api/.%2e/other",
+        "https://chatgpt.com/backend-api/codex%2f..%2fother",
+        "https://chatgpt.com/backend-api/codex%2Fother",
+        "https://chatgpt.com/backend-api/%5c..%5cother",
+        "https://chatgpt.com/backend-api/%5Cother",
+        "https://chatgpt.com/backend-api/..\\other",
+        "https://chatgpt.com/backend-api\\..\\other",
+        "https://chatgpt.com\\backend-api/codex",
+        "https://chatgpt.com/backend-api\r\nX-Evil: 1",
+        "https://chatgpt.com/backend-api\n",
+        "https://chatgpt.com/backend-api\0",
+        "https://chatgpt.com/backend-api\x7f",
+        "https://chatgpt.com/backend-api/codex HTTP/1.1",
+        "https://user@chatgpt.com/backend-api/codex/responses",
+    ] {
+        assert!(
+            !is_official_codex_endpoint(malicious),
+            "malicious endpoint `{malicious:?}` must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_omitting_store_false_in_response_completed_never_emits_continuation_events() {
+    // Neither `response.created` nor `response.completed` echoes `"store": false`.
+    let sse_without_store_flag = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_proxy_no_store\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Stateless reply\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_proxy_no_store\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}}\n\n"
+    );
+    // Also test a non-streaming JSON body omitting `"store": false` (pre-delta EventGate staging).
+    let json_without_store_flag = json!({
+        "id": "resp_proxy_json_no_store",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "JSON stateless reply" }]
+        }],
+        "usage": { "input_tokens": 8, "output_tokens": 4 }
+    });
+
+    let server = LocalCodexMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![sse_without_store_flag.as_bytes().to_vec()],
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            chunks: vec![serde_json::to_vec(&json_without_store_flag).unwrap()],
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-stateless").unwrap();
+    let secret_handle = SecretHandleId::new("codex-stateless-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-stateless-token",
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
+
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle);
+    let provider = CodexResponsesProvider::new(cfg, broker).unwrap();
+
+    for expected_id in ["resp_proxy_no_store", "resp_proxy_json_no_store"] {
+        let (tx, rx) = mpsc::channel(32);
+        let result = provider
+            .stream_turn_typed(sample_plan(vec![user_message(1, "Hi")]), tx)
+            .await
+            .unwrap();
+        let events = drain_events(rx).await;
+
+        assert_eq!(result.response_id.as_deref(), Some(expected_id));
+        assert_eq!(result.continuation, None);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::ContinuationUpdated(_))),
+            "Codex must never emit ContinuationUpdated when response omits `store: false`"
+        );
+        let completed_events: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Completed(done) => Some(done),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed_events.len(), 1);
+        assert_eq!(
+            completed_events[0].continuation, None,
+            "Completed event must have continuation == None matching ProviderTurnResult"
+        );
+    }
+
+    server.finish().await;
+}
+
+#[test]
+fn codex_rejects_unsafe_model_values_in_config_plan_and_routing_hint_header() {
+    let affinity = ProviderAccountAffinity::new("codex-model-guard").unwrap();
+    let secret_handle = SecretHandleId::new("codex-model-guard-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+
+    let oversized_model = "m".repeat(MAX_CODEX_HEADER_BYTES + 1);
+    let hint_overflow_model = "m".repeat(MAX_CODEX_HEADER_BYTES - 2);
+    for bad_model in [
+        "",
+        "   ",
+        "gpt-5.4\r\nX-Evil: 1",
+        "gpt-5.4\n",
+        "gpt-5.4\0",
+        "gpt-5.4\x7f",
+        "gpt-5.4;tier=ultrafast",
+        oversized_model.as_str(),
+        hint_overflow_model.as_str(),
+    ] {
+        let bad_cfg = CodexResponsesConfig::new(bad_model, affinity.clone(), secret_handle.clone());
+        assert!(
+            matches!(bad_cfg.validate(), Err(OpenAiError::InvalidConfig(_))),
+            "config.validate() must reject model `{bad_model:?}`"
+        );
+        assert!(matches!(
+            CodexResponsesProvider::new(bad_cfg, broker.clone()),
+            Err(OpenAiError::InvalidConfig(_))
+        ));
+    }
+
+    // Valid config, malicious `plan.model` override must fail closed in transform, compaction, and
+    // direct `build_http_request`.
+    let valid_cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let provider = CodexResponsesProvider::new(valid_cfg.clone(), broker).unwrap();
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+
+    for bad_plan_model in [
+        "gpt-5.4\r\nX-Evil: 1",
+        "\r\n",
+        "gpt-5.4\0",
+        "gpt-5.4;tier=ultrafast",
+        oversized_model.as_str(),
+    ] {
+        let mut plan = sample_plan(vec![user_message(1, "Hi")]);
+        plan.model = bad_plan_model.to_owned();
+        assert!(
+            matches!(
+                encode_codex_responses_request_with_options(&valid_cfg, &plan, &encode_opts),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "encode_codex_responses_request_with_options must reject plan.model `{bad_plan_model:?}`"
+        );
+        assert!(
+            matches!(
+                encode_codex_compaction_request(
+                    &valid_cfg,
+                    &plan,
+                    &encode_opts,
+                    &CodexCompactionOptions::new(),
+                ),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "encode_codex_compaction_request must reject plan.model `{bad_plan_model:?}`"
+        );
+    }
+
+    // Model that fits bare `model=...` (`250` bytes) but overflows `x-codex-routing-hint` once
+    // `;tier=priority` is appended must also fail closed.
+    let mut plan_near_limit = sample_plan(vec![user_message(1, "Hi")]);
+    plan_near_limit.model = "m".repeat(MAX_CODEX_HEADER_BYTES - 10);
+    let fast_opts = ModelRequestOptions::new().with_service_tier(ServiceTier::Fast);
+    let fast_encode_opts = EncodeOptions::new(1_700_000_000_000).with_request_options(&fast_opts);
+    assert!(matches!(
+        encode_codex_responses_request_with_options(
+            &valid_cfg,
+            &plan_near_limit,
+            &fast_encode_opts
+        ),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    // Mutating `EncodedCodexRequest::effective_model` after encoding still fails closed in
+    // `build_http_request`.
+    let clean_plan = sample_plan(vec![user_message(1, "Hi")]);
+    let mut encoded =
+        encode_codex_responses_request_with_options(&valid_cfg, &clean_plan, &encode_opts).unwrap();
+    encoded.effective_model = "gpt-5.4;tier=ultrafast".to_owned();
+    assert!(matches!(
+        provider.build_http_request(&encoded, &clean_plan, None),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when_unset() {
+    let affinity = ProviderAccountAffinity::new("codex-op-id").unwrap();
+    let secret_handle = SecretHandleId::new("codex-op-id-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let provider = CodexResponsesProvider::new(cfg.clone(), broker).unwrap();
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+
+    let oversized_op_id = "o".repeat(MAX_CODEX_HEADER_BYTES + 1);
+    for bad_op_id in [
+        "",
+        "   ",
+        "op\r\nX-Evil: 1",
+        "op\n",
+        "op\0bad",
+        "op\x7f",
+        oversized_op_id.as_str(),
+    ] {
+        let opts = CodexCompactionOptions::new().with_operation_id(bad_op_id);
+        assert!(
+            matches!(
+                encode_codex_compaction_request(&cfg, &plan, &encode_opts, &opts),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "operation_id `{bad_op_id:?}` must fail closed"
+        );
+    }
+
+    // Unset operation_id falls back to session/cache routing key in `x-client-request-id` and
+    // persists `operation_id: None` in `CodexCompactionReplayPayload`.
+    let unset_encoded =
+        encode_codex_compaction_request(&cfg, &plan, &encode_opts, &CodexCompactionOptions::new())
+            .unwrap();
+    assert_eq!(unset_encoded.operation_id, None);
+    let unset_req = provider
+        .build_compaction_http_request(&unset_encoded, &plan, None)
+        .unwrap();
+    assert_eq!(
+        unset_req
+            .headers
+            .get(codex_headers::SESSION_ID)
+            .map(String::as_str),
+        Some("codex-session-key")
+    );
+    assert_eq!(
+        unset_req
+            .headers
+            .get(codex_headers::CLIENT_REQUEST_ID)
+            .map(String::as_str),
+        Some("codex-session-key")
+    );
+
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let compact_reply = serde_json::to_vec(&json!({
+        "output": [{ "type": "compaction", "id": "cmp_unset", "encrypted_content": "enc_1" }]
+    }))
+    .unwrap();
+    let parsed_unset = parse_codex_compaction_response(
+        &compact_reply,
+        TurnId::new(1),
+        &unset_encoded,
+        Some(&replay_store),
+    )
+    .unwrap();
+    let unset_bytes = replay_store
+        .load_bytes(&parsed_unset.replay_attachment.unwrap().payload_ref)
+        .unwrap();
+    let unset_payload: CodexCompactionReplayPayload = serde_json::from_slice(&unset_bytes).unwrap();
+    assert_eq!(unset_payload.operation_id, None);
+
+    // Valid operation_id is trimmed, forwarded in `x-client-request-id`, and stored in replay
+    // payload; mutating it to an invalid value after encoding still fails closed in request build.
+    let mut set_encoded = encode_codex_compaction_request(
+        &cfg,
+        &plan,
+        &encode_opts,
+        &CodexCompactionOptions::new().with_operation_id("  op-compact-42  "),
+    )
+    .unwrap();
+    assert_eq!(set_encoded.operation_id.as_deref(), Some("op-compact-42"));
+    let set_req = provider
+        .build_compaction_http_request(&set_encoded, &plan, None)
+        .unwrap();
+    assert_eq!(
+        set_req
+            .headers
+            .get(codex_headers::CLIENT_REQUEST_ID)
+            .map(String::as_str),
+        Some("op-compact-42")
+    );
+    set_encoded.operation_id = Some("bad\r\nX-Injected: 1".to_owned());
+    assert!(matches!(
+        provider.build_compaction_http_request(&set_encoded, &plan, None),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+}
+
+#[tokio::test]
+async fn codex_retries_once_without_encrypted_reasoning_on_invalid_encrypted_content() {
+    let raw_reasoning_item = r#"{"type":"reasoning","id":"rs_bad_1","summary":[{"type":"summary_text","text":"Old step"}],"encrypted_content":"gAAAAABstale"}"#;
+    let turn_1_sse = format!(
+        concat!(
+            "event: response.created\n",
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_r1\",\"status\":\"in_progress\",\"store\":false}}}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{raw_reasoning_item}}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"First answer\"}}\n\n",
+            "event: response.completed\n",
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_r1\",\"status\":\"completed\",\"store\":false}}}}\n\n"
+        ),
+        raw_reasoning_item = raw_reasoning_item,
+    );
+    let turn_2_recovered_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r2_ok\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Recovered without reasoning\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r2_ok\",\"status\":\"completed\",\"store\":false}}\n\n"
+    );
+
+    let server = LocalCodexMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![turn_1_sse.into_bytes()],
+        },
+        MockHttpReply {
+            status_line: "400 Bad Request",
+            headers: vec![("Content-Type", "application/json")],
+            chunks: vec![
+                br#"{"error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}"#
+                    .to_vec(),
+            ],
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![turn_2_recovered_sse.as_bytes().to_vec()],
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-fallback").unwrap();
+    let secret_handle = SecretHandleId::new("codex-fallback-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-fallback-token",
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
+
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
+            .with_reasoning_effort("medium");
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let provider = CodexResponsesProvider::new(cfg, broker)
+        .unwrap()
+        .with_replay_store(replay_store);
+
+    let (tx_1, _rx_1) = mpsc::channel(16);
+    let result_1 = provider
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Step one")]), tx_1)
+        .await
+        .unwrap();
+
+    let mut plan_2 = sample_plan(vec![
+        user_message(1, "Step one"),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: result_1.assistant_content,
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+        user_message(3, "Step two"),
+    ]);
+    plan_2.turn_id = TurnId::new(2);
+    plan_2.replay_attachments = result_1.replay_attachments;
+
+    let (tx_2, _rx_2) = mpsc::channel(16);
+    let result_2 = provider.stream_turn_typed(plan_2, tx_2).await.unwrap();
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(result_2.response_id.as_deref(), Some("resp_r2_ok"));
+    assert_eq!(captured.len(), 3);
+    let failed_body: Value = serde_json::from_slice(&captured[1].body).unwrap();
+    let recovered_body: Value = serde_json::from_slice(&captured[2].body).unwrap();
+    assert!(
+        failed_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"),
+        "first attempt of turn 2 must include stored encrypted reasoning"
+    );
+    assert!(
+        !recovered_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"),
+        "fallback retry must omit encrypted reasoning items"
+    );
+    assert!(
+        recovered_body.get("include").is_none(),
+        "fallback retry must omit reasoning.encrypted_content from include"
+    );
+}
+
+#[test]
+fn openai_api_kind_parses_case_insensitively_infers_endpoints_and_resolves_urls() {
+    assert_eq!(
+        OpenAiApiKind::from_str("Responses").unwrap(),
+        OpenAiApiKind::Responses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("OPENAI-RESPONSES").unwrap(),
+        OpenAiApiKind::Responses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("Codex-Responses").unwrap(),
+        OpenAiApiKind::CodexResponses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("openai-codex-responses").unwrap(),
+        OpenAiApiKind::CodexResponses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("Chat-Completions").unwrap(),
+        OpenAiApiKind::ChatCompletions
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("openai-completions").unwrap(),
+        OpenAiApiKind::ChatCompletions
+    );
+    // The value can be a key in the wrong field, so the error must not repeat it.
+    let error = OpenAiApiKind::from_str("0123456789abcdef").unwrap_err();
+    assert!(matches!(error, OpenAiError::InvalidConfig(_)));
+    assert!(!format!("{error} {error:?}").contains("0123456789abcdef"));
+
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://chatgpt.com/backend-api"),
+        Some(OpenAiApiKind::CodexResponses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://chatgpt.com/backend-api/codex/responses"),
+        Some(OpenAiApiKind::CodexResponses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("http://127.0.0.1:8080/codex/responses"),
+        Some(OpenAiApiKind::CodexResponses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://api.openai.com/v1/responses"),
+        Some(OpenAiApiKind::Responses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://api.openai.com/v1/chat/completions"),
+        Some(OpenAiApiKind::ChatCompletions)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://api.openai.com/v1"),
+        None
+    );
+
+    assert_eq!(
+        OpenAiApiKind::Responses.resolve_endpoint("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/responses"
+    );
+    assert_eq!(
+        OpenAiApiKind::ChatCompletions.resolve_endpoint("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        OpenAiApiKind::CodexResponses.resolve_endpoint("https://chatgpt.com/backend-api"),
+        DEFAULT_CODEX_RESPONSES_ENDPOINT
+    );
+}
+
+#[test]
+fn a_query_stays_behind_the_endpoint_path() {
+    for (kind, base_url, endpoint_url) in [
+        (
+            OpenAiApiKind::CodexResponses,
+            "https://chatgpt.com/backend-api/?trace=1",
+            "https://chatgpt.com/backend-api/codex/responses?trace=1",
+        ),
+        (
+            OpenAiApiKind::Responses,
+            "https://llm.example.com/v1?key=a/b",
+            "https://llm.example.com/v1/responses?key=a/b",
+        ),
+        (
+            OpenAiApiKind::ChatCompletions,
+            "https://llm.example.com?version=2",
+            "https://llm.example.com/v1/chat/completions?version=2",
+        ),
+    ] {
+        assert_eq!(kind.resolve_endpoint(base_url), endpoint_url);
+        assert_eq!(kind.resolve_endpoint(endpoint_url), endpoint_url);
+        assert_eq!(OpenAiApiKind::from_endpoint(endpoint_url), Some(kind));
+    }
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://chatgpt.com/backend-api/codex/responses?trace=1"),
+        "https://chatgpt.com/backend-api/codex/responses/compact?trace=1"
+    );
+}
+
+fn codex_config() -> CodexResponsesConfig {
+    CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("codex-acct").unwrap(),
+        SecretHandleId::new("codex-oauth-handle").unwrap(),
+    )
+}
+
+#[test]
+fn different_calls_keep_different_codex_ids() {
+    let native_ids = ["call_a|item_1", "call_a|item_2", "call_a"];
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for (number, native_id) in (1..).zip(native_ids) {
+        let logical_call_id = LogicalCallId::new(number);
+        let provider_call_id = Some(ProviderCallId::new(native_id).unwrap());
+        calls.push(ContentBlock::ToolCall(ToolCallSpec {
+            logical_call_id,
+            provider_call_id: provider_call_id.clone(),
+            provider_item_id: None,
+            execution_owner: ExecutionOwner::Host,
+            tool_name: "read".to_owned(),
+            arguments_json: json!({}),
+        }));
+        results.push(ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id,
+            provider_call_id,
+            provider_item_id: None,
+            tool_name: "read".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text(native_id),
+            },
+        }));
+    }
+    let plan = sample_plan(vec![
+        user_message(1, "Read"),
+        CanonicalMessage {
+            role: MessageRole::Assistant,
+            content: calls,
+            ..user_message(2, "")
+        },
+        CanonicalMessage {
+            role: MessageRole::Tool,
+            content: results,
+            ..user_message(3, "")
+        },
+    ]);
+
+    let options = EncodeOptions::new(1);
+    let encoded =
+        encode_codex_responses_request_with_options(&codex_config(), &plan, &options).unwrap();
+    let wire_ids = |item_type: &str| -> Vec<String> {
+        encoded.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == item_type)
+            .map(|item| item["call_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let call_ids = wire_ids("function_call");
+    assert_eq!(call_ids, wire_ids("function_call_output"));
+    assert_eq!(call_ids[2], "call_a");
+    assert_ne!(call_ids[0], call_ids[1]);
+    assert_ne!(call_ids[0], call_ids[2]);
+    assert_ne!(call_ids[1], call_ids[2]);
+}
+
+#[test]
+fn compaction_sends_stored_reasoning_only_to_its_own_endpoint() {
+    let config = codex_config();
+    let store = InMemoryReplayPayloadStore::new();
+    let item = json!({
+        "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"
+    });
+    let payload = SignedReasoningPayload {
+        response_id: None,
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        items: vec![item.to_string()],
+    };
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+
+    let mut reply = user_message(2, "Answer");
+    reply.role = MessageRole::Assistant;
+    reply.content.insert(
+        0,
+        ContentBlock::Reasoning {
+            text: String::new(),
+            signature: Some("enc-1".to_owned()),
+        },
+    );
+    let mut plan = sample_plan(vec![user_message(1, "Ask"), reply, user_message(3, "Next")]);
+    plan.replay_attachments = vec![ReplayAttachment {
+        owner: ModuleId::new(PROVIDER_MODULE_ID).unwrap(),
+        format_version: semver::Version::new(0, 1, 0),
+        scope: "turn:1:signed_reasoning".to_owned(),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"projection"),
+        compatibility_key: config.compatibility_key(),
+        payload_ref: store_verified_payload(Some(&store), payload_bytes).unwrap(),
+        replay_mode: ReplayMode::SignedBlock,
+    }];
+
+    let options = EncodeOptions::new(1).with_replay_store(&store);
+    let has_reasoning = |config: &CodexResponsesConfig| {
+        let compaction_options = CodexCompactionOptions::new();
+        let encoded =
+            encode_codex_compaction_request(config, &plan, &options, &compaction_options).unwrap();
+        let body = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        body.contains("enc-1")
+    };
+    assert!(has_reasoning(&config));
+    let elsewhere = config.with_compact_endpoint_url("https://proxy.example/responses/compact");
+    assert!(!has_reasoning(&elsewhere));
+}

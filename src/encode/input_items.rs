@@ -1,27 +1,32 @@
 //! Input items of a Responses request.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     mem,
 };
 
-use oms_contracts::{LogicalCallId, ProviderCallId, ToolCallSpec};
+use oms_contracts::{BlobRef, LogicalCallId, ProviderCallId, ToolCallSpec};
 use oms_provider_support::scrub_error_label;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::error::{MalformedCorrelationKind, OpenAiError};
 
+/// Images by blob and declared media type.
+pub(crate) type ImageSet = BTreeSet<(BlobRef, String)>;
+
 /// The `input` of a request that is being built.
 #[derive(Debug, Default)]
-pub(super) struct InputItems {
-    pub(super) items: Vec<Value>,
+pub(crate) struct InputItems {
+    pub(crate) items: Vec<Value>,
     /// Exact JSON text of the items that must be sent as the API returned them, by index.
-    pub(super) verbatim: BTreeMap<usize, String>,
+    pub(crate) verbatim: BTreeMap<usize, String>,
+    /// Images that the server has as data and not as placeholder text.
+    pub(crate) native_images: ImageSet,
 }
 
 impl InputItems {
-    pub(super) fn push_user_text(&mut self, text: &str) {
+    pub(crate) fn push_user_text(&mut self, text: &str) {
         self.items.push(json!({
             "type": "message",
             "role": "user",
@@ -149,7 +154,7 @@ enum WireValue<'a> {
 }
 
 /// Serialize a request `body`, with the exact text of the `verbatim` input items.
-pub(super) fn serialize_body(
+pub(crate) fn serialize_body(
     body: &Value,
     verbatim: &BTreeMap<usize, String>,
 ) -> Result<Vec<u8>, serde_json::Error> {

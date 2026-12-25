@@ -26,7 +26,7 @@ use oms_provider_openai::{
     FallbackReason, FixedClock, InMemoryContributionResolver, LogicalCallIdAllocator,
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, OPENAI_RESPONSES_API_FAMILY,
     OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID, ParseContext,
-    RequestReplayStrategy, compute_projection_digest, encode_responses_request,
+    RequestReplayStrategy, RetryPolicy, compute_projection_digest, encode_responses_request,
     encode_responses_request_with_options, parse_responses_body, parse_responses_stream,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
@@ -1321,7 +1321,11 @@ async fn test_6_manifest_projection_constraints_refusal_and_edge_cases() {
         final_url: DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
         redirect_count: 0,
     })]));
-    let err_provider = OpenAiResponsesProvider::new(default_config(), err_broker).unwrap();
+    let err_provider = OpenAiResponsesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        err_broker,
+    )
+    .unwrap();
     let (tx_http, _rx_http) = mpsc::channel(8);
     let http_err = err_provider
         .stream_turn_typed(plan_dedup, tx_http)
@@ -1530,8 +1534,12 @@ async fn test_8_http_error_excerpt_credential_scrubbing() {
             status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         } => {
             assert_eq!(status, 401);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
             assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));
             assert!(!body_excerpt.contains("sk-proj"));
             assert!(!body_excerpt.contains("supersecret987654321"));

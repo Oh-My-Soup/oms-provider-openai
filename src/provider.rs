@@ -12,17 +12,22 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
+    ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
+    ProviderTurnResult, ReplayMode,
 };
-use oms_provider_support::{ProjectionOutline, ResponseBody, estimate_plan_tokens};
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use tokio::sync::mpsc;
+use oms_provider_support::{
+    ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
+    estimate_plan_tokens,
+    retry::{PreDeltaAttemptOutcome, PreDeltaRetryError},
+};
+use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, OpenAiResponsesConfig, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock,
+        Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, OpenAiResponsesConfig,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedResponsesRequest, RequestReplayStrategy,
@@ -31,6 +36,11 @@ use crate::{
     error::OpenAiError,
     parse::{ERROR_FORMAT, ParseContext, parse_response},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    retry::{
+        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, Turn, TurnAckTracker,
+        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
+        map_retry_error, run_pre_delta_turn,
+    },
 };
 
 /// `OpenAI` Responses API provider (OMS v2 Slot 1).
@@ -46,7 +56,11 @@ pub struct OpenAiResponsesProvider {
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
+    image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
+    cancel_signal: CancelSignal,
+    retry_sleeper: Arc<dyn RetrySleeper>,
     /// The server refused to return encrypted reasoning, so later requests do not ask for it.
     no_encrypted_reasoning: AtomicBool,
     connection_epoch: AtomicU64,
@@ -67,7 +81,11 @@ impl OpenAiResponsesProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            image_resolver: None,
+            image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            cancel_signal: CancelSignal::never(),
+            retry_sleeper: Arc::new(TokioRetrySleeper),
             no_encrypted_reasoning: AtomicBool::new(false),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
@@ -90,6 +108,37 @@ impl OpenAiResponsesProvider {
     /// stored outside `CanonicalMessage` bodies.
     pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional [`ImagePayloadResolver`] to resolve canonical
+    /// [`oms_contracts::ContentBlock::ImageRef`] blocks into inline `input_image` data URIs.
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional default [`ImageDetail`] hint forwarded on encoded inline images.
+    pub const fn with_image_detail(mut self, detail: ImageDetail) -> Self {
+        self.image_detail = Some(detail);
+        self
+    }
+
+    /// Override the pre-delta [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
+        self
+    }
+
+    /// Supply a cooperative [`CancelSignal`] raced against pre-delta retry waits.
+    pub fn with_cancel_signal(mut self, cancel_signal: CancelSignal) -> Self {
+        self.cancel_signal = cancel_signal;
+        self
+    }
+
+    /// Supply a custom [`RetrySleeper`] (defaults to [`TokioRetrySleeper`]).
+    pub fn with_retry_sleeper(mut self, sleeper: Arc<dyn RetrySleeper>) -> Self {
+        self.retry_sleeper = sleeper;
         self
     }
 
@@ -152,6 +201,15 @@ impl OpenAiResponsesProvider {
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.build_http_request_with_epochs(encoded, plan, self.epoch_provider.current_epochs())
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedResponsesRequest,
+        plan: &ProviderRequestPlan,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, OpenAiError> {
         let body_bytes = encoded.body_bytes()?;
 
         let mut headers = BTreeMap::new();
@@ -170,8 +228,6 @@ impl OpenAiResponsesProvider {
                 routing_key.as_str().to_owned(),
             );
         }
-
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -227,80 +283,165 @@ impl OpenAiResponsesProvider {
 
     /// Execute a streaming provider turn returning the strongly typed [`OpenAiError`].
     ///
-    /// Events are sent as the response arrives. When the server lost the response that the plan
-    /// continues, the full history is sent once instead (RFC-0001 Scenario 12). When it refuses
-    /// encrypted reasoning, the request is sent once more without it.
+    /// Events are sent as the response arrives. Pre-delta transient HTTP and benign
+    /// empty-completion failures are retried according to [`OpenAiResponsesConfig::retry_policy`].
+    /// When the server lost the response that the plan continues, the full history is sent once
+    /// instead (RFC-0001 Scenario 12). When it refuses encrypted reasoning, the request is sent
+    /// once more without it. All requests of the turn share one retry budget.
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, OpenAiError> {
-        let connection_epoch = self.connection_epoch();
-        let mut lost_response = false;
-        let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
-        let mut include_was_rejected = false;
+        self.stream_turn_with_options_typed(plan, ModelRequestOptions::new(), event_tx)
+            .await
+    }
+
+    /// Execute a streaming provider turn with additive [`ModelRequestOptions`] (service tier,
+    /// cache retention, sampling controls), returning the strongly typed [`OpenAiError`].
+    pub async fn stream_turn_with_options_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        request_options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, OpenAiError> {
+        request_options.validate()?;
+        let turn = Turn {
+            plan: &plan,
+            request_options: &request_options,
+            connection_epoch: self.connection_epoch(),
+            epochs: self.epoch_provider.current_epochs(),
+            event_tx: &event_tx,
+        };
+        let refused = Refused {
+            reasoning: self.no_encrypted_reasoning.load(Ordering::Relaxed),
+            ..Refused::default()
+        };
+        let request = Mutex::new(TurnRequest {
+            encoded: self.encode_turn(&turn, refused)?,
+            refused,
+        });
+
+        let result = run_pre_delta_turn(
+            &self.config.retry_policy,
+            &self.cancel_signal,
+            self.clock.as_ref(),
+            self.retry_sleeper.as_ref(),
+            &event_tx,
+            |_attempt_num, ack_tracker| self.send_turn_attempt(&turn, &request, ack_tracker),
+        )
+        .await?;
+
+        if request.into_inner().refused.include {
+            self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
+        }
+        Ok(result)
+    }
+
+    fn encode_turn(
+        &self,
+        turn: &Turn<'_>,
+        refused: Refused,
+    ) -> Result<EncodedResponsesRequest, OpenAiError> {
+        let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(turn.connection_epoch)
+            .with_request_options(turn.request_options)
+            .with_force_full_history_fallback(refused.continuation);
+        if !refused.reasoning {
+            options = options.with_replay_store(self.replay_store.as_ref());
+        }
+        if let Some(resolver) = &self.contribution_resolver {
+            options = options.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(resolver) = &self.image_resolver {
+            options = options.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            options = options.with_image_detail(detail);
+        }
+        encode_responses_request_with_options(&self.config, turn.plan, &options)
+    }
+
+    /// Run one attempt of the retry policy.
+    ///
+    /// When the server refuses a part of the request, the request without it is sent inside the
+    /// same attempt. A second run of the retry policy would start with a new budget.
+    async fn send_turn_attempt(
+        &self,
+        turn: &Turn<'_>,
+        request: &Mutex<TurnRequest>,
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
+        // Attempts run one after another, so nothing else waits for this lock.
+        let mut request = request.lock().await;
+        let TurnRequest { encoded, refused } = &mut *request;
+        let emitted_any_delta = AtomicBool::new(false);
 
         loop {
-            let mut options = EncodeOptions::new(self.clock.now_unix_ms())
-                .with_connection_epoch(connection_epoch)
-                .with_force_full_history_fallback(lost_response);
-            if !omit_reasoning {
-                options = options.with_replay_store(self.replay_store.as_ref());
-            }
-            if let Some(resolver) = &self.contribution_resolver {
-                options = options.with_contribution_resolver(resolver.as_ref());
-            }
-            let encoded = encode_responses_request_with_options(&self.config, &plan, &options)?;
-
-            let error = match self
-                .send_encoded(&encoded, &plan, connection_epoch, &event_tx)
-                .await
-            {
-                Ok(result) => {
-                    if include_was_rejected {
-                        self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
-                    }
-                    return Ok(result);
-                }
-                Err(error) => error,
+            let outcome = self
+                .send_encoded_attempt(encoded, turn, ack_tracker.clone(), &emitted_any_delta)
+                .await;
+            let (PreDeltaAttemptOutcome::FatalError(error)
+            | PreDeltaAttemptOutcome::RetryableError { error, .. }) = &outcome
+            else {
+                return outcome;
             };
 
-            // Each case changes the next request so that the case cannot occur again.
-            if encoded.strategy == RequestReplayStrategy::Continuation && error.is_lost_response() {
-                lost_response = true;
-            } else if encoded.uses_encrypted_reasoning() && error.is_rejected_reasoning() {
-                omit_reasoning = true;
-                include_was_rejected = encoded.verbatim_input.is_empty();
-            } else {
-                return Err(error);
+            // RFC-0001 R9/R13: Never replay once any observable assistant delta has been emitted
+            // downstream (e.g., an in-band `response.failed` / `error` after live output deltas).
+            if emitted_any_delta.load(Ordering::Acquire) || !refused.note(encoded, error) {
+                return outcome;
             }
+
+            if self.cancel_signal.is_cancelled() {
+                return PreDeltaAttemptOutcome::FatalError(map_retry_error(
+                    PreDeltaRetryError::Cancelled,
+                ));
+            }
+
+            *encoded = match self.encode_turn(turn, *refused) {
+                Ok(next) => next,
+                Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+            };
         }
     }
 
-    async fn send_encoded(
+    async fn send_encoded_attempt(
         &self,
         encoded: &EncodedResponsesRequest,
-        plan: &ProviderRequestPlan,
-        connection_epoch: ConnectionEpoch,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, OpenAiError> {
-        let http_req = self.build_http_request(encoded, plan)?;
-        let body = ResponseBody::new(self.http_broker.execute_http_stream(http_req).await?);
+        turn: &Turn<'_>,
+        ack_tracker: TurnAckTracker,
+        emitted_any_delta: &AtomicBool,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
+        let http_req = match self.build_http_request_with_epochs(encoded, turn.plan, turn.epochs) {
+            Ok(req) => req,
+            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+        };
+        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
+            Ok(resp) => resp,
+            Err(sdk_err) => return classify_pre_response_error(sdk_err),
+        };
 
-        let status = body.status();
+        let status = stream_resp.status;
         if !(200..300).contains(&status) {
+            let headers = stream_resp.headers.clone();
+            let body = ResponseBody::new(stream_resp);
             let (provider_code, body_excerpt) =
                 ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return Err(OpenAiError::HttpStatus {
+            return classify_http_error_outcome(
                 status,
+                &headers,
                 provider_code,
                 body_excerpt,
-            });
+                self.clock.now_unix_ms(),
+            );
         }
 
+        let body = ResponseBody::new(stream_resp);
+        let allow_continuation = self.config.store_responses != Some(false);
         let parse_ctx = ParseContext {
-            connection_epoch,
-            turn_id: plan.turn_id,
+            connection_epoch: turn.connection_epoch,
+            turn_id: turn.plan.turn_id,
             covered_entries: encoded.covered_entries.clone(),
             base_projection_digest: encoded.next_projection_digest.clone(),
             compatibility_key: encoded.compatibility_key.clone(),
@@ -308,14 +449,61 @@ impl OpenAiResponsesProvider {
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
-        parse_response(
+        let mut gate = EventGate::pre_delta_with_ack(turn.event_tx, ack_tracker);
+        let parsed = parse_response(
             body,
             &parse_ctx,
+            allow_continuation,
             &self.logical_call_ids,
-            event_tx,
+            &mut gate,
             self.replay_store.as_ref(),
         )
-        .await
+        .await;
+        if gate.emitted_any_delta() {
+            emitted_any_delta.store(true, Ordering::Release);
+        }
+        match parsed {
+            Ok(result) => classify_turn_completion(result, gate),
+            // Once HTTP 200 has arrived, transport errors must not trigger another attempt.
+            Err(error) => PreDeltaAttemptOutcome::FatalError(error),
+        }
+    }
+}
+
+/// The next request of a turn.
+struct TurnRequest {
+    encoded: EncodedResponsesRequest,
+    refused: Refused,
+}
+
+/// The parts of a request that the server refused, so that the next request leaves them out.
+#[derive(Debug, Clone, Copy, Default)]
+struct Refused {
+    /// The server lost the response that the request continued.
+    continuation: bool,
+    /// The server refused stored encrypted reasoning, or the wish to get some.
+    reasoning: bool,
+    /// The request had no stored reasoning, so the server refused the wish to get some.
+    include: bool,
+}
+
+impl Refused {
+    /// Note the part of `encoded` that `error` refuses. Returns `false` when there is none.
+    ///
+    /// Each case changes the next request so that the case cannot occur again.
+    fn note(&mut self, encoded: &EncodedResponsesRequest, error: &OpenAiError) -> bool {
+        if encoded.strategy == RequestReplayStrategy::Continuation && error.is_lost_response() {
+            self.continuation = true;
+            return true;
+        }
+
+        if encoded.uses_encrypted_reasoning() && error.is_rejected_reasoning() {
+            self.reasoning = true;
+            self.include = encoded.verbatim_input.is_empty();
+            return true;
+        }
+
+        false
     }
 }
 
@@ -338,6 +526,16 @@ impl Provider for OpenAiResponsesProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

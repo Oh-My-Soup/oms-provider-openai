@@ -5,6 +5,7 @@ use std::{fmt, str::FromStr};
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
+use oms_provider_support::RetryPolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -270,6 +271,9 @@ pub struct OpenAiChatCompletionsConfig {
     /// Optional `"store"` flag (only emitted when `compat.supports_store` is `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_completions: Option<bool>,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy.
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 impl OpenAiChatCompletionsConfig {
@@ -299,6 +303,7 @@ impl OpenAiChatCompletionsConfig {
             stream: true,
             include_stream_usage: true,
             store_completions: None,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -371,6 +376,11 @@ impl OpenAiChatCompletionsConfig {
 
     pub fn with_store_completions(mut self, store: Option<bool>) -> Self {
         self.store_completions = store;
+        self
+    }
+
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 

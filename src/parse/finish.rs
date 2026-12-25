@@ -12,7 +12,6 @@ use oms_provider_support::{
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use super::{
     OpenAiCallCorrelation, OpenAiReplayPayload, ParseContext,
@@ -23,12 +22,14 @@ use crate::{
     config::PROVIDER_MODULE_ID,
     error::{MalformedCorrelationKind, OpenAiError},
     replay::{ReplayPayloadStore, SignedReasoningPayload},
+    retry::EventGate,
 };
 
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    allow_continuation: bool,
+    event_gate: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     let usage = acc.usage.unwrap_or_default();
@@ -59,7 +60,7 @@ pub(super) async fn finalize_turn(
                 (Some("refusal".to_owned()), msg)
             };
             send_event(
-                event_tx,
+                event_gate,
                 ProviderEvent::RefusalDiagnostic {
                     message,
                     provider_code,
@@ -69,7 +70,7 @@ pub(super) async fn finalize_turn(
         }
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            send_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let finish_reason = if is_content_filter {
@@ -87,7 +88,7 @@ pub(super) async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        send_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -115,7 +116,7 @@ pub(super) async fn finalize_turn(
         }
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            send_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -127,7 +128,7 @@ pub(super) async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        send_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -270,11 +271,11 @@ pub(super) async fn finalize_turn(
 
     // Batch passed B4 validation cleanly: emit canonical ToolCallProposed events in order.
     for spec in &tool_calls {
-        send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        send_event(event_gate, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        send_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     // Build durable ReplayAttachment(s) with full ReplayCompatibilityKey.
@@ -287,14 +288,18 @@ pub(super) async fn finalize_turn(
     )?;
     for att in &replay_attachments {
         send_event(
-            event_tx,
+            event_gate,
             ProviderEvent::ReplayAttachmentProduced(att.clone()),
         )
         .await?;
     }
 
-    // Build ephemeral Continuation handle when the server stored the response.
-    let stored_response_id = acc.response_id.as_ref().filter(|_| !acc.is_unstored);
+    // Build ephemeral Continuation handle when continuations are permitted and the server stored
+    // the response.
+    let stored_response_id = acc
+        .response_id
+        .as_ref()
+        .filter(|_| allow_continuation && !acc.is_unstored);
     let continuation = stored_response_id.map(|resp_id| Continuation {
         connection_epoch: ctx.connection_epoch,
         remote_conversation_id: None,
@@ -307,7 +312,7 @@ pub(super) async fn finalize_turn(
             .map(|ttl| ctx.now_unix_ms.saturating_add(ttl)),
     });
     if let Some(ref cont) = continuation {
-        send_event(event_tx, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
+        send_event(event_gate, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
     }
 
     let finish_reason = determine_finish_reason(
@@ -327,7 +332,7 @@ pub(super) async fn finalize_turn(
         continuation,
     };
 
-    send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    send_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
 }
 

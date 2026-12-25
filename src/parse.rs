@@ -21,6 +21,7 @@ mod stream;
 
 pub use finish::build_replay_attachments;
 pub(crate) use finish::reject_cut_off_call;
+pub(crate) use output_items::parse_token_usage;
 pub(crate) use stream::parse_response;
 pub use stream::{parse_responses_body, parse_responses_stream};
 

@@ -20,7 +20,8 @@ use oms_contracts::{
 use oms_provider_openai::{
     DEFAULT_OPENAI_RESPONSES_ENDPOINT, FixedClock, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
-    OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, ReplayPayloadStore, model_family,
+    OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, ReplayPayloadStore, RetryPolicy,
+    model_family,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
@@ -465,7 +466,7 @@ async fn a_lost_response_falls_back_to_the_full_history_once() {
     let broker = Arc::new(ChunkBroker::default());
     broker.push_body(400, &http_error);
     broker.push_body(400, &http_error);
-    let provider = provider(config(), &broker);
+    let provider = provider(config().with_retry_policy(RetryPolicy::no_retry()), &broker);
     assert!(run(&provider, second_plan(&first)).await.0.is_err());
     assert_eq!(broker.bodies().len(), 2);
 

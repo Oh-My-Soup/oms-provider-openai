@@ -14,7 +14,6 @@ use oms_provider_support::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use super::{
     ChatStreamAccumulator, PendingChatToolCall, ReplyEnd, emit_thinking_delta, send_chat_event,
@@ -24,6 +23,7 @@ use crate::{
     error::{MalformedCorrelationKind, OpenAiError},
     parse::{OpenAiCallCorrelation, ParseContext, reject_cut_off_call},
     replay::ReplayPayloadStore,
+    retry::EventGate,
 };
 
 /// Durable payload hashed to derive [`ReplayAttachment::payload_ref`] for Chat Completions turns.
@@ -42,19 +42,19 @@ pub struct ChatCompletionsReplayPayload {
 pub(super) async fn finalize_chat_turn(
     mut acc: ChatStreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     // Flush any trailing bytes held in `<think>` tag lookahead buffer.
     let flushed = acc.think_splitter.finish();
     if !flushed.thinking_delta.is_empty() {
-        emit_thinking_delta(&mut acc, &flushed.thinking_delta, event_tx, thinking_cb).await?;
+        emit_thinking_delta(&mut acc, &flushed.thinking_delta, event_gate, thinking_cb).await?;
     }
     if !flushed.text_delta.is_empty() {
         acc.text_buf.push_str(&flushed.text_delta);
         send_chat_event(
-            event_tx,
+            event_gate,
             ProviderEvent::TextDelta {
                 delta: flushed.text_delta,
             },
@@ -88,7 +88,7 @@ pub(super) async fn finalize_chat_turn(
             (Some("refusal".to_owned()), msg)
         };
         send_chat_event(
-            event_tx,
+            event_gate,
             ProviderEvent::RefusalDiagnostic {
                 message,
                 provider_code,
@@ -97,7 +97,7 @@ pub(super) async fn finalize_chat_turn(
         .await?;
 
         if has_usage {
-            send_chat_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            send_chat_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let finish_reason = if is_content_filter {
@@ -115,7 +115,7 @@ pub(super) async fn finalize_chat_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_chat_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        send_chat_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -133,7 +133,7 @@ pub(super) async fn finalize_chat_turn(
         }
 
         if has_usage {
-            send_chat_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            send_chat_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -145,7 +145,7 @@ pub(super) async fn finalize_chat_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_chat_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        send_chat_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -238,11 +238,11 @@ pub(super) async fn finalize_chat_turn(
     }
 
     for spec in &tool_calls {
-        send_chat_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        send_chat_event(event_gate, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        send_chat_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        send_chat_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let replay_attachments = build_chat_replay_attachments(
@@ -254,7 +254,7 @@ pub(super) async fn finalize_chat_turn(
     )?;
     for att in &replay_attachments {
         send_chat_event(
-            event_tx,
+            event_gate,
             ProviderEvent::ReplayAttachmentProduced(att.clone()),
         )
         .await?;
@@ -276,7 +276,7 @@ pub(super) async fn finalize_chat_turn(
         continuation: None,
     };
 
-    send_chat_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    send_chat_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
 }
 
