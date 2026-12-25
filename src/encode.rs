@@ -403,10 +403,11 @@ pub fn encode_responses_request_with_options(
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
         .unwrap_or((new, &[]));
+    let mut expected_call_order = last_call_order(known);
     encode_message_slice(
         earlier,
         &call_id_by_logical,
-        last_call_order(known),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -417,7 +418,7 @@ pub fn encode_responses_request_with_options(
     encode_message_slice(
         current,
         &call_id_by_logical,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -581,10 +582,11 @@ pub(crate) fn build_responses_compaction_input_and_instructions(
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
         .unwrap_or((new, &[]));
+    let mut expected_call_order = last_call_order(known);
     encode_message_slice(
         earlier,
         &call_id_by_logical,
-        last_call_order(known),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -595,7 +597,7 @@ pub(crate) fn build_responses_compaction_input_and_instructions(
     encode_message_slice(
         current,
         &call_id_by_logical,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -734,7 +736,7 @@ pub(crate) fn last_call_order(
 pub(crate) fn encode_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     reasoning_items: &HashMap<String, String>,
     options: &EncodeOptions<'_>,
     input: &mut InputItems,
@@ -806,7 +808,7 @@ pub(crate) fn encode_message_slice(
                     emit_ordered_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         options,
                         &mut input.items,
                     )?;
@@ -815,7 +817,7 @@ pub(crate) fn encode_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut segment = AssistantSegment::default();
 
                 for block in &msg.content {
@@ -879,7 +881,7 @@ pub(crate) fn encode_message_slice(
                 emit_ordered_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     options,
                     &mut input.items,
                 )?;

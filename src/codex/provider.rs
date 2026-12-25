@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use oms_contracts::{
     CacheRetention, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
     ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult, ReplayMode, ServiceTier,
+    ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
@@ -294,17 +294,26 @@ impl CodexResponsesProvider {
             "text/event-stream, application/json".to_owned(),
         );
 
-        Ok(self.wrap_broker_request(self.config.endpoint_url.clone(), headers, body_bytes))
+        Ok(self.wrap_broker_request(
+            self.config.endpoint_url.clone(),
+            headers,
+            body_bytes,
+            self.config.redirect_policy.clone(),
+        ))
     }
 
     /// Build the brokered [`HttpBrokerRequest`] for an encoded Codex remote compaction
     /// (`/responses/compact`) call.
+    ///
+    /// Strictly enforces [`RedirectPolicy::DenyAll`] and passes ONLY the opaque
+    /// [`CodexResponsesConfig::secret_handle`] to the host broker (`R19`, `B5`).
     pub fn build_compaction_http_request(
         &self,
         encoded: &EncodedCodexCompactionRequest,
         plan: &ProviderRequestPlan,
         attestation: Option<&str>,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.config.validate()?;
         let body_bytes = encoded.body_bytes()?;
         let mut headers =
             self.build_common_codex_headers(&encoded.effective_model, None, plan, attestation)?;
@@ -322,6 +331,7 @@ impl CodexResponsesProvider {
             self.config.effective_compact_endpoint(),
             headers,
             body_bytes,
+            RedirectPolicy::DenyAll,
         ))
     }
 
@@ -387,6 +397,7 @@ impl CodexResponsesProvider {
         url: String,
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
+        redirect_policy: RedirectPolicy,
     ) -> HttpBrokerRequest {
         let epochs = self.epoch_provider.current_epochs();
         HttpBrokerRequest {
@@ -401,7 +412,7 @@ impl CodexResponsesProvider {
                 provider_instance: PROVIDER_MODULE_ID.to_owned(),
                 account: self.config.account_affinity.clone(),
             }),
-            redirect_policy: self.config.redirect_policy.clone(),
+            redirect_policy,
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
             policy_epoch: epochs.policy_epoch,

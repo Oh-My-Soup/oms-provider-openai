@@ -161,10 +161,12 @@ pub fn encode_chat_completions_request_with_options(
         .messages
         .split_at_checked(turn_local_position(&plan.messages))
         .unwrap_or((&plan.messages, &[]));
+    let mut expected_call_order = Vec::new();
     encode_chat_message_slice(
         earlier,
         &config.compat,
         &call_id_by_logical,
+        &mut expected_call_order,
         options,
         &mut wire_messages,
     )?;
@@ -173,6 +175,7 @@ pub fn encode_chat_completions_request_with_options(
         current,
         &config.compat,
         &call_id_by_logical,
+        &mut expected_call_order,
         options,
         &mut wire_messages,
     )?;
@@ -357,10 +360,10 @@ fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
     compat: &ChatCompletionsCompat,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     options: &EncodeOptions<'_>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
-    let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -458,7 +461,7 @@ fn encode_chat_message_slice(
                     emit_ordered_chat_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         options,
                         out_messages,
                     )?;
@@ -467,7 +470,7 @@ fn encode_chat_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut text_segments: Vec<String> = Vec::new();
                 let mut reasoning_segments: Vec<String> = Vec::new();
                 let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
@@ -592,7 +595,7 @@ fn encode_chat_message_slice(
                 emit_ordered_chat_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     options,
                     out_messages,
                 )?;

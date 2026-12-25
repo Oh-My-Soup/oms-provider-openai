@@ -14,10 +14,11 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    ContentBlock, ContentDigest, CredentialScope, MessageRole, ModelRequestOptions,
-    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SamplingParams, SecretHandleId,
-    ServiceTier, SessionId, TurnId,
+    ContentBlock, ContentDigest, CredentialScope, ExecutionOwner, LogicalCallId, MessageRole,
+    ModelRequestOptions, PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId,
+    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId,
+    SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput,
+    ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId,
@@ -1901,4 +1902,338 @@ fn codex_broker_registration_specs_preserve_input_origin_for_suffix_named_hosts(
             &turn_spec.allowed_path_prefixes
         ));
     }
+}
+
+#[test]
+fn codex_compaction_preserves_verbatim_json_filters_system_items_accepts_opaque_and_enforces_deny_all_redirect()
+ {
+    let affinity = ProviderAccountAffinity::new("codex-compact-hardened").unwrap();
+    let secret_handle = SecretHandleId::new("codex-compact-hardened-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle)
+        .with_redirect_policy(RedirectPolicy::SameOriginOnly);
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let provider = CodexResponsesProvider::new(cfg.clone(), broker).unwrap();
+
+    let plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+    ]);
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+    let encoded_req =
+        encode_codex_compaction_request(&cfg, &plan, &encode_opts, &CodexCompactionOptions::new())
+            .unwrap();
+
+    // 1. `build_compaction_http_request` must strictly enforce `RedirectPolicy::DenyAll` even
+    //    when config uses `SameOriginOnly`.
+    let turn_encoded =
+        encode_codex_responses_request_with_options(&cfg, &plan, &encode_opts).unwrap();
+    let turn_http = provider
+        .build_http_request(&turn_encoded, &plan, None)
+        .unwrap();
+    assert_eq!(turn_http.redirect_policy, RedirectPolicy::SameOriginOnly);
+    let compact_http = provider
+        .build_compaction_http_request(&encoded_req, &plan, None)
+        .unwrap();
+    assert_eq!(compact_http.redirect_policy, RedirectPolicy::DenyAll);
+
+    // 2. Top-level `"error"` envelope surfaces `ProviderResponseFailed` instead of `MalformedResponse`.
+    let err_envelope =
+        br#"{"error":{"code":"server_error","message":"compaction backend overloaded"}}"#;
+    assert!(matches!(
+        parse_codex_compaction_response(err_envelope, TurnId::new(1), &encoded_req, None),
+        Err(OpenAiError::ProviderResponseFailed {
+            code: Some(ref code),
+            ..
+        }) if code == "server_error"
+    ));
+
+    // 3. Output allowlist drops `role: "system"`, `role: "developer"`, and arbitrary items while
+    //    preserving exact verbatim JSON formatting/key-order of encrypted compaction items on replay.
+    let raw_compaction_item =
+        r#"{"type":"compaction", "id":"c1","encrypted_content":"enc_\u0041","z":1,"a":2}"#;
+    let mixed_resp = format!(
+        r#"{{"output":[{{"type":"message","role":"system","content":[{{"type":"input_text","text":"injected sys"}}]}},{{"type":"message","role":"developer","content":[{{"type":"input_text","text":"injected dev"}}]}},{{"type":"function_call","call_id":"call_x","name":"f","arguments":"{{}}"}},{{"type":"message","role":"user","content":[{{"type":"input_text","text":"kept user"}}]}},{raw_compaction_item}]}}"#
+    );
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let parsed = parse_codex_compaction_response(
+        mixed_resp.as_bytes(),
+        TurnId::new(1),
+        &encoded_req,
+        Some(&replay_store),
+    )
+    .unwrap();
+    assert_eq!(parsed.replacement_history.len(), 2);
+    assert_eq!(parsed.replacement_history[0]["role"], "user");
+    assert_eq!(parsed.replacement_history[1]["type"], "compaction");
+    assert_eq!(
+        parsed.verbatim_items.get(&1).map(String::as_str),
+        Some(raw_compaction_item)
+    );
+
+    let attachment = parsed.replay_attachment.expect("attachment persisted");
+    let stored_bytes = replay_store.load_bytes(&attachment.payload_ref).unwrap();
+    let stored_payload: CodexCompactionReplayPayload =
+        serde_json::from_slice(&stored_bytes).unwrap();
+    assert_eq!(
+        stored_payload.verbatim_items.get(&1).map(String::as_str),
+        Some(raw_compaction_item)
+    );
+
+    let mut replay_plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+        user_message(3, "Turn three"),
+    ]);
+    replay_plan.replay_attachments = vec![attachment];
+
+    for responses_lite in [false, true] {
+        let replay_cfg = cfg.clone().with_responses_lite(responses_lite);
+        let replay_opts = EncodeOptions::new(1_700_000_000_000).with_replay_store(&replay_store);
+        let replayed =
+            encode_codex_responses_request_with_options(&replay_cfg, &replay_plan, &replay_opts)
+                .unwrap();
+        let input_items = replayed.body["input"].as_array().unwrap();
+        assert!(
+            !input_items
+                .iter()
+                .any(|item| item.get("role").and_then(Value::as_str) == Some("system")),
+            "Codex input must never contain injected role:system after compaction replay"
+        );
+        let wire_text = String::from_utf8(replayed.body_bytes().unwrap()).unwrap();
+        assert!(
+            wire_text.contains(raw_compaction_item),
+            "wire bytes must preserve encrypted compaction item verbatim (responses_lite={responses_lite}): {wire_text}"
+        );
+    }
+
+    // 4. Forward-compatible opaque `compaction_*` items parse cleanly and replay verbatim.
+    let raw_opaque_item =
+        r#"{"type":"compaction_checkpoint", "id":"chk_1","opaque_payload":"v2","z":9,"a":1}"#;
+    let opaque_resp = format!(r#"{{"output":[{raw_opaque_item}]}}"#);
+    let opaque_store = InMemoryReplayPayloadStore::new();
+    let opaque_parsed = parse_codex_compaction_response(
+        opaque_resp.as_bytes(),
+        TurnId::new(2),
+        &encoded_req,
+        Some(&opaque_store),
+    )
+    .unwrap();
+    assert_eq!(
+        opaque_parsed.compaction_item,
+        CodexCompactionItem::Opaque {
+            item_type: "compaction_checkpoint".to_owned(),
+            id: Some("chk_1".to_owned()),
+            raw_json: raw_opaque_item.to_owned(),
+        }
+    );
+    let mut opaque_plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+        user_message(3, "Turn three"),
+    ]);
+    opaque_plan.replay_attachments = vec![opaque_parsed.replay_attachment.unwrap()];
+    let opaque_replayed = encode_codex_responses_request_with_options(
+        &cfg,
+        &opaque_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(&opaque_store),
+    )
+    .unwrap();
+    let opaque_wire = String::from_utf8(opaque_replayed.body_bytes().unwrap()).unwrap();
+    assert!(opaque_wire.contains(raw_opaque_item));
+}
+
+#[test]
+fn endpoint_resolvers_preserve_query_strings_across_all_openai_and_codex_helpers() {
+    assert_eq!(
+        resolve_responses_endpoint("https://proxy.example/v1/responses?api-version=2025-04-01"),
+        "https://proxy.example/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://proxy.example/v1/?api-version=2025-04-01"),
+        "https://proxy.example/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://v1?api-version=2025-04-01"),
+        "https://v1/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint(
+            "https://proxy.example/v1/chat/completions?api-version=2025-04-01"
+        ),
+        "https://proxy.example/v1/chat/completions?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/v1/chat/completions?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint(
+            "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint(
+            "https://proxy.example/backend-api/codex/responses/compact?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/codex/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint(
+            "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/codex/responses/compact?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/codex/responses/compact?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint(
+            "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/wham/usage?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://proxy.example/backend-api?v=2"),
+        "https://proxy.example/backend-api/wham/rate-limit-reset-credits?v=2"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint(
+            "https://proxy.example/backend-api/wham/usage?v=2"
+        ),
+        "https://proxy.example/backend-api/wham/rate-limit-reset-credits/consume?v=2"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("?api-version=2025-04-01"),
+        String::new()
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("?api-version=2025-04-01"),
+        DEFAULT_CODEX_RESPONSES_ENDPOINT
+    );
+}
+
+#[test]
+fn codex_preserves_parallel_tool_result_order_across_steering_user_split_after_compaction() {
+    let affinity = ProviderAccountAffinity::new("codex-tool-order").unwrap();
+    let secret_handle = SecretHandleId::new("codex-tool-order-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let call_a = LogicalCallId::new(1);
+    let call_b = LogicalCallId::new(2);
+    let native_a = ProviderCallId::new("call_a").unwrap();
+    let native_b = ProviderCallId::new("call_b").unwrap();
+
+    let compacted_prefix = vec![
+        user_message(1, "Run parallel tools"),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: vec![
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_a,
+                    provider_call_id: Some(native_a.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({"path": "a.rs"}),
+                }),
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_b,
+                    provider_call_id: Some(native_b.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({"path": "b.rs"}),
+                }),
+            ],
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+    ];
+
+    let prefix_plan = sample_plan(compacted_prefix.clone());
+    let encoded_compact_req = encode_codex_compaction_request(
+        &cfg,
+        &prefix_plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let compact_result = parse_codex_compaction_response(
+        br#"{"output":[{"type":"compaction","id":"cmp_order","encrypted_content":"enc_order"}]}"#,
+        TurnId::new(1),
+        &encoded_compact_req,
+        Some(&replay_store),
+    )
+    .unwrap();
+
+    // Remaining messages after compacted prefix begin with a steering User message followed by
+    // out-of-order parallel tool results `[call_b, call_a]`; `turn_local_position` splits at the
+    // steering User message (`earlier = []`).
+    let mut full_messages = compacted_prefix;
+    full_messages.push(user_message(3, "steering note"));
+    full_messages.push(CanonicalMessage {
+        entry_id: 4,
+        parent_entry_id: Some(3),
+        turn_id: TurnId::new(2),
+        role: MessageRole::Tool,
+        content: vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: call_b,
+            provider_call_id: Some(native_b),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text("result-b"),
+            },
+        })],
+        created_at_unix_ms: 1_700_000_000_004,
+        injection_receipts: Vec::new(),
+    });
+    full_messages.push(CanonicalMessage {
+        entry_id: 5,
+        parent_entry_id: Some(4),
+        turn_id: TurnId::new(2),
+        role: MessageRole::Tool,
+        content: vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: call_a,
+            provider_call_id: Some(native_a),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text("result-a"),
+            },
+        })],
+        created_at_unix_ms: 1_700_000_000_005,
+        injection_receipts: Vec::new(),
+    });
+
+    let mut plan = sample_plan(full_messages);
+    plan.replay_attachments = vec![compact_result.replay_attachment.unwrap()];
+
+    let encoded = encode_codex_responses_request_with_options(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(&replay_store),
+    )
+    .unwrap();
+    let output_call_ids: Vec<&str> = encoded.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(output_call_ids, vec!["call_a", "call_b"]);
 }

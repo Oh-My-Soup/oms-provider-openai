@@ -18,10 +18,12 @@ use oms_contracts::{
     SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
-    DEFAULT_OPENAI_RESPONSES_ENDPOINT, FixedClock, InMemoryContributionResolver,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
-    OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, ReplayPayloadStore, RetryPolicy,
-    model_family,
+    OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, ReplayPayloadStore,
+    RequestReplayStrategy, ResponsesCompactionOptions, RetryPolicy, compute_projection_digest,
+    encode_responses_compaction_request, encode_responses_request_with_options, model_family,
+    parse_responses_compaction_response,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
@@ -1953,4 +1955,143 @@ async fn responses_status_and_incomplete_reason_are_trimmed_and_blank_values_ign
     assert!(malformed(result).contains("inside the arguments"));
     assert!(!has_finished(&events));
     assert!(!has_proposed_tool(&events));
+}
+
+#[test]
+fn responses_continuation_and_compaction_preserve_parallel_tool_result_order_across_turn_local_split()
+ {
+    let cfg = config();
+    let call_a = LogicalCallId::new(1);
+    let call_b = LogicalCallId::new(2);
+    let native_a = ProviderCallId::new("call_a").unwrap();
+    let native_b = ProviderCallId::new("call_b").unwrap();
+
+    let prefix_messages = vec![
+        message(1, 1, MessageRole::User, vec![text("Run tools")]),
+        message(
+            2,
+            1,
+            MessageRole::Assistant,
+            vec![
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_a,
+                    provider_call_id: Some(native_a.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({"path": "a.rs"}),
+                }),
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_b,
+                    provider_call_id: Some(native_b.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({"path": "b.rs"}),
+                }),
+            ],
+        ),
+    ];
+
+    let mut full_messages = prefix_messages.clone();
+    full_messages.push(message(
+        3,
+        2,
+        MessageRole::User,
+        vec![text("steering note")],
+    ));
+    full_messages.push(message(
+        4,
+        2,
+        MessageRole::Tool,
+        vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: call_b,
+            provider_call_id: Some(native_b),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text("result-b"),
+            },
+        })],
+    ));
+    full_messages.push(message(
+        5,
+        2,
+        MessageRole::Tool,
+        vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: call_a,
+            provider_call_id: Some(native_a),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text("result-a"),
+            },
+        })],
+    ));
+
+    // 1. Continuation mode where `known = [1, 2]` and `new = [User(3), Tool(4, call_b), Tool(5, call_a)]`
+    //    so `turn_local_position(new) == 0` (`earlier == []`).
+    let mut cont_plan = plan(2, full_messages.clone());
+    let prefix_digest = compute_projection_digest(&cfg, &cont_plan, &[1, 2]);
+    cont_plan.continuation = Some(Continuation {
+        previous_response_id: Some("resp_prev_order".to_owned()),
+        remote_conversation_id: None,
+        acknowledged_input: vec![1, 2],
+        projection_digest: prefix_digest,
+        delivered_injection_ids: Some(std::collections::BTreeSet::new()),
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        expires_at_unix_ms: Some(10_000),
+    });
+
+    let encoded_cont = encode_responses_request_with_options(
+        &cfg,
+        &cont_plan,
+        &EncodeOptions::new(1_000).with_connection_epoch(oms_contracts::ConnectionEpoch::initial()),
+    )
+    .unwrap();
+    assert_eq!(encoded_cont.strategy, RequestReplayStrategy::Continuation);
+    let cont_call_ids: Vec<&str> = encoded_cont.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(cont_call_ids, vec!["call_a", "call_b"]);
+
+    // 2. Compaction request with NativeCompaction covering `[1, 2]` also preserves `[call_a, call_b]`.
+    let prefix_plan = plan(1, prefix_messages);
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let encoded_compact_req = encode_responses_compaction_request(
+        &cfg,
+        &prefix_plan,
+        &EncodeOptions::new(1_000),
+        &ResponsesCompactionOptions::new(),
+    )
+    .unwrap();
+    let compact_result = parse_responses_compaction_response(
+        br#"{"output":[{"type":"compaction","id":"cmp_resp","encrypted_content":"enc_resp"}]}"#,
+        TurnId::new(1),
+        &encoded_compact_req,
+        Some(&replay_store),
+    )
+    .unwrap();
+
+    let mut compact_followup_plan = plan(2, full_messages);
+    compact_followup_plan.replay_attachments = vec![compact_result.replay_attachment.unwrap()];
+    let encoded_compact = encode_responses_compaction_request(
+        &cfg,
+        &compact_followup_plan,
+        &EncodeOptions::new(1_000).with_replay_store(&replay_store),
+        &ResponsesCompactionOptions::new(),
+    )
+    .unwrap();
+    let compact_call_ids: Vec<&str> = encoded_compact.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(compact_call_ids, vec!["call_a", "call_b"]);
 }

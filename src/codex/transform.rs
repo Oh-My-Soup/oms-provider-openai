@@ -421,12 +421,12 @@ pub(super) fn build_codex_input_and_instructions(
     let (earlier, current) = remaining_non_system
         .split_at_checked(turn_local_position(&remaining_non_system))
         .unwrap_or((&remaining_non_system, &[]));
-    let prior_call_order =
+    let mut expected_call_order =
         last_call_order(plan.messages.get(..consumed_prefix).unwrap_or_default());
     encode_message_slice(
         earlier,
         &call_id_by_logical,
-        prior_call_order,
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -437,7 +437,7 @@ pub(super) fn build_codex_input_and_instructions(
     encode_message_slice(
         current,
         &call_id_by_logical,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
