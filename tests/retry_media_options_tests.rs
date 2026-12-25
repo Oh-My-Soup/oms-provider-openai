@@ -809,8 +809,7 @@ async fn responses_does_not_retry_timeout_or_post_200_transport_drop_before_firs
 }
 
 #[test]
-fn image_ref_falls_back_to_placeholder_without_resolver_or_blob_and_fails_closed_on_bad_mime_or_digest()
- {
+fn image_ref_degrades_unresolvable_images_to_placeholder_and_fails_closed_on_digest_mismatch() {
     let valid_ref = BlobRef::new("blob:missing").unwrap();
     let plan_missing = sample_plan(vec![sample_message(
         1,
@@ -857,29 +856,55 @@ fn image_ref_falls_back_to_placeholder_without_resolver_or_blob_and_fails_closed
         json!({ "type": "input_text", "text": "[image_ref: image/png blob:missing]" })
     );
 
-    // Disallowed MIME type (SVG) rejected fail-closed when resolver is present.
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(valid_ref.clone(), b"<svg/>".to_vec());
-    let plan_svg = sample_plan(vec![sample_message(
-        1,
-        MessageRole::User,
-        vec![ContentBlock::ImageRef {
-            blob_ref: valid_ref,
-            media_type: "image/svg+xml".to_owned(),
-        }],
-    )]);
-    let svg_err = encode_responses_request_with_options(
-        &responses_config(),
-        &plan_svg,
-        &EncodeOptions::new(1_700_000_000_000).with_image_resolver(&resolver),
-    )
-    .expect_err("SVG MIME type must be rejected");
-    assert!(matches!(
-        svg_err,
-        OpenAiError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-    ));
+    // Unsupported MIME types (e.g. SVG or imported application/octet-stream), empty payloads,
+    // and oversized (> 20 MiB) payloads degrade to text placeholders so imported or historical
+    // images never wedge a session.
+    let svg_bytes = b"<svg/>".to_vec();
+    let svg_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&svg_bytes));
+    let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b""));
+    let oversized_bytes = vec![0u8; 20 * 1024 * 1024 + 1];
+    let oversized_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&oversized_bytes));
 
-    // Corrupted SHA-256 content-addressed blob fails closed.
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(svg_ref.clone(), svg_bytes);
+    resolver.insert(empty_ref.clone(), Vec::new());
+    resolver.insert(oversized_ref.clone(), oversized_bytes);
+
+    for (blob_ref, media_type) in [
+        (svg_ref.clone(), "image/svg+xml"),
+        (svg_ref, "application/octet-stream"),
+        (empty_ref, "image/png"),
+        (oversized_ref, "image/png"),
+    ] {
+        let plan = sample_plan(vec![sample_message(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: media_type.to_owned(),
+            }],
+        )]);
+        let expected_text = format!("[image_ref: {media_type} {blob_ref}]");
+        let resp_encoded = encode_responses_request_with_options(
+            &responses_config(),
+            &plan,
+            &EncodeOptions::new(1_700_000_000_000).with_image_resolver(&resolver),
+        )
+        .expect("unresolvable image must degrade to placeholder on Responses");
+        assert_eq!(
+            resp_encoded.body["input"][0]["content"][0],
+            json!({ "type": "input_text", "text": expected_text })
+        );
+        let chat_encoded = encode_chat_completions_request_with_options(
+            &chat_config(),
+            &plan,
+            &EncodeOptions::new(1_700_000_000_000).with_image_resolver(&resolver),
+        )
+        .expect("unresolvable image must degrade to placeholder on Chat Completions");
+        assert_eq!(chat_encoded.body["messages"][0]["content"], expected_text);
+    }
+
+    // Corrupted SHA-256 content-addressed blob MUST stay fail-closed.
     let expected_digest = ContentDigest::sha256_of(b"expected-png");
     let tampered_ref = BlobRef::new(format!("blob:sha256:{}", expected_digest.as_hex())).unwrap();
     resolver.insert(tampered_ref.clone(), b"tampered-png".to_vec());
@@ -1048,7 +1073,7 @@ async fn provider_with_image_resolver_streams_multimodal_user_turn_end_to_end() 
 }
 
 #[tokio::test]
-async fn chat_provider_with_image_resolver_streams_multimodal_turn_and_rejects_empty_image() {
+async fn chat_provider_with_image_resolver_streams_multimodal_turn_and_degrades_empty_image() {
     let jpeg_bytes = b"\xFF\xD8\xFF\xE0fake-jpeg";
     let jpeg_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(jpeg_bytes));
     let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b""));
@@ -1056,9 +1081,10 @@ async fn chat_provider_with_image_resolver_streams_multimodal_turn_and_rejects_e
     resolver.insert(jpeg_ref.clone(), jpeg_bytes.to_vec());
     resolver.insert(empty_ref.clone(), Vec::new());
 
-    let broker = Arc::new(StreamingMockBroker::new(vec![sse_response(
-        &chat_text_sse("chat_vision", "I see a JPEG"),
-    )]));
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        sse_response(&chat_text_sse("chat_vision", "I see a JPEG")),
+        sse_response(&chat_text_sse("chat_empty_ok", "Saw placeholder")),
+    ]));
     let provider = OpenAiChatCompletionsProvider::new(chat_config(), broker.clone())
         .unwrap()
         .with_image_resolver(Arc::new(resolver))
@@ -1097,19 +1123,20 @@ async fn chat_provider_with_image_resolver_streams_multimodal_turn_and_rejects_e
         1,
         MessageRole::User,
         vec![ContentBlock::ImageRef {
-            blob_ref: empty_ref,
+            blob_ref: empty_ref.clone(),
             media_type: "image/jpeg".to_owned(),
         }],
     )]);
-    let (tx_empty, _rx_empty) = mpsc::channel(4);
-    let empty_err = provider
+    let (tx_empty, _rx_empty) = mpsc::channel(16);
+    let empty_result = provider
         .stream_turn_typed(empty_plan, tx_empty)
         .await
-        .expect_err("empty image payload must fail closed");
-    assert!(matches!(
-        empty_err,
-        OpenAiError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
-    ));
+        .expect("empty image payload must degrade to placeholder text");
+    assert_eq!(empty_result.response_id.as_deref(), Some("chat_empty_ok"));
+    assert_eq!(
+        broker.captured_bodies()[1]["messages"][0]["content"],
+        format!("[image_ref: image/jpeg {empty_ref}]")
+    );
 }
 
 #[tokio::test]

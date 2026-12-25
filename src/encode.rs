@@ -123,11 +123,11 @@ impl<'a> EncodeOptions<'a> {
 
 /// Resolve and encode a canonical [`ContentBlock::ImageRef`].
 ///
-/// Returns `Ok(None)` when no [`ImagePayloadResolver`] is configured or when the referenced
-/// blob is unavailable (`ImageEncodeError::MissingPayload`), allowing callers to preserve a
-/// text placeholder instead of wedging a session on historical images. Integrity and validation
-/// failures (such as digest mismatch, unsupported MIME type, or oversized/empty payload) still
-/// fail closed (`CS-34`, `CS-37`).
+/// Returns `Ok(None)` when no [`ImagePayloadResolver`] is configured or when the image cannot be
+/// sent (`MissingPayload`, `UnsupportedMediaType`, `EmptyPayload`, `PayloadTooLarge`, or
+/// `NotContentAddressed`), allowing callers to preserve an explicit text placeholder instead of
+/// wedging a session on historical or imported images. Content-addressed SHA-256 digest
+/// mismatches (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
 pub(crate) fn resolve_image_block(
     blob_ref: &BlobRef,
     media_type: &str,
@@ -138,8 +138,16 @@ pub(crate) fn resolve_image_block(
     };
     match resolve_and_encode_image_ref(blob_ref, media_type, resolver, options.image_detail) {
         Ok(encoded) => Ok(Some(encoded)),
-        Err(ImageEncodeError::MissingPayload { .. }) => Ok(None),
-        Err(error) => Err(OpenAiError::ImageEncode(error)),
+        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(OpenAiError::ImageEncode(
+            ImageEncodeError::DigestMismatch(mismatch),
+        )),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::NotContentAddressed { .. },
+        ) => Ok(None),
     }
 }
 
