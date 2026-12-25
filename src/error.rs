@@ -4,8 +4,8 @@ use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
     HarmonyLeakDetection, ImageEncodeError, LogicalCallIdsExhausted, ResponseFrameError,
-    ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution, WireCallIdConflict,
-    scrub_error_label,
+    StreamReceiverClosed, ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution,
+    WireCallIdConflict, scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -198,6 +198,12 @@ impl From<LogicalCallIdsExhausted> for OpenAiError {
     }
 }
 
+impl From<StreamReceiverClosed> for OpenAiError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<OpenAiError> for SdkError {
     fn from(err: OpenAiError) -> Self {
         match err {
@@ -208,7 +214,8 @@ impl From<OpenAiError> for SdkError {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
-                | ImageEncodeError::PayloadTooLarge { .. } => {
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
                     Self::InvalidArgument(err.to_string())
                 }
                 ImageEncodeError::DigestMismatch(_) => Self::Internal(err.to_string()),

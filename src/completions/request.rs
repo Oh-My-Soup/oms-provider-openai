@@ -399,11 +399,18 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded_img = resolve_image_block(blob_ref, media_type, options)?;
-                            parts.push(ChatContentPart::Image(
-                                encoded_img.to_openai_chat_image_url_block(),
-                            ));
-                            has_images = true;
+                            if let Some(encoded_img) =
+                                resolve_image_block(blob_ref, media_type, options)?
+                            {
+                                parts.push(ChatContentPart::Image(
+                                    encoded_img.to_openai_chat_image_url_block(),
+                                ));
+                                has_images = true;
+                            } else {
+                                parts.push(ChatContentPart::Text(format!(
+                                    "[image_ref: {media_type} {blob_ref}]"
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -663,8 +670,14 @@ fn encode_chat_tool_outcome(
                         blob_ref,
                         media_type,
                     } => {
-                        let encoded_img = resolve_image_block(blob_ref, media_type, options)?;
-                        trailing_image_blocks.push(encoded_img.to_openai_chat_image_url_block());
+                        if let Some(encoded_img) =
+                            resolve_image_block(blob_ref, media_type, options)?
+                        {
+                            trailing_image_blocks
+                                .push(encoded_img.to_openai_chat_image_url_block());
+                        } else {
+                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                        }
                     }
                     ContentBlock::ArtifactRef {
                         blob_ref,

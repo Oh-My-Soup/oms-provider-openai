@@ -41,8 +41,11 @@ const MAX_CODEX_CALL_ID_LEN: usize = 64;
 pub struct EncodedCodexRequest {
     /// Serialized `OpenAI` Codex Responses JSON request body.
     pub body: Value,
-    /// Exact JSON text of encrypted reasoning items in `body["input"]`, by index.
+    /// Exact JSON text of verbatim items (encrypted reasoning or native compaction) in
+    /// `body["input"]`, by index.
     pub verbatim_input: BTreeMap<usize, String>,
+    /// Whether `body["input"]` contains at least one replayed encrypted reasoning item.
+    pub(crate) has_encrypted_reasoning_input: bool,
     /// Effective model identifier requested on the wire.
     pub effective_model: String,
     /// Effective `service_tier` wire value (e.g. `"priority"`, `"ultrafast"`, `"flex"`), if set.
@@ -62,6 +65,20 @@ impl EncodedCodexRequest {
     pub fn body_bytes(&self) -> Result<Vec<u8>, OpenAiError> {
         serialize_body(&self.body, &self.verbatim_input)
             .map_err(|error| OpenAiError::Json(error.to_string()))
+    }
+
+    /// Whether the request asks for encrypted reasoning or replays stored encrypted reasoning items.
+    pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
+        let requests_encrypted_reasoning = self
+            .body
+            .get("include")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(INCLUDE_ENCRYPTED_REASONING))
+            });
+        requests_encrypted_reasoning || self.has_encrypted_reasoning_input
     }
 }
 
@@ -202,6 +219,15 @@ pub fn encode_codex_responses_request_with_options(
     plan: &ProviderRequestPlan,
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedCodexRequest, OpenAiError> {
+    encode_codex_responses_request_internal(config, plan, options, false)
+}
+
+pub(super) fn encode_codex_responses_request_internal(
+    config: &CodexResponsesConfig,
+    plan: &ProviderRequestPlan,
+    options: &EncodeOptions<'_>,
+    omit_encrypted_reasoning: bool,
+) -> Result<EncodedCodexRequest, OpenAiError> {
     config.validate()?;
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
@@ -224,8 +250,13 @@ pub fn encode_codex_responses_request_with_options(
         .collect();
     let next_projection_digest = compute_codex_projection_digest(config, plan, &covered_entries);
 
+    let omit_reasoning = omit_encrypted_reasoning || options.omit_encrypted_reasoning;
+    let effective_options = EncodeOptions {
+        omit_encrypted_reasoning: omit_reasoning,
+        ..*options
+    };
     let (instructions, mut input, delivered_injection_ids) =
-        build_codex_input_and_instructions(config, plan, &compat_key, options)?;
+        build_codex_input_and_instructions(config, plan, &compat_key, &effective_options)?;
 
     sanitize_input_call_ids(&mut input.items);
 
@@ -297,15 +328,13 @@ pub fn encode_codex_responses_request_with_options(
         }
     }
 
-    body.insert(
-        "include".to_owned(),
-        Value::Array(
-            collect_codex_include(&config.extra_include)
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
+    let include_entries = collect_codex_include(&config.extra_include, !omit_reasoning);
+    if !include_entries.is_empty() {
+        body.insert(
+            "include".to_owned(),
+            Value::Array(include_entries.into_iter().map(Value::String).collect()),
+        );
+    }
 
     if config.responses_lite {
         apply_codex_responses_lite_shape(&mut body, &mut input, instructions.as_deref());
@@ -320,6 +349,7 @@ pub fn encode_codex_responses_request_with_options(
     Ok(EncodedCodexRequest {
         body: Value::Object(body),
         verbatim_input: input.verbatim,
+        has_encrypted_reasoning_input: input.has_encrypted_reasoning,
         effective_model: model,
         service_tier,
         next_projection_digest,
@@ -446,15 +476,21 @@ pub(super) fn build_codex_input_and_instructions(
     Ok((instructions, input, contributions.delivered_injection_ids))
 }
 
-pub(super) fn collect_codex_include(extra_include: &[String]) -> Vec<String> {
+pub(super) fn collect_codex_include(
+    extra_include: &[String],
+    include_encrypted_reasoning: bool,
+) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::with_capacity(extra_include.len().saturating_add(1));
-    if seen.insert(INCLUDE_ENCRYPTED_REASONING.to_owned()) {
+    if include_encrypted_reasoning && seen.insert(INCLUDE_ENCRYPTED_REASONING.to_owned()) {
         out.push(INCLUDE_ENCRYPTED_REASONING.to_owned());
     }
     for entry in extra_include {
         let trimmed = entry.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+        if !trimmed.is_empty()
+            && (include_encrypted_reasoning || trimmed != INCLUDE_ENCRYPTED_REASONING)
+            && seen.insert(trimmed.to_owned())
+        {
             out.push(trimmed.to_owned());
         }
     }

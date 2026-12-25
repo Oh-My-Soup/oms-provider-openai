@@ -218,10 +218,13 @@ pub fn encode_codex_compaction_request(
         body.insert(
             "include".to_owned(),
             Value::Array(
-                collect_codex_include(&config.extra_include)
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
+                collect_codex_include(
+                    &config.extra_include,
+                    !encode_options.omit_encrypted_reasoning,
+                )
+                .into_iter()
+                .map(Value::String)
+                .collect(),
             ),
         );
         apply_codex_responses_lite_shape(&mut body, &mut input, instructions.as_deref());

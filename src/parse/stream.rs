@@ -639,5 +639,5 @@ pub(super) async fn send_event(
     event_gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), OpenAiError> {
-    event_gate.send(event).await
+    event_gate.send(event).await.map_err(OpenAiError::from)
 }

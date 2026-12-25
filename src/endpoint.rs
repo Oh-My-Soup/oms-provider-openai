@@ -1,10 +1,10 @@
 //! `OpenAI` API selection and endpoint URL resolution.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::DEFAULT_CODEX_RESPONSES_ENDPOINT;
+use crate::{config::DEFAULT_CODEX_RESPONSES_ENDPOINT, error::OpenAiError};
 
 /// Default `OpenAI` Responses remote compaction endpoint URL.
 pub const DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT: &str =
@@ -36,6 +36,55 @@ pub enum OpenAiApiKind {
     Responses,
     ChatCompletions,
     CodexResponses,
+}
+
+impl OpenAiApiKind {
+    /// Infer the `OpenAI` API dialect named by `url`, returning `None` when `url` is only a
+    /// generic base URL so callers can apply their own default dialect.
+    pub fn from_endpoint(url: &str) -> Option<Self> {
+        let trimmed = url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.ends_with("/codex/responses")
+            || trimmed.ends_with("/codex")
+            || is_official_codex_endpoint(trimmed)
+        {
+            Some(Self::CodexResponses)
+        } else if trimmed.ends_with("/chat/completions") {
+            Some(Self::ChatCompletions)
+        } else if trimmed.ends_with("/responses") {
+            Some(Self::Responses)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve `base_url` into the canonical endpoint URL for this `OpenAI` API dialect.
+    pub fn resolve_endpoint(self, base_url: &str) -> String {
+        match self {
+            Self::Responses => resolve_responses_endpoint(base_url),
+            Self::ChatCompletions => resolve_chat_completions_endpoint(base_url),
+            Self::CodexResponses => resolve_codex_responses_endpoint(base_url),
+        }
+    }
+}
+
+impl FromStr for OpenAiApiKind {
+    type Err = OpenAiError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai-responses" | "responses" => Ok(Self::Responses),
+            "openai-completions" | "openai-chat-completions" | "chat-completions" => {
+                Ok(Self::ChatCompletions)
+            }
+            "openai-codex-responses" | "codex-responses" => Ok(Self::CodexResponses),
+            _ => Err(OpenAiError::InvalidConfig(format!(
+                "unsupported OpenAI API kind `{raw}`; expected `openai-completions`, `openai-responses`, or `openai-codex-responses`"
+            ))),
+        }
+    }
 }
 
 impl fmt::Display for OpenAiApiKind {

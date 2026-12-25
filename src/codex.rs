@@ -13,12 +13,7 @@
 //!   parameter stripping).
 //! - Codex remote compaction helper (`/responses/compact`) with `ReplayMode::NativeCompaction`
 //!   attachment persistence.
-//! - Optional `oms-auth` integration feature (`feature = "oms-auth"`) bridging
-//!   `BrokeredCredentialHandle` and `BrokerRegistrationSpec` without adding dependencies to the
-//!   default build.
 
-#[cfg(feature = "oms-auth")]
-mod auth;
 mod compaction;
 mod config;
 mod provider;
@@ -28,10 +23,6 @@ use std::fmt;
 
 use async_trait::async_trait;
 
-#[cfg(feature = "oms-auth")]
-pub(crate) use self::auth::validate_codex_brokered_handle;
-#[cfg(feature = "oms-auth")]
-pub use self::auth::{codex_broker_registration_spec, codex_quota_broker_registration_spec};
 pub use self::{
     compaction::{
         CodexCompactionItem, CodexCompactionOptions, CodexCompactionReplayPayload,

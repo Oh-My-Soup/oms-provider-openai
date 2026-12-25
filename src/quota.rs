@@ -332,21 +332,6 @@ impl OpenAiQuotaFetcherConfig {
         self
     }
 
-    /// Build a validated [`OpenAiQuotaFetcherConfig`] from an `oms-auth`
-    /// [`oms_auth::BrokeredCredentialHandle`] and optional non-secret
-    /// [`oms_auth::StoredCredentialMeta`] (`feature = "oms-auth"`).
-    #[cfg(feature = "oms-auth")]
-    pub fn from_brokered_handle(
-        handle: &oms_auth::BrokeredCredentialHandle,
-        meta: Option<&oms_auth::StoredCredentialMeta>,
-    ) -> Result<Self, OpenAiError> {
-        let validated = crate::codex::validate_codex_brokered_handle(handle, meta)?;
-        let mut config = Self::new(validated.account_affinity, validated.secret_handle);
-        config.chatgpt_account_id = validated.chatgpt_account_id;
-        config.validate()?;
-        Ok(config)
-    }
-
     /// Validate structural and security invariants fail-closed (`CS-34`).
     pub fn validate(&self) -> Result<(), OpenAiError> {
         if self

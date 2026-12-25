@@ -5,11 +5,18 @@ use std::{
     mem,
 };
 
-use oms_contracts::{LogicalCallId, ProviderCallId, ToolCallSpec};
-use oms_provider_support::scrub_error_label;
+use oms_contracts::{
+    BlobRef, ContentBlock, LogicalCallId, ProviderCallId, ToolCallSpec, ToolOutcome, ToolOutput,
+    ToolResultBlock,
+};
+use oms_provider_support::{
+    EncodedImageBlock, ImageEncodeError, MissingNativeCallId, encode_tool_outcome,
+    order_tool_results, resolve_and_encode_image_ref, scrub_error_label,
+};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 
+use super::EncodeOptions;
 use crate::error::{MalformedCorrelationKind, OpenAiError};
 
 /// The `input` of a request that is being built.
@@ -202,4 +209,132 @@ pub(crate) fn serialize_body(
         wire_fields.insert(name, wire_value);
     }
     serde_json::to_vec(&wire_fields)
+}
+
+/// Resolve and encode a canonical [`ContentBlock::ImageRef`].
+///
+/// Returns `Ok(None)` when no [`oms_provider_support::ImagePayloadResolver`] is configured or
+/// when the image cannot be sent (`MissingPayload`, `UnsupportedMediaType`, `EmptyPayload`,
+/// `PayloadTooLarge`, or `NotContentAddressed`), allowing callers to preserve an explicit text
+/// placeholder instead of wedging a session on historical or imported images. Content-addressed
+/// SHA-256 digest mismatches (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
+pub(crate) fn resolve_image_block(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    options: &EncodeOptions<'_>,
+) -> Result<Option<EncodedImageBlock>, OpenAiError> {
+    let Some(resolver) = options.image_resolver else {
+        return Ok(None);
+    };
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, options.image_detail) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(OpenAiError::ImageEncode(
+            ImageEncodeError::DigestMismatch(mismatch),
+        )),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::NotContentAddressed { .. },
+        ) => Ok(None),
+    }
+}
+
+pub(super) fn emit_ordered_tool_results(
+    results: &[&ToolResultBlock],
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
+    options: &EncodeOptions<'_>,
+    out_items: &mut Vec<Value>,
+) -> Result<(), OpenAiError> {
+    let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
+        |MissingNativeCallId { result }| OpenAiError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+            logical_call_ids: vec![result.logical_call_id],
+            native_call_id: None,
+            detail: format!(
+                "cannot encode function_call_output for `{}` ({}) without native ProviderCallId",
+                scrub_error_label(&result.tool_name),
+                result.logical_call_id
+            ),
+        },
+    )?;
+
+    for (native_id, result) in ordered {
+        let output_value = encode_responses_tool_outcome(&result.outcome, options)?;
+        out_items.push(json!({
+            "type": "function_call_output",
+            "call_id": native_id,
+            "output": output_value,
+        }));
+    }
+
+    Ok(())
+}
+
+fn encode_responses_tool_outcome(
+    outcome: &ToolOutcome,
+    options: &EncodeOptions<'_>,
+) -> Result<Value, OpenAiError> {
+    if let ToolOutcome::Completed { output } = outcome {
+        if tool_output_has_images(output) && options.image_resolver.is_some() {
+            let mut parts: Vec<Value> = Vec::with_capacity(output.content_blocks.len());
+            let mut resolved_any_image = false;
+            for block in &output.content_blocks {
+                match block {
+                    ContentBlock::Text { text } => {
+                        parts.push(json!({ "type": "input_text", "text": text }));
+                    }
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => {
+                        if let Some(encoded_img) =
+                            resolve_image_block(blob_ref, media_type, options)?
+                        {
+                            parts.push(encoded_img.to_openai_responses_input_image_block());
+                            resolved_any_image = true;
+                        } else {
+                            parts.push(json!({
+                                "type": "input_text",
+                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
+                            }));
+                        }
+                    }
+                    ContentBlock::ArtifactRef {
+                        blob_ref,
+                        media_type,
+                        label,
+                    } => {
+                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
+                        parts.push(json!({
+                            "type": "input_text",
+                            "text": format!("[artifact: {display} ({media_type})]"),
+                        }));
+                    }
+                    ContentBlock::Redacted { reason, .. } => {
+                        parts.push(json!({
+                            "type": "input_text",
+                            "text": format!("[redacted: {reason}]"),
+                        }));
+                    }
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_) => {}
+                }
+            }
+            if resolved_any_image {
+                return Ok(Value::Array(parts));
+            }
+        }
+    }
+    Ok(Value::String(encode_tool_outcome(outcome)))
+}
+
+fn tool_output_has_images(output: &ToolOutput) -> bool {
+    output
+        .content_blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ImageRef { .. }))
 }

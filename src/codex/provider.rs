@@ -6,15 +6,15 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     CacheRetention, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
-    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
@@ -32,14 +32,14 @@ use super::{
     },
     config::{CodexResponsesConfig, validate_codex_routing_hint, validate_header_token},
     transform::{
-        EncodedCodexRequest, effective_codex_model, encode_codex_responses_request_with_options,
+        EncodedCodexRequest, effective_codex_model, encode_codex_responses_request_internal,
     },
     validate_attestation_value,
 };
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_MODULE_ID, StaticEpochProvider,
-        SystemClock,
+        Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock,
     },
     encode::EncodeOptions,
     error::OpenAiError,
@@ -47,8 +47,9 @@ use crate::{
     quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
-        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, classify_attempt_error,
-        classify_http_error_outcome, classify_turn_completion, map_retry_error, run_pre_delta_turn,
+        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, TurnAckTracker,
+        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
+        map_retry_error, run_pre_delta_turn,
     },
     stream_guard::StreamGuardConfig,
 };
@@ -76,6 +77,7 @@ pub struct CodexResponsesProvider {
     cancel_signal: CancelSignal,
     retry_sleeper: Arc<dyn RetrySleeper>,
     connection_epoch: AtomicU64,
+    no_encrypted_reasoning: AtomicBool,
     logical_call_ids: LogicalCallIdAllocator,
 }
 
@@ -102,6 +104,7 @@ impl CodexResponsesProvider {
             cancel_signal: CancelSignal::never(),
             retry_sleeper: Arc::new(TokioRetrySleeper),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
+            no_encrypted_reasoning: AtomicBool::new(false),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
     }
@@ -281,6 +284,21 @@ impl CodexResponsesProvider {
         plan: &ProviderRequestPlan,
         attestation: Option<&str>,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.build_http_request_with_epochs(
+            encoded,
+            plan,
+            attestation,
+            self.epoch_provider.current_epochs(),
+        )
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedCodexRequest,
+        plan: &ProviderRequestPlan,
+        attestation: Option<&str>,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, OpenAiError> {
         let body_bytes = encoded.body_bytes()?;
         let mut headers = self.build_common_codex_headers(
             &encoded.effective_model,
@@ -299,6 +317,7 @@ impl CodexResponsesProvider {
             headers,
             body_bytes,
             self.config.redirect_policy.clone(),
+            epochs,
         ))
     }
 
@@ -312,6 +331,21 @@ impl CodexResponsesProvider {
         encoded: &EncodedCodexCompactionRequest,
         plan: &ProviderRequestPlan,
         attestation: Option<&str>,
+    ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.build_compaction_http_request_with_epochs(
+            encoded,
+            plan,
+            attestation,
+            self.epoch_provider.current_epochs(),
+        )
+    }
+
+    fn build_compaction_http_request_with_epochs(
+        &self,
+        encoded: &EncodedCodexCompactionRequest,
+        plan: &ProviderRequestPlan,
+        attestation: Option<&str>,
+        epochs: EpochSnapshot,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
         self.config.validate()?;
         let body_bytes = encoded.body_bytes()?;
@@ -332,6 +366,7 @@ impl CodexResponsesProvider {
             headers,
             body_bytes,
             RedirectPolicy::DenyAll,
+            epochs,
         ))
     }
 
@@ -398,8 +433,8 @@ impl CodexResponsesProvider {
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
         redirect_policy: RedirectPolicy,
+        epochs: EpochSnapshot,
     ) -> HttpBrokerRequest {
-        let epochs = self.epoch_provider.current_epochs();
         HttpBrokerRequest {
             method: "POST".to_owned(),
             url,
@@ -467,33 +502,78 @@ impl CodexResponsesProvider {
     ) -> Result<ProviderTurnResult, OpenAiError> {
         request_options.validate()?;
         let connection_epoch = self.connection_epoch();
-        let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
-            .with_connection_epoch(connection_epoch)
-            .with_request_options(&request_options)
-            .with_replay_store(self.replay_store.as_ref());
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
-        }
-        if let Some(ref resolver) = self.image_resolver {
-            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
-        }
-        if let Some(detail) = self.image_detail {
-            encode_opts = encode_opts.with_image_detail(detail);
-        }
+        let epochs = self.epoch_provider.current_epochs();
+        let ack_tracker = TurnAckTracker::new();
+        let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
+        let mut include_was_rejected = false;
 
-        let encoded =
-            encode_codex_responses_request_with_options(&self.config, &plan, &encode_opts)?;
-        let policy = self.config.retry_policy;
+        loop {
+            let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
+                .with_connection_epoch(connection_epoch)
+                .with_request_options(&request_options)
+                .with_replay_store(self.replay_store.as_ref())
+                .with_omit_encrypted_reasoning(omit_reasoning);
+            if let Some(ref resolver) = self.contribution_resolver {
+                encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+            }
+            if let Some(ref resolver) = self.image_resolver {
+                encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+            }
+            if let Some(detail) = self.image_detail {
+                encode_opts = encode_opts.with_image_detail(detail);
+            }
 
-        run_pre_delta_turn(
-            &policy,
-            &self.cancel_signal,
-            self.clock.as_ref(),
-            self.retry_sleeper.as_ref(),
-            &event_tx,
-            |_attempt_num| self.send_turn_attempt(&encoded, &plan, connection_epoch, &event_tx),
-        )
-        .await
+            let encoded = encode_codex_responses_request_internal(
+                &self.config,
+                &plan,
+                &encode_opts,
+                omit_reasoning,
+            )?;
+            let policy = self.config.retry_policy;
+            let emitted_any_delta = AtomicBool::new(false);
+
+            match run_pre_delta_turn(
+                &policy,
+                &self.cancel_signal,
+                self.clock.as_ref(),
+                self.retry_sleeper.as_ref(),
+                &event_tx,
+                |_attempt_num, _inner_ack| {
+                    self.send_turn_attempt(
+                        &encoded,
+                        &plan,
+                        connection_epoch,
+                        epochs,
+                        &event_tx,
+                        ack_tracker.clone(),
+                        &emitted_any_delta,
+                    )
+                },
+            )
+            .await
+            {
+                Ok(result) => {
+                    if include_was_rejected {
+                        self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(result);
+                }
+                Err(error) => {
+                    if emitted_any_delta.load(Ordering::Acquire) {
+                        return Err(error);
+                    }
+                    if !omit_reasoning
+                        && encoded.uses_encrypted_reasoning()
+                        && error.is_rejected_reasoning()
+                    {
+                        omit_reasoning = true;
+                        include_was_rejected = !encoded.has_encrypted_reasoning_input;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
     /// Execute a Codex remote compaction (`/responses/compact`) request through the brokered
@@ -505,9 +585,11 @@ impl CodexResponsesProvider {
         compaction_options: &CodexCompactionOptions,
     ) -> Result<CodexCompactionResult, OpenAiError> {
         let connection_epoch = self.connection_epoch();
+        let epochs = self.epoch_provider.current_epochs();
         let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
             .with_connection_epoch(connection_epoch)
-            .with_replay_store(self.replay_store.as_ref());
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(self.no_encrypted_reasoning.load(Ordering::Relaxed));
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
@@ -527,30 +609,42 @@ impl CodexResponsesProvider {
             &self.cancel_signal,
             self.clock.as_ref(),
             |delay| self.retry_sleeper.sleep(delay),
-            |_attempt_num| self.send_compaction_attempt(&encoded, plan),
+            |_attempt_num| self.send_compaction_attempt(&encoded, plan, epochs),
         )
         .await
         .map_err(map_retry_error)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single attempt forwards frozen plan, epochs, event sink, ack tracker, and delta latch"
+    )]
     async fn send_turn_attempt(
         &self,
         encoded: &EncodedCodexRequest,
         plan: &ProviderRequestPlan,
         connection_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: TurnAckTracker,
+        emitted_any_delta: &AtomicBool,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
         let attestation = match self.resolve_attestation().await {
             Ok(value) => value,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
-        let http_req = match self.build_http_request(encoded, plan, attestation.as_deref()) {
+        let http_req = match self.build_http_request_with_epochs(
+            encoded,
+            plan,
+            attestation.as_deref(),
+            epochs,
+        ) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
         let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
             Ok(resp) => resp,
-            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+            Err(sdk_err) => return classify_pre_response_error(sdk_err),
         };
 
         let status = stream_resp.status;
@@ -565,13 +659,7 @@ impl CodexResponsesProvider {
                 provider_code,
                 body_excerpt,
             };
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                error,
-                self.clock.now_unix_ms(),
-                &self.config.retry_policy,
-            );
+            return classify_http_error_outcome(status, &headers, error, self.clock.now_unix_ms());
         }
 
         let body = ResponseBody::new(stream_resp);
@@ -586,11 +674,11 @@ impl CodexResponsesProvider {
             // Codex runs stateless (`store: false`), so continuations are never minted.
             continuation_ttl_ms: None,
         };
-        let mut gate = EventGate::pre_delta(event_tx);
+        let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
         // Codex Responses is always stateless (`store: false`), so `allow_continuation` is `false`
         // to ensure neither `ContinuationUpdated` nor `Completed` ever emits a continuation even
         // when a server or proxy omits `"store": false` in the echoed response object.
-        match parse_response(
+        let parsed = parse_response(
             body,
             &parse_ctx,
             false,
@@ -599,10 +687,14 @@ impl CodexResponsesProvider {
             self.replay_store.as_ref(),
             self.stream_guard,
         )
-        .await
-        {
-            Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
-            Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
+        .await;
+        if gate.emitted_any_delta() {
+            emitted_any_delta.store(true, Ordering::Release);
+        }
+        match parsed {
+            Ok(result) => classify_turn_completion(result, gate),
+            // Once HTTP 200 has arrived, transport errors must not trigger another attempt.
+            Err(error) => PreDeltaAttemptOutcome::FatalError(error),
         }
     }
 
@@ -610,19 +702,24 @@ impl CodexResponsesProvider {
         &self,
         encoded: &EncodedCodexCompactionRequest,
         plan: &ProviderRequestPlan,
+        epochs: EpochSnapshot,
     ) -> PreDeltaAttemptOutcome<CodexCompactionResult, OpenAiError> {
         let attestation = match self.resolve_attestation().await {
             Ok(value) => value,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
-        let http_req =
-            match self.build_compaction_http_request(encoded, plan, attestation.as_deref()) {
-                Ok(req) => req,
-                Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
-            };
+        let http_req = match self.build_compaction_http_request_with_epochs(
+            encoded,
+            plan,
+            attestation.as_deref(),
+            epochs,
+        ) {
+            Ok(req) => req,
+            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+        };
         let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
             Ok(resp) => resp,
-            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+            Err(sdk_err) => return classify_pre_response_error(sdk_err),
         };
 
         let status = stream_resp.status;
@@ -637,19 +734,16 @@ impl CodexResponsesProvider {
                 provider_code,
                 body_excerpt,
             };
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                error,
-                self.clock.now_unix_ms(),
-                &self.config.retry_policy,
-            );
+            return classify_http_error_outcome(status, &headers, error, self.clock.now_unix_ms());
         }
 
         let body = ResponseBody::new(stream_resp);
         let bytes = match body.read_to_end().await {
             Ok(bytes) => bytes,
-            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+            // HTTP 200 has already been received; do not re-send a compaction request.
+            Err(sdk_err) => {
+                return PreDeltaAttemptOutcome::FatalError(OpenAiError::Broker(sdk_err));
+            }
         };
         match parse_codex_compaction_response(
             &bytes,
@@ -688,11 +782,10 @@ impl Provider for CodexResponsesProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_with_options_typed(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

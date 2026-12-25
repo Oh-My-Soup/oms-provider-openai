@@ -51,8 +51,6 @@ pub use codex::{
     encode_codex_responses_request, encode_codex_responses_request_with_options,
     normalize_codex_reasoning_effort, parse_codex_compaction_response, sanitize_codex_call_id,
 };
-#[cfg(feature = "oms-auth")]
-pub use codex::{codex_broker_registration_spec, codex_quota_broker_registration_spec};
 pub use compaction::{
     EncodedResponsesCompactionRequest, ResponsesCompactionItem, ResponsesCompactionOptions,
     ResponsesCompactionReplayPayload, ResponsesCompactionResult,

@@ -48,13 +48,225 @@ use oms_provider_openai::{
     resolve_codex_usage_endpoint, resolve_responses_compact_endpoint,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
-use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
 };
+
+// ============================================================================
+// Self-Contained Scoped Loopback Broker Fixture
+// ============================================================================
+
+#[derive(Clone)]
+struct RegisteredTestSecret {
+    value: String,
+    allowed_origins: Vec<String>,
+    allowed_paths: Vec<String>,
+    scope: Option<CredentialScope>,
+    allowed_methods: Vec<String>,
+}
+
+#[derive(Default)]
+struct LoopbackCredentialBroker {
+    secrets: Mutex<BTreeMap<SecretHandleId, RegisteredTestSecret>>,
+}
+
+impl LoopbackCredentialBroker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn register_secret(
+        &self,
+        handle: SecretHandleId,
+        value: impl Into<String>,
+        allowed_origins: Vec<String>,
+        allowed_paths: Vec<String>,
+        scope: CredentialScope,
+        allowed_methods: &[&str],
+    ) {
+        self.secrets.lock().unwrap().insert(
+            handle,
+            RegisteredTestSecret {
+                value: value.into(),
+                allowed_origins,
+                allowed_paths,
+                scope: Some(scope),
+                allowed_methods: allowed_methods
+                    .iter()
+                    .map(|method| (*method).to_owned())
+                    .collect(),
+            },
+        );
+    }
+}
+
+fn split_http_url(url: &str) -> Result<(String, String, String), SdkError> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        SdkError::InvalidArgument(format!("loopback broker requires http://: {url}"))
+    })?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (
+            rest.get(..idx).unwrap_or_default().to_owned(),
+            rest.get(idx..).unwrap_or("/").to_owned(),
+        ),
+        None => (rest.to_owned(), "/".to_owned()),
+    };
+    let origin = format!("http://{host_port}");
+    Ok((origin, host_port, path))
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LoopbackCredentialBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "LoopbackCredentialBroker only supports streaming requests".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (origin, host_port, path) = split_http_url(&req.url)?;
+        let mut headers = req.headers.clone();
+
+        if let Some(ref handle) = req.secret_handle {
+            let entry = self
+                .secrets
+                .lock()
+                .unwrap()
+                .get(handle)
+                .cloned()
+                .ok_or_else(|| SdkError::NotFound(format!("unknown secret handle: {handle}")))?;
+            if !entry
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == &origin)
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "origin `{origin}` not allowed"
+                )));
+            }
+            if !entry
+                .allowed_paths
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "path `{path}` not allowed"
+                )));
+            }
+            if !entry
+                .allowed_methods
+                .iter()
+                .any(|method| method.eq_ignore_ascii_case(&req.method))
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "method `{}` not allowed",
+                    req.method
+                )));
+            }
+            if req.redirect_policy != RedirectPolicy::DenyAll {
+                return Err(SdkError::CapabilityDenied(
+                    "redirect policy exceeds DenyAll".to_owned(),
+                ));
+            }
+            if entry.scope.as_ref() != req.credential_scope.as_ref() {
+                return Err(SdkError::CapabilityDenied(
+                    "credential scope mismatch".to_owned(),
+                ));
+            }
+            if let Some(ref header_name) = req.credential_header {
+                let prefix = req.credential_prefix.as_deref().unwrap_or("");
+                headers.insert(header_name.clone(), format!("{prefix}{}", entry.value));
+            }
+        }
+
+        let mut stream = TcpStream::connect(&host_port)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let mut wire = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            req.method,
+            path,
+            host_port,
+            req.body.len()
+        );
+        for (name, value) in &headers {
+            wire.push_str(name);
+            wire.push_str(": ");
+            wire.push_str(value);
+            wire.push_str("\r\n");
+        }
+        wire.push_str("\r\n");
+        stream
+            .write_all(wire.as_bytes())
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+        stream
+            .write_all(&req.body)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let mut raw_response = Vec::new();
+        stream
+            .read_to_end(&mut raw_response)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let header_end = raw_response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| SdkError::Internal("malformed mock HTTP response".to_owned()))?;
+        let head = String::from_utf8_lossy(raw_response.get(..header_end).unwrap_or_default());
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(500);
+        let mut resp_headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                resp_headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
+            }
+        }
+
+        if (300..400).contains(&status) && req.redirect_policy == RedirectPolicy::DenyAll {
+            return Err(SdkError::CapabilityDenied(format!(
+                "redirect HTTP {status} denied by RedirectPolicy::DenyAll"
+            )));
+        }
+
+        let body_bytes = raw_response
+            .get(header_end.saturating_add(4)..)
+            .unwrap_or_default()
+            .to_vec();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if !body_bytes.is_empty() {
+                drop(tx.send(Ok(body_bytes)).await);
+            }
+        });
+
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers: resp_headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
 
 // ============================================================================
 // Local TCP Loopback HTTP/1.1 Mock Server Fixture
@@ -136,7 +348,7 @@ impl LocalMockServer {
     }
 }
 
-async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedHttpRequest {
+async fn read_http_request(socket: &mut TcpStream) -> CapturedHttpRequest {
     let mut raw = Vec::new();
     let mut scratch = [0u8; 4096];
     let header_end = loop {
@@ -418,27 +630,21 @@ async fn responses_remote_compaction_roundtrips_over_scoped_broker_and_replays_e
 
     let affinity = ProviderAccountAffinity::new("acct-responses-compact").unwrap();
     let secret_handle = SecretHandleId::new("openai-responses-compact-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                raw_secret,
-                vec![server.base_url.clone()],
-                vec![
-                    "/v1/responses".to_owned(),
-                    "/v1/responses/compact".to_owned(),
-                ],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        raw_secret,
+        vec![server.base_url.clone()],
+        vec![
+            "/v1/responses".to_owned(),
+            "/v1/responses/compact".to_owned(),
+        ],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+        &["POST"],
+    );
 
     // Even if config allows SameOriginOnly on turns, compaction requests MUST enforce DenyAll.
     let cfg = OpenAiResponsesConfig::new(
@@ -674,24 +880,18 @@ async fn responses_remote_compaction_supports_summary_opaque_items_retries_and_d
 
     let affinity = ProviderAccountAffinity::new("acct-compact-variants").unwrap();
     let secret_handle = SecretHandleId::new("openai-compact-variants-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                "sk-compact-variants-secret",
-                vec![server.base_url.clone()],
-                vec!["/v1/responses/compact".to_owned()],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "sk-compact-variants-secret",
+        vec![server.base_url.clone()],
+        vec!["/v1/responses/compact".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+        &["POST"],
+    );
 
     let cfg = OpenAiResponsesConfig::new(
         format!("{}/v1/responses", server.base_url),
@@ -938,7 +1138,7 @@ fn responses_and_codex_wire_service_tier_cache_retention_and_normalized_prompt_c
     let codex_cfg = CodexResponsesConfig::new("gpt-5.4", affinity, handle)
         .with_service_tier(ServiceTier::Slow)
         .with_cache_retention(CacheRetention::Ephemeral);
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let broker = Arc::new(LoopbackCredentialBroker::new());
     let codex_provider = CodexResponsesProvider::new(codex_cfg.clone(), broker).unwrap();
 
     let codex_default = encode_codex_responses_request_with_options(
@@ -1719,28 +1919,22 @@ async fn codex_quota_fetcher_parses_usage_credit_overage_spend_cap_and_reset_cre
 
     let affinity = ProviderAccountAffinity::new("acct-codex-quota").unwrap();
     let secret_handle = SecretHandleId::new("codex-quota-oauth-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                raw_oauth_token,
-                vec![server.base_url.clone()],
-                vec![
-                    "/backend-api/wham/usage".to_owned(),
-                    "/backend-api/wham/rate-limit-reset-credits".to_owned(),
-                    "/backend-api/wham/rate-limit-reset-credits/consume".to_owned(),
-                ],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["GET", "POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        raw_oauth_token,
+        vec![server.base_url.clone()],
+        vec![
+            "/backend-api/wham/usage".to_owned(),
+            "/backend-api/wham/rate-limit-reset-credits".to_owned(),
+            "/backend-api/wham/rate-limit-reset-credits/consume".to_owned(),
+        ],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+        &["GET", "POST"],
+    );
 
     let cfg = OpenAiQuotaFetcherConfig::with_base_url(
         format!("{}/backend-api", server.base_url),
@@ -1878,124 +2072,6 @@ async fn codex_quota_fetcher_parses_usage_credit_overage_spend_cap_and_reset_cre
             .unwrap();
     assert_eq!(parsed_list.available_count, 2);
     assert_eq!(parsed_list.credits.len(), 3);
-}
-
-#[cfg(feature = "oms-auth")]
-#[tokio::test]
-async fn codex_quota_fetcher_integrates_with_oms_auth_brokered_handle_without_exposing_raw_tokens()
-{
-    use oms_auth::{CredentialSecret, CredentialStore, OAuthTokenSecret, ProviderId, SecretString};
-    use oms_provider_openai::codex_quota_broker_registration_spec;
-
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
-
-    let raw_token = "eyJ.oms-auth-quota-isolated-token.sig";
-    let server = LocalMockServer::start(vec![MockHttpReply {
-        status_line: "200 OK",
-        headers: vec![("Content-Type", "application/json")],
-        body: serde_json::to_vec(&json!({
-            "plan_type": "plus",
-            "rate_limit": {
-                "allowed": true,
-                "limit_reached": false,
-                "primary_window": { "used_percent": 12.0, "limit_window_seconds": 18000 }
-            }
-        }))
-        .unwrap(),
-    }])
-    .await;
-
-    let temp_root = TempDirGuard(std::env::temp_dir().join(format!(
-        "oms-provider-openai-quota-auth-test-{}",
-        std::process::id()
-    )));
-    if temp_root.0.exists() {
-        std::fs::remove_dir_all(&temp_root.0).unwrap();
-    }
-    let db_path = temp_root.0.join("agent.db");
-    let vault_dir = temp_root.0.join("vault");
-    let store = CredentialStore::open_with_private_file_vault(&db_path, vault_dir).unwrap();
-    let oauth_secret = CredentialSecret::oauth(
-        OAuthTokenSecret::new(SecretString::new(raw_token).unwrap())
-            .with_account_id("acct_quota_oms_auth_7")
-            .with_email("quota-user@example.com"),
-    );
-    let meta = store
-        .upsert_credential(&ProviderId::openai_codex(), &oauth_secret, true)
-        .unwrap();
-
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    let base_url = format!("{}/backend-api", server.base_url);
-    let reg_spec = codex_quota_broker_registration_spec(&base_url).unwrap();
-    let handle = store
-        .register_in_broker(meta.id, &broker, &reg_spec)
-        .unwrap();
-
-    let mut cfg = OpenAiQuotaFetcherConfig::from_brokered_handle(&handle, Some(&meta)).unwrap();
-    cfg.usage_base_url = base_url;
-    assert!(!format!("{cfg:?}").contains(raw_token));
-    assert!(!format!("{handle:?}").contains(raw_token));
-
-    let fetcher = OpenAiQuotaFetcher::new(cfg, broker)
-        .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
-    let snap = fetcher.fetch_codex_usage().await.unwrap();
-    let captured = server.captured();
-    server.finish().await;
-
-    assert_eq!(snap.plan_type.as_deref(), Some("plus"));
-    assert_eq!(
-        snap.window("openai-codex:primary").unwrap().used,
-        Some(12.0)
-    );
-    assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0].headers.get("authorization").map(String::as_str),
-        Some("Bearer eyJ.oms-auth-quota-isolated-token.sig")
-    );
-    assert_eq!(
-        captured[0]
-            .headers
-            .get(codex_headers::ACCOUNT_ID)
-            .map(String::as_str),
-        Some("acct_quota_oms_auth_7")
-    );
-
-    // Deduplicated brokered-handle validation rejects mismatched provider, scope, header, prefix,
-    // and credential metadata on OpenAiQuotaFetcherConfig too.
-    let mut wrong_provider = handle.clone();
-    wrong_provider.provider = ProviderId::anthropic();
-    assert!(matches!(
-        OpenAiQuotaFetcherConfig::from_brokered_handle(&wrong_provider, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-    let mut wrong_scope = handle.clone();
-    wrong_scope.provider_instance = "oms/provider-other".to_owned();
-    assert!(matches!(
-        OpenAiQuotaFetcherConfig::from_brokered_handle(&wrong_scope, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-    let mut wrong_prefix = handle.clone();
-    wrong_prefix.credential_prefix = Some("Basic ".to_owned());
-    assert!(matches!(
-        OpenAiQuotaFetcherConfig::from_brokered_handle(&wrong_prefix, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-    let mut mismatched_meta = meta.clone();
-    mismatched_meta.account_affinity = ProviderAccountAffinity::new("other-quota-acct").unwrap();
-    assert!(matches!(
-        OpenAiQuotaFetcherConfig::from_brokered_handle(&handle, Some(&mismatched_meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    // Windows safety: explicitly drop SQLite handle before temp directory removal.
-    drop(store);
-    drop(temp_root);
 }
 
 // ============================================================================
@@ -3138,7 +3214,7 @@ fn codex_quota_endpoint_resolvers_strip_sibling_wham_suffixes_without_double_pat
         );
     }
 
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let broker = Arc::new(LoopbackCredentialBroker::new());
     let fetcher = OpenAiQuotaFetcher::new(
         OpenAiQuotaFetcherConfig::with_base_url(
             expected_usage,
