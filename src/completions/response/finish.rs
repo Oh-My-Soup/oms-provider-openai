@@ -13,10 +13,10 @@ use oms_provider_support::{
     store_verified_payload,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use super::{
-    ChatStreamAccumulator, PendingChatToolCall, ReplyEnd, emit_thinking_delta, send_chat_event,
+    ChatStreamAccumulator, PendingChatToolCall, ReplyEnd, emit_healed_chat_text,
+    emit_thinking_delta, record_checked_thinking_delta, send_chat_event,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -52,14 +52,7 @@ pub(super) async fn finalize_chat_turn(
         emit_thinking_delta(&mut acc, &flushed.thinking_delta, event_gate, thinking_cb).await?;
     }
     if !flushed.text_delta.is_empty() {
-        acc.text_buf.push_str(&flushed.text_delta);
-        send_chat_event(
-            event_gate,
-            ProviderEvent::TextDelta {
-                delta: flushed.text_delta,
-            },
-        )
-        .await?;
+        emit_healed_chat_text(&mut acc, &flushed.text_delta, event_gate, thinking_cb).await?;
     }
 
     let usage = acc.usage.unwrap_or_default();
@@ -149,6 +142,31 @@ pub(super) async fn finalize_chat_turn(
         return Ok(result);
     }
 
+    // Flush any held-back bytes in StreamMarkupHealer and run final EOF thinking-loop scan
+    // strictly on normal (non-refused, non-aborted) completions.
+    let healer_tail = acc.stream_guard.flush_text()?;
+    if !healer_tail.thinking_delta.is_empty() {
+        record_checked_thinking_delta(
+            &mut acc,
+            &healer_tail.thinking_delta,
+            event_gate,
+            thinking_cb,
+        )
+        .await?;
+    }
+    if !healer_tail.text_delta.is_empty() {
+        acc.text_buf.push_str(&healer_tail.text_delta);
+        send_chat_event(
+            event_gate,
+            ProviderEvent::TextDelta {
+                delta: healer_tail.text_delta,
+            },
+        )
+        .await?;
+    }
+    acc.stream_guard.finish_reasoning()?;
+    acc.stream_guard.check_visible_text(&acc.text_buf)?;
+
     // Enforce RFC-0001 B4 correlation invariants across the ENTIRE tool call batch
     // BEFORE emitting ANY `ToolCallProposed` or `Completed` events!
     validate_chat_tool_call_batch(&acc.tool_calls)?;
@@ -212,18 +230,11 @@ pub(super) async fn finalize_chat_turn(
             )));
         }
 
-        let raw_args = pending.arguments_buf.trim();
-        let arguments_json: Value = if raw_args.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(raw_args).map_err(|error| {
-                OpenAiError::MalformedResponse(format!(
-                    "invalid JSON arguments for tool `{}` ({}): {error}",
-                    scrub_error_label(&pending.tool_name),
-                    pending.logical_call_id
-                ))
-            })?
-        };
+        let arguments_json = acc.stream_guard.parse_and_heal_tool_arguments(
+            &pending.arguments_buf,
+            &pending.tool_name,
+            pending.logical_call_id,
+        )?;
 
         let spec = ToolCallSpec {
             logical_call_id: pending.logical_call_id,

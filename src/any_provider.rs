@@ -8,14 +8,16 @@ use oms_contracts::{
     ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
     ProviderTurnResult,
 };
-use oms_provider_support::{ImagePayloadResolver, RetryPolicy};
+use oms_provider_support::{
+    ImagePayloadResolver, RetryPolicy, StreamHealConfig, ThinkingLoopConfig,
+};
 use oms_sdk::{Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
     codex::CodexResponsesProvider, completions::OpenAiChatCompletionsProvider,
     endpoint::OpenAiApiKind, error::OpenAiError, provider::OpenAiResponsesProvider,
-    replay::ReplayPayloadStore,
+    quota::ProviderQuotaSnapshot, replay::ReplayPayloadStore, stream_guard::StreamGuardConfig,
 };
 
 /// Unified polymorphic `OpenAI` provider enum driving `/v1/responses`
@@ -89,6 +91,56 @@ impl AnyOpenAiProvider {
             Self::CodexResponses(provider) => {
                 Self::CodexResponses(provider.with_retry_policy(retry_policy))
             }
+        }
+    }
+
+    /// Configure the streaming markup healer and thinking-loop detector guard across all backends.
+    pub fn with_stream_guard(self, guard: StreamGuardConfig) -> Self {
+        match self {
+            Self::Responses(provider) => Self::Responses(provider.with_stream_guard(guard)),
+            Self::ChatCompletions(provider) => {
+                Self::ChatCompletions(provider.with_stream_guard(guard))
+            }
+            Self::CodexResponses(provider) => {
+                Self::CodexResponses(provider.with_stream_guard(guard))
+            }
+        }
+    }
+
+    /// Override [`StreamHealConfig`] on the active stream guard.
+    pub fn with_stream_heal_config(self, config: Option<StreamHealConfig>) -> Self {
+        match self {
+            Self::Responses(provider) => Self::Responses(provider.with_stream_heal_config(config)),
+            Self::ChatCompletions(provider) => {
+                Self::ChatCompletions(provider.with_stream_heal_config(config))
+            }
+            Self::CodexResponses(provider) => {
+                Self::CodexResponses(provider.with_stream_heal_config(config))
+            }
+        }
+    }
+
+    /// Override [`ThinkingLoopConfig`] on the active stream guard.
+    pub fn with_thinking_loop_config(self, config: Option<ThinkingLoopConfig>) -> Self {
+        match self {
+            Self::Responses(provider) => {
+                Self::Responses(provider.with_thinking_loop_config(config))
+            }
+            Self::ChatCompletions(provider) => {
+                Self::ChatCompletions(provider.with_thinking_loop_config(config))
+            }
+            Self::CodexResponses(provider) => {
+                Self::CodexResponses(provider.with_thinking_loop_config(config))
+            }
+        }
+    }
+
+    /// Return the latest [`ProviderQuotaSnapshot`] captured from HTTP response headers, if any.
+    pub fn last_quota_snapshot(&self) -> Option<ProviderQuotaSnapshot> {
+        match self {
+            Self::Responses(provider) => provider.last_quota_snapshot(),
+            Self::ChatCompletions(provider) => provider.last_quota_snapshot(),
+            Self::CodexResponses(provider) => provider.last_quota_snapshot(),
         }
     }
 

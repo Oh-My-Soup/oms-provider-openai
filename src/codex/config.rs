@@ -3,7 +3,8 @@
 use std::{fmt, str::FromStr};
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    CacheRetention, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
+    SecretHandleId, ServiceTier,
 };
 use oms_provider_support::RetryPolicy;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -11,7 +12,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::{CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, codex_headers, codex_routing_hint};
 use crate::{
     config::{
-        DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID, model_family,
+        DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID,
+        map_openai_service_tier, model_family,
     },
     endpoint::{resolve_codex_compact_endpoint, resolve_codex_responses_endpoint},
     error::OpenAiError,
@@ -220,6 +222,14 @@ pub struct CodexResponsesConfig {
     /// and sends `x-openai-internal-codex-responses-lite: true`).
     #[serde(default)]
     pub responses_lite: bool,
+    /// Default serving latency tier applied when per-request `ModelRequestOptions` leave
+    /// `service_tier` at [`ServiceTier::Default`].
+    #[serde(default)]
+    pub service_tier: ServiceTier,
+    /// Default prompt-cache retention policy applied when per-request `ModelRequestOptions` leave
+    /// `cache_retention` at [`CacheRetention::Default`].
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     /// Redirect reauthorization policy passed to [`oms_sdk::HttpCredentialBroker`].
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed).
     #[serde(default)]
@@ -304,6 +314,8 @@ impl CodexResponsesConfig {
             text_verbosity: None,
             extra_include: Vec::new(),
             responses_lite: false,
+            service_tier: ServiceTier::Default,
+            cache_retention: CacheRetention::Default,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             retry_policy: RetryPolicy::default(),
@@ -396,6 +408,20 @@ impl CodexResponsesConfig {
         self
     }
 
+    /// Configure the default [`ServiceTier`] (`Fast` -> `"priority"`, `UltraFast` ->
+    /// `"ultrafast"`, `Slow` -> `"flex"`).
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.service_tier = service_tier;
+        self
+    }
+
+    /// Configure the default [`CacheRetention`] (`Ephemeral` -> `"in_memory"`, `Persistent` ->
+    /// `"24h"`).
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
+        self
+    }
+
     /// Override the redirect reauthorization policy (`DenyAll` or `SameOriginOnly` only).
     pub fn with_redirect_policy(mut self, redirect_policy: RedirectPolicy) -> Self {
         self.redirect_policy = redirect_policy;
@@ -443,7 +469,7 @@ impl CodexResponsesConfig {
             validate_http_url("compact_endpoint_url", compact_url)?;
         }
         validate_codex_model(&self.model)?;
-        validate_codex_routing_hint(&self.model, None)?;
+        validate_codex_routing_hint(&self.model, map_openai_service_tier(self.service_tier))?;
         validate_header_token("originator", &self.originator)?;
         validate_header_token("client_version", &self.client_version)?;
         if let Some(residency) = self.residency.as_deref() {

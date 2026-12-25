@@ -4,19 +4,20 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    CacheRetention, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
+    ProviderTurnResult, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    estimate_plan_tokens,
+    StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
     retry::{PreDeltaAttemptOutcome, execute_pre_delta_with_retry},
 };
 use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
@@ -42,11 +43,13 @@ use crate::{
     encode::EncodeOptions,
     error::OpenAiError,
     parse::{ERROR_FORMAT, ParseContext, parse_response},
+    quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, classify_attempt_error,
         classify_http_error_outcome, classify_turn_completion, map_retry_error, run_pre_delta_turn,
     },
+    stream_guard::StreamGuardConfig,
 };
 
 /// `OpenAI` Codex (`ChatGPT` `OAuth`) Responses API provider (OMS v2 Slot 1).
@@ -66,6 +69,8 @@ pub struct CodexResponsesProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
+    stream_guard: StreamGuardConfig,
+    last_quota: Mutex<Option<ProviderQuotaSnapshot>>,
     attestation_provider: Option<Arc<dyn CodexAttestationProvider>>,
     cancel_signal: CancelSignal,
     retry_sleeper: Arc<dyn RetrySleeper>,
@@ -90,6 +95,8 @@ impl CodexResponsesProvider {
             image_resolver: None,
             image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            stream_guard: StreamGuardConfig::default(),
+            last_quota: Mutex::new(None),
             attestation_provider: None,
             cancel_signal: CancelSignal::never(),
             retry_sleeper: Arc::new(TokioRetrySleeper),
@@ -133,6 +140,58 @@ impl CodexResponsesProvider {
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
         self
+    }
+
+    /// Configure the streaming markup healer and thinking-loop detector guard.
+    pub const fn with_stream_guard(mut self, guard: StreamGuardConfig) -> Self {
+        self.stream_guard = guard;
+        self
+    }
+
+    /// Override [`StreamHealConfig`] on the active stream guard (`None` disables markup healing).
+    pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
+        self.stream_guard.stream_heal = config;
+        self
+    }
+
+    /// Override [`ThinkingLoopConfig`] on the active stream guard (`None` disables loop detection).
+    pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
+        self.stream_guard.thinking_loop = config;
+        self
+    }
+
+    /// Override the default [`ServiceTier`] applied to Codex turns.
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.config.service_tier = service_tier;
+        self
+    }
+
+    /// Override the default [`CacheRetention`] applied to Codex turns.
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.config.cache_retention = cache_retention;
+        self
+    }
+
+    /// Return the latest [`ProviderQuotaSnapshot`] captured from Codex or `OpenAI` rate-limit
+    /// response headers, if any.
+    pub fn last_quota_snapshot(&self) -> Option<ProviderQuotaSnapshot> {
+        self.last_quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_response_quota_headers(&self, headers: &BTreeMap<String, String>, status: u16) {
+        if let Some(snapshot) = OpenAiQuotaFetcher::parse_rate_limit_headers(
+            headers,
+            self.clock.now_unix_ms(),
+            Some(status),
+        ) {
+            *self
+                .last_quota
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+        }
     }
 
     /// Supply an optional [`CodexAttestationProvider`] for just-in-time `x-oai-attestation`
@@ -483,6 +542,7 @@ impl CodexResponsesProvider {
         };
 
         let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
         if !(200..300).contains(&status) {
             let headers = stream_resp.headers.clone();
             let body = ResponseBody::new(stream_resp);
@@ -525,6 +585,7 @@ impl CodexResponsesProvider {
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
+            self.stream_guard,
         )
         .await
         {
@@ -553,6 +614,7 @@ impl CodexResponsesProvider {
         };
 
         let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
         if !(200..300).contains(&status) {
             let headers = stream_resp.headers.clone();
             let body = ResponseBody::new(stream_resp);

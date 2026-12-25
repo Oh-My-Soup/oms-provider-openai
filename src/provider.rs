@@ -5,24 +5,31 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    CacheRetention, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
+    ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    estimate_plan_tokens, retry::PreDeltaAttemptOutcome,
+    StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
+    retry::{PreDeltaAttemptOutcome, execute_pre_delta_with_retry},
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
+    compaction::{
+        EncodedResponsesCompactionRequest, ResponsesCompactionOptions, ResponsesCompactionResult,
+        encode_responses_compaction_request, parse_responses_compaction_response,
+        validate_compaction_token,
+    },
     config::{
         Clock, EpochProvider, LogicalCallIdAllocator, OpenAiResponsesConfig, PROVIDER_MODULE_ID,
         StaticEpochProvider, SystemClock,
@@ -33,11 +40,13 @@ use crate::{
     },
     error::OpenAiError,
     parse::{ERROR_FORMAT, ParseContext, parse_response},
+    quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, classify_attempt_error,
-        classify_http_error_outcome, classify_turn_completion, run_pre_delta_turn,
+        classify_http_error_outcome, classify_turn_completion, map_retry_error, run_pre_delta_turn,
     },
+    stream_guard::StreamGuardConfig,
 };
 
 /// `OpenAI` Responses API provider (OMS v2 Slot 1).
@@ -56,6 +65,8 @@ pub struct OpenAiResponsesProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
+    stream_guard: StreamGuardConfig,
+    last_quota: Mutex<Option<ProviderQuotaSnapshot>>,
     cancel_signal: CancelSignal,
     retry_sleeper: Arc<dyn RetrySleeper>,
     /// The server refused to return encrypted reasoning, so later requests do not ask for it.
@@ -81,6 +92,8 @@ impl OpenAiResponsesProvider {
             image_resolver: None,
             image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            stream_guard: StreamGuardConfig::default(),
+            last_quota: Mutex::new(None),
             cancel_signal: CancelSignal::never(),
             retry_sleeper: Arc::new(TokioRetrySleeper),
             no_encrypted_reasoning: AtomicBool::new(false),
@@ -144,6 +157,58 @@ impl OpenAiResponsesProvider {
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
         self
+    }
+
+    /// Configure the streaming markup healer and thinking-loop detector guard.
+    pub const fn with_stream_guard(mut self, guard: StreamGuardConfig) -> Self {
+        self.stream_guard = guard;
+        self
+    }
+
+    /// Override [`StreamHealConfig`] on the active stream guard (`None` disables markup healing).
+    pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
+        self.stream_guard.stream_heal = config;
+        self
+    }
+
+    /// Override [`ThinkingLoopConfig`] on the active stream guard (`None` disables loop detection).
+    pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
+        self.stream_guard.thinking_loop = config;
+        self
+    }
+
+    /// Override the default [`ServiceTier`] applied to Responses turns.
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.config.service_tier = service_tier;
+        self
+    }
+
+    /// Override the default [`CacheRetention`] applied to Responses turns.
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.config.cache_retention = cache_retention;
+        self
+    }
+
+    /// Return the latest [`ProviderQuotaSnapshot`] captured from HTTP `x-ratelimit-*` response
+    /// headers, if any.
+    pub fn last_quota_snapshot(&self) -> Option<ProviderQuotaSnapshot> {
+        self.last_quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_response_quota_headers(&self, headers: &BTreeMap<String, String>, status: u16) {
+        if let Some(snapshot) = OpenAiQuotaFetcher::parse_rate_limit_headers(
+            headers,
+            self.clock.now_unix_ms(),
+            Some(status),
+        ) {
+            *self
+                .last_quota
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+        }
     }
 
     /// Override the initial [`ConnectionEpoch`] stamped on produced continuations.
@@ -237,6 +302,97 @@ impl OpenAiResponsesProvider {
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
         })
+    }
+
+    /// Build the brokered [`HttpBrokerRequest`] for an encoded `OpenAI` Responses remote
+    /// compaction (`/v1/responses/compact`) call.
+    ///
+    /// Strictly enforces [`RedirectPolicy::DenyAll`] and passes ONLY the opaque
+    /// [`OpenAiResponsesConfig::secret_handle`] to the host broker (`R19`, `B5`).
+    pub fn build_compaction_http_request(
+        &self,
+        encoded: &EncodedResponsesCompactionRequest,
+        plan: &ProviderRequestPlan,
+    ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.config.validate()?;
+        let body_bytes = encoded.body_bytes()?;
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        headers.insert("accept".to_owned(), "application/json".to_owned());
+        if let Some(ref routing_key) = plan.cache_routing_key {
+            headers.insert(
+                "x-oms-prompt-cache-key".to_owned(),
+                routing_key.as_str().to_owned(),
+            );
+        }
+        if let Some(ref operation_id) = encoded.operation_id {
+            let validated = validate_compaction_token("operation_id", operation_id)?;
+            headers.insert("x-client-request-id".to_owned(), validated);
+        }
+
+        let epochs = self.epoch_provider.current_epochs();
+
+        Ok(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: self.config.effective_compact_endpoint(),
+            headers,
+            body: body_bytes,
+            secret_handle: Some(self.config.secret_handle.clone()),
+            credential_header: Some("authorization".to_owned()),
+            credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: self.config.timeout_ms,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+    }
+
+    /// Execute an `OpenAI` Responses remote compaction (`/v1/responses/compact`) call over the
+    /// brokered [`HttpCredentialBroker`] with [`RedirectPolicy::DenyAll`] and bounded transient
+    /// HTTP retry, persisting the resulting [`ReplayMode::NativeCompaction`] attachment into
+    /// [`ReplayPayloadStore`].
+    pub async fn compact_remote(
+        &self,
+        plan: &ProviderRequestPlan,
+        compaction_options: &ResponsesCompactionOptions,
+    ) -> Result<ResponsesCompactionResult, OpenAiError> {
+        let connection_epoch = self.connection_epoch();
+        let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(connection_epoch)
+            .with_replay_store(self.replay_store.as_ref());
+        if let Some(ref resolver) = self.contribution_resolver {
+            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(ref resolver) = self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            encode_opts = encode_opts.with_image_detail(detail);
+        }
+
+        let encoded = encode_responses_compaction_request(
+            &self.config,
+            plan,
+            &encode_opts,
+            compaction_options,
+        )?;
+        let policy = self.config.retry_policy;
+
+        execute_pre_delta_with_retry(
+            &policy,
+            &self.cancel_signal,
+            self.clock.as_ref(),
+            |delay| self.retry_sleeper.sleep(delay),
+            |_attempt_num| self.send_compaction_attempt(&encoded, plan),
+        )
+        .await
+        .map_err(map_retry_error)
     }
 
     /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
@@ -402,6 +558,7 @@ impl OpenAiResponsesProvider {
         };
 
         let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
         if !(200..300).contains(&status) {
             let headers = stream_resp.headers.clone();
             let body = ResponseBody::new(stream_resp);
@@ -441,6 +598,7 @@ impl OpenAiResponsesProvider {
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
+            self.stream_guard,
         )
         .await;
         if gate.emitted_any_delta() {
@@ -449,6 +607,57 @@ impl OpenAiResponsesProvider {
         match parsed {
             Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
             Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
+        }
+    }
+
+    async fn send_compaction_attempt(
+        &self,
+        encoded: &EncodedResponsesCompactionRequest,
+        plan: &ProviderRequestPlan,
+    ) -> PreDeltaAttemptOutcome<ResponsesCompactionResult, OpenAiError> {
+        let http_req = match self.build_compaction_http_request(encoded, plan) {
+            Ok(req) => req,
+            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+        };
+        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
+            Ok(resp) => resp,
+            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+        };
+
+        let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
+        if !(200..300).contains(&status) {
+            let headers = stream_resp.headers.clone();
+            let body = ResponseBody::new(stream_resp);
+            let (provider_code, body_excerpt) =
+                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+            let error = OpenAiError::HttpStatus {
+                status,
+                provider_code,
+                body_excerpt,
+            };
+            return classify_http_error_outcome(
+                status,
+                &headers,
+                error,
+                self.clock.now_unix_ms(),
+                &self.config.retry_policy,
+            );
+        }
+
+        let body = ResponseBody::new(stream_resp);
+        let bytes = match body.read_to_end().await {
+            Ok(bytes) => bytes,
+            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+        };
+        match parse_responses_compaction_response(
+            &bytes,
+            plan.turn_id,
+            encoded,
+            Some(self.replay_store.as_ref()),
+        ) {
+            Ok(result) => PreDeltaAttemptOutcome::Completed(result),
+            Err(error) => PreDeltaAttemptOutcome::FatalError(error),
         }
     }
 }

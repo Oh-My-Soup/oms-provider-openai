@@ -11,12 +11,11 @@ use oms_provider_support::{
     NativeCall, NativeCallIdFault, check_native_call_ids, scrub_error_label, store_verified_payload,
 };
 use serde::de::IgnoredAny;
-use serde_json::{Value, json};
 
 use super::{
     OpenAiCallCorrelation, OpenAiReplayPayload, ParseContext,
     output_items::{OutputItemState, StreamAccumulator},
-    stream::send_event,
+    stream::{flush_active_text, send_event},
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -132,6 +131,11 @@ pub(super) async fn finalize_turn(
         return Ok(result);
     }
 
+    // Flush any trailing bytes held in StreamMarkupHealer and run final EOF thinking-loop scan
+    // strictly on normal (non-refused, non-aborted) completions.
+    flush_active_text(&mut acc, event_gate).await?;
+    acc.stream_guard.finish_reasoning()?;
+
     // ------------------------------------------------------------------------
     // RFC-0001 B4 / Scenario 2: Validate native `call_id` correlation across
     // the ENTIRE host-owned batch BEFORE emitting ANY `ToolCallProposed` or
@@ -152,6 +156,12 @@ pub(super) async fn finalize_turn(
     }
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
+    if !acc.healed_reasoning_buf.is_empty() {
+        assistant_content.push(ContentBlock::Reasoning {
+            text: acc.healed_reasoning_buf,
+            signature: None,
+        });
+    }
     let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
     let mut signed_items: Vec<String> = Vec::new();
     let mut has_host_tool_calls = false;
@@ -160,6 +170,7 @@ pub(super) async fn finalize_turn(
         match item_state {
             OutputItemState::Text { text } => {
                 if !text.is_empty() {
+                    acc.stream_guard.check_visible_text(&text)?;
                     assistant_content.push(ContentBlock::Text { text });
                 }
             }
@@ -210,17 +221,11 @@ pub(super) async fn finalize_turn(
                 };
 
                 let raw_args = fc.arguments();
-                let arguments_json: Value = if raw_args.is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(raw_args).map_err(|error| {
-                        OpenAiError::MalformedResponse(format!(
-                            "invalid JSON arguments for tool `{}` ({}): {error}",
-                            scrub_error_label(&fc.tool_name),
-                            fc.logical_call_id
-                        ))
-                    })?
-                };
+                let arguments_json = acc.stream_guard.parse_and_heal_tool_arguments(
+                    raw_args,
+                    &fc.tool_name,
+                    fc.logical_call_id,
+                )?;
 
                 if fc.tool_name.trim().is_empty() {
                     return Err(OpenAiError::MalformedResponse(format!(

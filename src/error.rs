@@ -3,8 +3,9 @@
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
-    ImageEncodeError, LogicalCallIdsExhausted, ResponseFrameError, UnresolvedContribution,
-    WireCallIdConflict, scrub_error_label,
+    HarmonyLeakDetection, ImageEncodeError, LogicalCallIdsExhausted, ResponseFrameError,
+    ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution, WireCallIdConflict,
+    scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -54,6 +55,21 @@ pub enum OpenAiError {
     #[error("malformed OpenAI Responses payload: {0}")]
     MalformedResponse(String),
 
+    /// Streaming reasoning output triggered [`oms_provider_support::ThinkingLoopDetector`].
+    #[error("degenerate thinking loop detected ({kind:?}): {detection}")]
+    ThinkingLoopDetected {
+        detection: ThinkingLoopDetection,
+        kind: Option<ThinkingLoopKind>,
+    },
+
+    /// Unhealed Harmony protocol control-token or tool-recipient leak was detected.
+    #[error(
+        "Harmony protocol leak detected on {:?} ({} signal(s))",
+        .0.surface,
+        .0.signals.len()
+    )]
+    HarmonyLeakDetected(HarmonyLeakDetection),
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -83,6 +99,25 @@ impl OpenAiError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Returns `true` if this error aborted a stream due to a degenerate thinking loop.
+    pub const fn is_thinking_loop_detected(&self) -> bool {
+        matches!(self, Self::ThinkingLoopDetected { .. })
+    }
+
+    /// Return the underlying [`ThinkingLoopDetection`] when this error is
+    /// [`Self::ThinkingLoopDetected`].
+    pub const fn thinking_loop_detection(&self) -> Option<ThinkingLoopDetection> {
+        match self {
+            Self::ThinkingLoopDetected { detection, .. } => Some(*detection),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this error rejected unhealed Harmony protocol leakage.
+    pub const fn is_harmony_leak_detected(&self) -> bool {
+        matches!(self, Self::HarmonyLeakDetected(_))
     }
 
     /// Whether the server no longer has the response that the request continues.

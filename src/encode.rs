@@ -38,10 +38,11 @@ use self::input_items::{AssistantSegment, InputItems, serialize_body};
 use crate::{
     config::{
         OpenAiResponsesConfig, PROVIDER_MODULE_ID, map_openai_cache_retention,
-        map_openai_service_tier,
+        map_openai_service_tier, normalize_openai_prompt_cache_key,
+        resolve_effective_cache_retention, resolve_effective_service_tier,
     },
     error::{MalformedCorrelationKind, OpenAiError},
-    replay::{ReplayPayloadStore, load_reasoning_items},
+    replay::{ReplayPayloadStore, load_native_compaction_prefix, load_reasoning_items},
 };
 
 pub(crate) mod input_items;
@@ -365,10 +366,24 @@ pub fn encode_responses_request_with_options(
         input.push_user_text(text);
     }
 
-    // Only the delta in Continuation Mode, and the full history in Fallback Mode.
+    // In Full-History Mode, replace any compatible NativeCompaction prefix verbatim before
+    // encoding the remaining uncompacted suffix. In Continuation Mode, send only the delta slice.
+    let effective_delta_start = if strategy == RequestReplayStrategy::Continuation {
+        delta_start
+    } else if let Some((consumed_prefix, compaction)) = options
+        .replay_store
+        .and_then(|store| load_native_compaction_prefix(plan, &compat_key, store))
+    {
+        input
+            .push_compaction_history(&compaction.replacement_history, &compaction.verbatim_items)?;
+        consumed_prefix
+    } else {
+        0usize
+    };
+
     let (known, new) = plan
         .messages
-        .split_at_checked(delta_start)
+        .split_at_checked(effective_delta_start)
         .unwrap_or((&[], &plan.messages));
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
@@ -418,26 +433,39 @@ pub fn encode_responses_request_with_options(
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
     }
-    if let Some(request_opts) = options.request_options {
-        if let Some(service_tier) = map_openai_service_tier(request_opts.service_tier) {
-            body.insert(
-                "service_tier".to_owned(),
-                Value::String(service_tier.to_owned()),
-            );
+    let effective_service_tier = resolve_effective_service_tier(
+        config.service_tier,
+        options
+            .request_options
+            .map(|request_opts| request_opts.service_tier),
+    );
+    if let Some(service_tier) = map_openai_service_tier(effective_service_tier) {
+        body.insert(
+            "service_tier".to_owned(),
+            Value::String(service_tier.to_owned()),
+        );
+    }
+    let effective_cache_retention = resolve_effective_cache_retention(
+        config.cache_retention,
+        options
+            .request_options
+            .map(|request_opts| request_opts.cache_retention),
+    );
+    if let Some(cache_retention) = map_openai_cache_retention(effective_cache_retention) {
+        body.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String(cache_retention.to_owned()),
+        );
+    }
+    if let Some(sampling) = options
+        .request_options
+        .and_then(|request_opts| request_opts.sampling.as_ref())
+    {
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
         }
-        if let Some(cache_retention) = map_openai_cache_retention(request_opts.cache_retention) {
-            body.insert(
-                "prompt_cache_retention".to_owned(),
-                Value::String(cache_retention.to_owned()),
-            );
-        }
-        if let Some(sampling) = &request_opts.sampling {
-            if let Some(temperature) = sampling.temperature() {
-                body.insert("temperature".to_owned(), json!(temperature));
-            }
-            if let Some(top_p) = sampling.top_p() {
-                body.insert("top_p".to_owned(), json!(top_p));
-            }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
         }
     }
     if let Some(effort) = config
@@ -451,10 +479,14 @@ pub fn encode_responses_request_with_options(
             body.insert("include".to_owned(), json!([INCLUDE_ENCRYPTED_REASONING]));
         }
     }
-    if let Some(ref routing_key) = plan.cache_routing_key {
+    if let Some(prompt_cache_key) = plan
+        .cache_routing_key
+        .as_ref()
+        .and_then(|routing_key| normalize_openai_prompt_cache_key(routing_key.as_str()))
+    {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(routing_key.as_str().to_owned()),
+            Value::String(prompt_cache_key),
         );
     }
     if !plan.tools.is_empty() {
@@ -471,6 +503,87 @@ pub fn encode_responses_request_with_options(
         compatibility_key: compat_key,
         delivered_injection_ids: contributions.delivered_injection_ids,
     })
+}
+
+/// Shared full-history input and instructions builder used by `/v1/responses/compact` so remote
+/// compaction preserves prefix alignment, encrypted reasoning items, and prior native compaction
+/// checkpoints identically to full-history Responses turns.
+pub(crate) fn build_responses_compaction_input_and_instructions(
+    config: &OpenAiResponsesConfig,
+    plan: &ProviderRequestPlan,
+    compat_key: &ReplayCompatibilityKey,
+    options: &EncodeOptions<'_>,
+) -> Result<(Option<String>, InputItems), OpenAiError> {
+    let call_id_by_logical = full_history_call_ids(&plan.messages)?;
+
+    let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
+    for msg in &plan.messages {
+        for receipt in &msg.injection_receipts {
+            embedded_injection_ids.insert(receipt.injection_id.as_str());
+        }
+    }
+
+    let contributions = resolve_request_contributions(
+        plan,
+        &embedded_injection_ids,
+        options.contribution_resolver,
+        None,
+    )?;
+
+    let instructions = join_instructions(
+        config.instructions_override.as_deref(),
+        &contributions.system,
+    );
+
+    let reasoning_items = match options.replay_store {
+        Some(store) => load_reasoning_items(plan, compat_key, store),
+        None => HashMap::new(),
+    };
+
+    let mut input = InputItems::default();
+    for text in &contributions.prefix {
+        input.push_user_text(text);
+    }
+
+    let consumed_prefix = if let Some((consumed, compaction)) = options
+        .replay_store
+        .and_then(|store| load_native_compaction_prefix(plan, compat_key, store))
+    {
+        input
+            .push_compaction_history(&compaction.replacement_history, &compaction.verbatim_items)?;
+        consumed
+    } else {
+        0usize
+    };
+
+    let (known, new) = plan
+        .messages
+        .split_at_checked(consumed_prefix)
+        .unwrap_or((&[], &plan.messages));
+    let (earlier, current) = new
+        .split_at_checked(turn_local_position(new))
+        .unwrap_or((new, &[]));
+    encode_message_slice(
+        earlier,
+        &call_id_by_logical,
+        last_call_order(known),
+        &reasoning_items,
+        options,
+        &mut input,
+    )?;
+    for text in &contributions.turn_local {
+        input.push_user_text(text);
+    }
+    encode_message_slice(
+        current,
+        &call_id_by_logical,
+        last_call_order(earlier),
+        &reasoning_items,
+        options,
+        &mut input,
+    )?;
+
+    Ok((instructions, input))
 }
 
 fn evaluate_continuation(

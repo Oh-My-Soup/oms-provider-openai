@@ -16,14 +16,17 @@ use serde_json::{Map, Value, json};
 
 use super::config::{CodexResponsesConfig, validate_codex_model, validate_codex_routing_hint};
 use crate::{
-    config::{map_openai_cache_retention, map_openai_service_tier},
+    config::{
+        map_openai_cache_retention, map_openai_service_tier, normalize_openai_prompt_cache_key,
+        resolve_effective_cache_retention, resolve_effective_service_tier,
+    },
     encode::{
         EncodeOptions, encode_message_slice, encode_tool_descriptor,
         input_items::{InputItems, serialize_body},
         last_call_order,
     },
     error::OpenAiError,
-    replay::load_reasoning_items,
+    replay::{load_native_compaction_prefix, load_reasoning_items},
 };
 
 /// Always included on Codex Responses turns so stateless (`store: false`) encrypted reasoning
@@ -205,9 +208,13 @@ pub fn encode_codex_responses_request_with_options(
     }
 
     let model = validated_effective_codex_model(config, plan)?;
-    let service_tier = options
-        .request_options
-        .and_then(|request_opts| map_openai_service_tier(request_opts.service_tier));
+    let effective_service_tier = resolve_effective_service_tier(
+        config.service_tier,
+        options
+            .request_options
+            .map(|request_opts| request_opts.service_tier),
+    );
+    let service_tier = map_openai_service_tier(effective_service_tier);
     validate_codex_routing_hint(&model, service_tier)?;
     let compat_key = config.compatibility_key_for(&model);
     let covered_entries: Vec<u64> = plan
@@ -230,19 +237,26 @@ pub fn encode_codex_responses_request_with_options(
     if let Some(tier) = service_tier {
         body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
     }
-    if let Some(cache_retention) = options
-        .request_options
-        .and_then(|request_opts| map_openai_cache_retention(request_opts.cache_retention))
-    {
+    let effective_cache_retention = resolve_effective_cache_retention(
+        config.cache_retention,
+        options
+            .request_options
+            .map(|request_opts| request_opts.cache_retention),
+    );
+    if let Some(cache_retention) = map_openai_cache_retention(effective_cache_retention) {
         body.insert(
             "prompt_cache_retention".to_owned(),
             Value::String(cache_retention.to_owned()),
         );
     }
-    if let Some(ref routing_key) = plan.cache_routing_key {
+    if let Some(prompt_cache_key) = plan
+        .cache_routing_key
+        .as_ref()
+        .and_then(|routing_key| normalize_openai_prompt_cache_key(routing_key.as_str()))
+    {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(routing_key.as_str().to_owned()),
+            Value::String(prompt_cache_key),
         );
     }
 
@@ -373,13 +387,44 @@ pub(super) fn build_codex_input_and_instructions(
         input.push_user_text(text);
     }
 
-    let (earlier, current) = non_system_messages
-        .split_at_checked(turn_local_position(&non_system_messages))
-        .unwrap_or((&non_system_messages, &[]));
+    let consumed_prefix = if let Some((consumed, compaction)) = options
+        .replay_store
+        .and_then(|store| load_native_compaction_prefix(plan, compat_key, store))
+    {
+        input
+            .push_compaction_history(&compaction.replacement_history, &compaction.verbatim_items)?;
+        consumed
+    } else {
+        0usize
+    };
+
+    // Map consumed entry count from `plan.messages` onto `non_system_messages` by skipping
+    // messages whose entry_id belonged to the compacted prefix.
+    let compacted_entry_ids: HashSet<u64> = plan
+        .messages
+        .get(..consumed_prefix)
+        .unwrap_or_default()
+        .iter()
+        .map(|message| message.entry_id)
+        .collect();
+    let remaining_non_system: Vec<CanonicalMessage> = if compacted_entry_ids.is_empty() {
+        non_system_messages
+    } else {
+        non_system_messages
+            .into_iter()
+            .filter(|message| !compacted_entry_ids.contains(&message.entry_id))
+            .collect()
+    };
+
+    let (earlier, current) = remaining_non_system
+        .split_at_checked(turn_local_position(&remaining_non_system))
+        .unwrap_or((&remaining_non_system, &[]));
+    let prior_call_order =
+        last_call_order(plan.messages.get(..consumed_prefix).unwrap_or_default());
     encode_message_slice(
         earlier,
         &call_id_by_logical,
-        Vec::new(),
+        prior_call_order,
         &reasoning_items,
         options,
         &mut input,

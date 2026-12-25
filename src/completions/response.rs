@@ -21,6 +21,7 @@ use crate::{
     parse::{ParseContext, index_after, wire_index},
     replay::ReplayPayloadStore,
     retry::EventGate,
+    stream_guard::{StreamGuard, StreamGuardConfig},
 };
 
 /// Error values of Chat Completions responses.
@@ -53,11 +54,21 @@ struct ChatStreamAccumulator {
     reasoning_buf: String,
     text_buf: String,
     think_splitter: ThinkTagStreamSplitter,
+    stream_guard: StreamGuard,
     tool_calls: BTreeMap<usize, PendingChatToolCall>,
     refusal_buf: String,
     had_refusal: bool,
     seen_any_frame: bool,
     reply_end: ReplyEnd,
+}
+
+impl ChatStreamAccumulator {
+    fn with_guard(guard_config: StreamGuardConfig) -> Self {
+        Self {
+            stream_guard: StreamGuard::new(guard_config),
+            ..Self::default()
+        }
+    }
 }
 
 /// Read a successful response, as a stream when it is one, and store its replay payload in
@@ -69,16 +80,24 @@ pub(super) async fn parse_chat_response(
     event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: &dyn ReplayPayloadStore,
+    guard_config: StreamGuardConfig,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     if !body.is_sse().await? {
         let json_bytes = body.read_to_end().await?;
-        let acc =
-            read_chat_response_body(&json_bytes, ctx, id_alloc, event_gate, thinking_cb).await?;
+        let acc = read_chat_response_body(
+            &json_bytes,
+            ctx,
+            id_alloc,
+            event_gate,
+            thinking_cb,
+            guard_config,
+        )
+        .await?;
         return finalize_chat_turn(acc, ctx, event_gate, thinking_cb, Some(replay_store)).await;
     }
 
     let mut frames = body.into_frames();
-    let mut acc = ChatStreamAccumulator::default();
+    let mut acc = ChatStreamAccumulator::with_guard(guard_config);
     let mut is_done = false;
     while let Some(frame) = frames.next_frame().await? {
         if process_chat_sse_frame(
@@ -115,7 +134,15 @@ pub async fn parse_chat_completions_stream(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
-    parse_chat_completions_stream_with_callback(sse_bytes, ctx, id_alloc, event_tx, None).await
+    parse_chat_completions_stream_with_guard(
+        sse_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        None,
+        StreamGuardConfig::default(),
+    )
+    .await
 }
 
 /// Parse an `OpenAI` Chat Completions SSE stream with an optional live [`ThinkingCallback`].
@@ -126,10 +153,31 @@ pub async fn parse_chat_completions_stream_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    parse_chat_completions_stream_with_guard(
+        sse_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        thinking_cb,
+        StreamGuardConfig::default(),
+    )
+    .await
+}
+
+/// Parse an `OpenAI` Chat Completions SSE stream with an optional live [`ThinkingCallback`] and
+/// explicit [`StreamGuardConfig`].
+pub async fn parse_chat_completions_stream_with_guard(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+    guard_config: StreamGuardConfig,
+) -> Result<ProviderTurnResult, OpenAiError> {
     let mut event_gate = EventGate::passthrough(event_tx);
     let sse_error =
         |error: SseBodyError| OpenAiError::MalformedResponse(error.describe("Chat Completions"));
-    let mut acc = ChatStreamAccumulator::default();
+    let mut acc = ChatStreamAccumulator::with_guard(guard_config);
     let mut is_done = false;
     for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
         let frame = frame.map_err(sse_error)?;
@@ -247,7 +295,15 @@ pub async fn parse_chat_completions_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
-    parse_chat_completions_body_with_callback(json_bytes, ctx, id_alloc, event_tx, None).await
+    parse_chat_completions_body_with_guard(
+        json_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        None,
+        StreamGuardConfig::default(),
+    )
+    .await
 }
 
 /// Parse a non-streaming `OpenAI` Chat Completions JSON response with an optional [`ThinkingCallback`].
@@ -258,9 +314,37 @@ pub async fn parse_chat_completions_body_with_callback(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    parse_chat_completions_body_with_guard(
+        json_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        thinking_cb,
+        StreamGuardConfig::default(),
+    )
+    .await
+}
+
+/// Parse a non-streaming `OpenAI` Chat Completions JSON response with an optional
+/// [`ThinkingCallback`] and explicit [`StreamGuardConfig`].
+pub async fn parse_chat_completions_body_with_guard(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    thinking_cb: Option<&ThinkingCallback>,
+    guard_config: StreamGuardConfig,
+) -> Result<ProviderTurnResult, OpenAiError> {
     let mut event_gate = EventGate::passthrough(event_tx);
-    let acc =
-        read_chat_response_body(json_bytes, ctx, id_alloc, &mut event_gate, thinking_cb).await?;
+    let acc = read_chat_response_body(
+        json_bytes,
+        ctx,
+        id_alloc,
+        &mut event_gate,
+        thinking_cb,
+        guard_config,
+    )
+    .await?;
     finalize_chat_turn(acc, ctx, &mut event_gate, thinking_cb, None).await
 }
 
@@ -270,6 +354,7 @@ async fn read_chat_response_body(
     id_alloc: &LogicalCallIdAllocator,
     event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
+    guard_config: StreamGuardConfig,
 ) -> Result<ChatStreamAccumulator, OpenAiError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(OpenAiError::MalformedResponse(format!(
@@ -300,6 +385,7 @@ async fn read_chat_response_body(
 
     let mut acc = ChatStreamAccumulator {
         seen_any_frame: true,
+        stream_guard: StreamGuard::new(guard_config),
         ..ChatStreamAccumulator::default()
     };
 
@@ -365,7 +451,8 @@ async fn ingest_chat_delta_or_message(
         emit_thinking_delta(acc, r_delta, event_gate, thinking_cb).await?;
     }
 
-    // 2. `content` string or structured content parts routed through `ThinkTagStreamSplitter`.
+    // 2. `content` string or structured content parts routed through `ThinkTagStreamSplitter`
+    // and then `StreamMarkupHealer` (catching Harmony/DSML leaks and mid-stream thinking blocks).
     if let Some(content_str) = obj.get("content").and_then(Value::as_str) {
         if !content_str.is_empty() {
             let split = acc.think_splitter.push(content_str);
@@ -373,14 +460,7 @@ async fn ingest_chat_delta_or_message(
                 emit_thinking_delta(acc, &split.thinking_delta, event_gate, thinking_cb).await?;
             }
             if !split.text_delta.is_empty() {
-                acc.text_buf.push_str(&split.text_delta);
-                send_chat_event(
-                    event_gate,
-                    ProviderEvent::TextDelta {
-                        delta: split.text_delta,
-                    },
-                )
-                .await?;
+                emit_healed_chat_text(acc, &split.text_delta, event_gate, thinking_cb).await?;
             }
         }
     } else if let Some(parts) = obj.get("content").and_then(Value::as_array) {
@@ -422,12 +502,11 @@ async fn ingest_chat_delta_or_message(
                                 .await?;
                             }
                             if !split.text_delta.is_empty() {
-                                acc.text_buf.push_str(&split.text_delta);
-                                send_chat_event(
+                                emit_healed_chat_text(
+                                    acc,
+                                    &split.text_delta,
                                     event_gate,
-                                    ProviderEvent::TextDelta {
-                                        delta: split.text_delta,
-                                    },
+                                    thinking_cb,
                                 )
                                 .await?;
                             }
@@ -571,6 +650,45 @@ fn index_of_single_call(
 }
 
 async fn emit_thinking_delta(
+    acc: &mut ChatStreamAccumulator,
+    delta: &str,
+    event_gate: &mut EventGate<'_>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<(), OpenAiError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    acc.stream_guard.push_reasoning(delta)?;
+    record_checked_thinking_delta(acc, delta, event_gate, thinking_cb).await
+}
+
+async fn emit_healed_chat_text(
+    acc: &mut ChatStreamAccumulator,
+    delta: &str,
+    event_gate: &mut EventGate<'_>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<(), OpenAiError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    let healed = acc.stream_guard.push_text(delta)?;
+    if !healed.thinking_delta.is_empty() {
+        record_checked_thinking_delta(acc, &healed.thinking_delta, event_gate, thinking_cb).await?;
+    }
+    if !healed.text_delta.is_empty() {
+        acc.text_buf.push_str(&healed.text_delta);
+        send_chat_event(
+            event_gate,
+            ProviderEvent::TextDelta {
+                delta: healed.text_delta,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn record_checked_thinking_delta(
     acc: &mut ChatStreamAccumulator,
     delta: &str,
     event_gate: &mut EventGate<'_>,

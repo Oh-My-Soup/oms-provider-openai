@@ -29,11 +29,29 @@ impl InputItems {
         }));
     }
 
-    fn push_verbatim(&mut self, item_json: &str) -> Result<(), OpenAiError> {
+    pub(crate) fn push_verbatim(&mut self, item_json: &str) -> Result<(), OpenAiError> {
         let item = serde_json::from_str(item_json)
             .map_err(|error| OpenAiError::Json(error.to_string()))?;
         self.verbatim.insert(self.items.len(), item_json.to_owned());
         self.items.push(item);
+        Ok(())
+    }
+
+    /// Append verified replacement history items from a [`oms_contracts::ReplayMode::NativeCompaction`]
+    /// attachment, preserving exact verbatim JSON text whenever captured for encrypted or opaque
+    /// compaction items.
+    pub(crate) fn push_compaction_history(
+        &mut self,
+        history: &[Value],
+        verbatim_items: &BTreeMap<usize, String>,
+    ) -> Result<(), OpenAiError> {
+        for (idx, item) in history.iter().enumerate() {
+            if let Some(raw_json) = verbatim_items.get(&idx) {
+                self.push_verbatim(raw_json)?;
+            } else {
+                self.items.push(item.clone());
+            }
+        }
         Ok(())
     }
 }

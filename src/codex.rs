@@ -29,7 +29,7 @@ use std::fmt;
 use async_trait::async_trait;
 
 #[cfg(feature = "oms-auth")]
-pub use self::auth::codex_broker_registration_spec;
+pub use self::auth::{codex_broker_registration_spec, codex_quota_broker_registration_spec};
 pub use self::{
     compaction::{
         CodexCompactionItem, CodexCompactionOptions, CodexCompactionReplayPayload,

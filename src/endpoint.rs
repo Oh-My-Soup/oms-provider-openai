@@ -6,12 +6,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::DEFAULT_CODEX_RESPONSES_ENDPOINT;
 
+/// Default `OpenAI` Responses remote compaction endpoint URL.
+pub const DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT: &str =
+    "https://api.openai.com/v1/responses/compact";
+
 /// Default base URL for the official `OpenAI` Codex (`ChatGPT` `OAuth`) backend.
 pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
 /// Default `OpenAI` Codex remote compaction endpoint URL.
 pub const DEFAULT_CODEX_COMPACT_ENDPOINT: &str =
     "https://chatgpt.com/backend-api/codex/responses/compact";
+
+/// Default `OpenAI` Codex (`ChatGPT` `OAuth`) usage/quota endpoint URL.
+pub const DEFAULT_CODEX_USAGE_ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Default `OpenAI` Codex saved rate-limit reset credits listing endpoint URL.
+pub const DEFAULT_CODEX_RESET_CREDITS_ENDPOINT: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+
+/// Default `OpenAI` Codex saved rate-limit reset credit consumption endpoint URL.
+pub const DEFAULT_CODEX_RESET_CREDITS_CONSUME_ENDPOINT: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 
 /// Discriminator selecting between `OpenAI` `/v1/responses`, `/v1/chat/completions`,
 /// and `OpenAI` Codex `/codex/responses`.
@@ -64,6 +79,132 @@ pub fn resolve_responses_endpoint(base_url: &str) -> String {
     } else {
         format!("{trimmed}/v1/responses")
     }
+}
+
+/// Resolve a base URL or Responses endpoint into the canonical `/v1/responses/compact` URL:
+/// - Empty/whitespace returns an empty string (failing closed on config validation).
+/// - Preserves any `?query` suffix (for example `api-version`).
+/// - If the path ends with `/responses/compact`, use as-is.
+/// - If the path ends with `/responses`, append `/compact`.
+/// - If the path ends with `/v1`, append `/responses/compact`.
+/// - Otherwise append `/v1/responses/compact`.
+pub fn resolve_responses_compact_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (path_part, query_part) = match trimmed.split_once('?') {
+        Some((path, query)) => (path.trim_end_matches('/'), Some(query)),
+        None => (trimmed.trim_end_matches('/'), None),
+    };
+    if path_part.is_empty() {
+        return String::new();
+    }
+    let resolved_path = if path_part.ends_with("/responses/compact") {
+        path_part.to_owned()
+    } else if path_part.ends_with("/responses") {
+        format!("{path_part}/compact")
+    } else if path_part.ends_with("/v1") {
+        format!("{path_part}/responses/compact")
+    } else {
+        format!("{path_part}/v1/responses/compact")
+    };
+    match query_part {
+        Some(query) => format!("{resolved_path}?{query}"),
+        None => resolved_path,
+    }
+}
+
+/// Normalize a `ChatGPT` account-API base URL (`wham/usage`, `wham/rate-limit-reset-credits`)
+/// to the canonical `${origin}/backend-api` origin when pointing at `chatgpt.com` or
+/// `chat.openai.com`, falling back to [`DEFAULT_CODEX_BASE_URL`] for empty values or non-canonical
+/// proxy hosts so account quota probes never leak credentials to third-party streaming proxies.
+pub fn normalize_canonical_codex_usage_base_url(base_url: Option<&str>) -> String {
+    let Some(raw) = base_url else {
+        return DEFAULT_CODEX_BASE_URL.to_owned();
+    };
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return DEFAULT_CODEX_BASE_URL.to_owned();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|byte| byte <= 0x20 || byte == 0x7F)
+        || trimmed.contains('\\')
+    {
+        return DEFAULT_CODEX_BASE_URL.to_owned();
+    }
+    let Some(without_scheme) = trimmed.strip_prefix("https://") else {
+        return DEFAULT_CODEX_BASE_URL.to_owned();
+    };
+    let authority = match without_scheme.find(['/', '?', '#']) {
+        Some(idx) => without_scheme.get(..idx).unwrap_or_default(),
+        None => without_scheme,
+    };
+    if authority.contains('@') {
+        return DEFAULT_CODEX_BASE_URL.to_owned();
+    }
+    if authority.eq_ignore_ascii_case("chatgpt.com")
+        || authority.eq_ignore_ascii_case("chatgpt.com:443")
+    {
+        return "https://chatgpt.com/backend-api".to_owned();
+    }
+    if authority.eq_ignore_ascii_case("chat.openai.com")
+        || authority.eq_ignore_ascii_case("chat.openai.com:443")
+    {
+        return "https://chat.openai.com/backend-api".to_owned();
+    }
+    DEFAULT_CODEX_BASE_URL.to_owned()
+}
+
+fn strip_codex_streaming_suffix(base: &str) -> &str {
+    let trimmed = base.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/codex/responses/compact")
+        .or_else(|| trimmed.strip_suffix("/codex/responses"))
+        .or_else(|| trimmed.strip_suffix("/codex"))
+        .unwrap_or(trimmed)
+}
+
+/// Resolve a Codex account-API base URL into the `/wham/usage` endpoint URL.
+///
+/// Empty inputs default to [`DEFAULT_CODEX_USAGE_ENDPOINT`]. Trailing streaming paths such as
+/// `/codex/responses` are stripped cleanly before appending `/wham/usage`.
+pub fn resolve_codex_usage_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_CODEX_USAGE_ENDPOINT.to_owned();
+    }
+    if trimmed.ends_with("/wham/usage") {
+        return trimmed.to_owned();
+    }
+    let root = strip_codex_streaming_suffix(trimmed);
+    format!("{root}/wham/usage")
+}
+
+/// Resolve a Codex account-API base URL into the `/wham/rate-limit-reset-credits` listing URL.
+pub fn resolve_codex_reset_credits_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_CODEX_RESET_CREDITS_ENDPOINT.to_owned();
+    }
+    if trimmed.ends_with("/wham/rate-limit-reset-credits") {
+        return trimmed.to_owned();
+    }
+    let root = strip_codex_streaming_suffix(trimmed);
+    format!("{root}/wham/rate-limit-reset-credits")
+}
+
+/// Resolve a Codex account-API base URL into the `/wham/rate-limit-reset-credits/consume` URL.
+pub fn resolve_codex_reset_credits_consume_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_CODEX_RESET_CREDITS_CONSUME_ENDPOINT.to_owned();
+    }
+    if trimmed.ends_with("/wham/rate-limit-reset-credits/consume") {
+        return trimmed.to_owned();
+    }
+    let root = strip_codex_streaming_suffix(trimmed);
+    format!("{root}/wham/rate-limit-reset-credits/consume")
 }
 
 /// Resolve a base URL or full endpoint into the canonical `OpenAI` Codex `/codex/responses` URL:

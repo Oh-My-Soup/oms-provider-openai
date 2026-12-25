@@ -9,13 +9,14 @@ use serde_json::Value;
 
 use super::{
     ERROR_FORMAT, ParseContext, index_after,
-    stream::{ensure_acknowledged, send_event},
+    stream::{ensure_acknowledged, flush_active_text, send_event},
 };
 use crate::{
     config::LogicalCallIdAllocator,
     error::{MalformedCorrelationKind, OpenAiError},
     replay::{encrypted_content, response_output_items},
     retry::EventGate,
+    stream_guard::{StreamGuard, StreamGuardConfig},
 };
 
 #[derive(Debug, Clone)]
@@ -110,12 +111,30 @@ pub(super) struct StreamAccumulator {
     pub(super) lacks_final_response: bool,
     /// The server did not store the response, so no request can continue it.
     pub(super) is_unstored: bool,
+    /// Streaming markup healer and thinking-loop detector guard.
+    pub(super) stream_guard: StreamGuard,
+    /// Active text output item currently owning the streaming healer holdback buffer.
+    pub(super) active_text_index: Option<usize>,
+    /// Output item indices whose text has already been processed through [`StreamGuard`].
+    pub(super) streamed_text_indices: HashSet<usize>,
+    /// Output item indices whose reasoning has already been checked by [`ThinkingLoopDetector`].
+    pub(super) streamed_reasoning_indices: HashSet<usize>,
+    /// Reasoning text healed out of leaked markup inside visible text deltas.
+    pub(super) healed_reasoning_buf: String,
 }
 
 impl StreamAccumulator {
-    pub(super) fn for_response_body() -> Self {
+    pub(super) fn with_guard(guard_config: StreamGuardConfig) -> Self {
+        Self {
+            stream_guard: StreamGuard::new(guard_config),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn for_response_body(guard_config: StreamGuardConfig) -> Self {
         Self {
             seen_any_event: true,
+            stream_guard: StreamGuard::new(guard_config),
             ..Self::default()
         }
     }
@@ -438,7 +457,12 @@ pub(super) async fn ingest_response_object(
             };
 
             let existed_before = acc.items.contains_key(&target_idx);
-            if let Some(stored_idx) = ingest_output_item(acc, target_idx, item, id_alloc, true)? {
+            if item_type == "message" && acc.active_text_index == Some(target_idx) {
+                flush_active_text(acc, event_gate).await?;
+            }
+            if let Some(stored_idx) =
+                ingest_output_item(acc, target_idx, item, id_alloc, true, event_gate).await?
+            {
                 claimed_indices.insert(stored_idx);
                 if let Some(item_json) = item_texts.get(idx) {
                     acc.keep_signed_item(stored_idx, item_json);
@@ -464,12 +488,13 @@ pub(super) async fn ingest_response_object(
     Ok(())
 }
 
-pub(super) fn ingest_output_item(
+pub(super) async fn ingest_output_item(
     acc: &mut StreamAccumulator,
     output_index: usize,
     item: &Value,
     id_alloc: &LogicalCallIdAllocator,
     is_final: bool,
+    event_gate: &mut EventGate<'_>,
 ) -> Result<Option<usize>, OpenAiError> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     if !is_supported_output_item_type(item_type) {
@@ -591,18 +616,41 @@ pub(super) fn ingest_output_item(
                     }
                 }
             }
-            match acc.items.entry(target_index) {
-                std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text } = occ.get_mut() {
-                        if text.is_empty() && !extracted_text.is_empty() {
-                            *text = extracted_text;
+            if acc.streamed_text_indices.contains(&target_index) {
+                acc.items
+                    .entry(target_index)
+                    .or_insert_with(|| OutputItemState::Text {
+                        text: String::new(),
+                    });
+            } else {
+                let healed_text = if extracted_text.is_empty() {
+                    String::new()
+                } else {
+                    acc.streamed_text_indices.insert(target_index);
+                    let healed = acc.stream_guard.heal_one_shot_text(&extracted_text)?;
+                    if !healed.thinking_delta.is_empty() {
+                        acc.healed_reasoning_buf.push_str(&healed.thinking_delta);
+                        send_event(
+                            event_gate,
+                            ProviderEvent::ReasoningDelta {
+                                delta: healed.thinking_delta,
+                            },
+                        )
+                        .await?;
+                    }
+                    healed.text_delta
+                };
+                match acc.items.entry(target_index) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        if let OutputItemState::Text { text } = occ.get_mut() {
+                            if text.is_empty() && !healed_text.is_empty() {
+                                *text = healed_text;
+                            }
                         }
                     }
-                }
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    vac.insert(OutputItemState::Text {
-                        text: extracted_text,
-                    });
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(OutputItemState::Text { text: healed_text });
+                    }
                 }
             }
         }
@@ -618,6 +666,11 @@ pub(super) fn ingest_output_item(
                         reasoning_text.push_str(text);
                     }
                 }
+            }
+            if !reasoning_text.is_empty() && !acc.streamed_reasoning_indices.contains(&target_index)
+            {
+                acc.stream_guard.push_reasoning(&reasoning_text)?;
+                acc.streamed_reasoning_indices.insert(target_index);
             }
             let signature = item
                 .get("encrypted_content")

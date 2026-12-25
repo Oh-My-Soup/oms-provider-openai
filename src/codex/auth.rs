@@ -10,7 +10,11 @@ use oms_contracts::RedirectPolicy;
 use super::config::{ChatGptAccountId, CodexResponsesConfig};
 use crate::{
     config::PROVIDER_MODULE_ID,
-    endpoint::{resolve_codex_compact_endpoint, resolve_codex_responses_endpoint},
+    endpoint::{
+        resolve_codex_compact_endpoint, resolve_codex_reset_credits_consume_endpoint,
+        resolve_codex_reset_credits_endpoint, resolve_codex_responses_endpoint,
+        resolve_codex_usage_endpoint,
+    },
     error::OpenAiError,
 };
 
@@ -35,6 +39,35 @@ pub fn codex_broker_registration_spec(
         BrokerRegistrationSpec::bearer(PROVIDER_MODULE_ID, vec![origin])
             .with_allowed_path_prefixes(prefixes)
             .with_allowed_methods(vec!["POST".to_owned()])
+            .with_max_redirect_policy(RedirectPolicy::DenyAll),
+    )
+}
+
+/// Construct a fail-closed [`BrokerRegistrationSpec`] scoping an `openai-codex` `OAuth` credential
+/// strictly to the resolved Codex `wham/usage` and `wham/rate-limit-reset-credits` endpoints
+/// (`GET`/`POST`, `RedirectPolicy::DenyAll`, `Authorization: Bearer ` injection).
+pub fn codex_quota_broker_registration_spec(
+    base_url: &str,
+) -> Result<BrokerRegistrationSpec, OpenAiError> {
+    let usage_url = resolve_codex_usage_endpoint(base_url);
+    let credits_url = resolve_codex_reset_credits_endpoint(base_url);
+    let consume_url = resolve_codex_reset_credits_consume_endpoint(base_url);
+
+    let (origin, usage_path) = split_origin_and_path(&usage_url)?;
+    let (_credits_origin, credits_path) = split_origin_and_path(&credits_url)?;
+    let (_consume_origin, consume_path) = split_origin_and_path(&consume_url)?;
+
+    let mut prefixes = vec![usage_path];
+    for candidate in [credits_path, consume_path] {
+        if !prefixes.contains(&candidate) {
+            prefixes.push(candidate);
+        }
+    }
+
+    Ok(
+        BrokerRegistrationSpec::bearer(PROVIDER_MODULE_ID, vec![origin])
+            .with_allowed_path_prefixes(prefixes)
+            .with_allowed_methods(vec!["GET".to_owned(), "POST".to_owned()])
             .with_max_redirect_policy(RedirectPolicy::DenyAll),
     )
 }

@@ -1,0 +1,1966 @@
+//! Comprehensive tests for `OpenAI` Responses remote compaction (`/v1/responses/compact`),
+//! `ServiceTier` & `CacheRetention` wire mapping across Responses and Codex, streaming markup
+//! healing (`StreamMarkupHealer`) & degenerate thinking-loop detection (`ThinkingLoopDetector`),
+//! and `OpenAiQuotaFetcher` / `ProviderQuotaSnapshot` (`x-ratelimit-*` headers and Codex
+//! `ChatGPT` `OAuth` usage/reset endpoints).
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    AttemptId, AuthorizationDomain, BranchId, CacheRetention, CanonicalMessage, ContentBlock,
+    ContentDigest, CredentialScope, HttpBrokerRequest, HttpBrokerResponse, MessageRole,
+    ModelRequestOptions, PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SecretHandleId,
+    ServiceTier, SessionId, TurnId,
+};
+use oms_provider_openai::{
+    AnyOpenAiProvider, ChatGptAccountId, CodexResponsesConfig, CodexResponsesProvider,
+    DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, HarmonySurface,
+    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_OPENAI_PROMPT_CACHE_KEY_LEN,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiQuotaFetcher,
+    OpenAiQuotaFetcherConfig, OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID,
+    ParseContext, QuotaSource, QuotaStatus, QuotaUnit, ReplayPayloadStore, ResponsesCompactionItem,
+    ResponsesCompactionOptions, ResponsesCompactionReplayPayload, RetryPolicy, RetrySleeper,
+    StreamGuardConfig, ThinkingLoopConfig, ThinkingLoopKind, codex_headers,
+    encode_codex_responses_request_with_options, encode_responses_compaction_request,
+    encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
+    normalize_canonical_codex_usage_base_url, normalize_openai_prompt_cache_key,
+    parse_chat_completions_stream, parse_codex_reset_credits_json, parse_codex_usage_json,
+    parse_openai_cache_retention, parse_openai_duration_ms, parse_openai_service_tier,
+    parse_rate_limit_headers, parse_responses_body, parse_responses_compaction_response,
+    parse_responses_stream, parse_responses_stream_with_guard, pick_soonest_expiring_credit,
+    resolve_codex_reset_credits_consume_endpoint, resolve_codex_reset_credits_endpoint,
+    resolve_codex_usage_endpoint, resolve_responses_compact_endpoint,
+};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
+use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+};
+
+// ============================================================================
+// Local TCP Loopback HTTP/1.1 Mock Server Fixture
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CapturedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct MockHttpReply {
+    status_line: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
+    body: Vec<u8>,
+}
+
+struct LocalMockServer {
+    base_url: String,
+    captured: Arc<Mutex<Vec<CapturedHttpRequest>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl LocalMockServer {
+    async fn start(replies: Vec<MockHttpReply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let next_reply = queue.lock().unwrap().pop_front();
+                let Some(reply) = next_reply else {
+                    break;
+                };
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let captured_req = read_http_request(&mut socket).await;
+                captured_clone.lock().unwrap().push(captured_req);
+
+                let mut head = format!("HTTP/1.1 {}\r\n", reply.status_line);
+                for (name, value) in &reply.headers {
+                    head.push_str(name);
+                    head.push_str(": ");
+                    head.push_str(value);
+                    head.push_str("\r\n");
+                }
+                write!(
+                    head,
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.body.len()
+                )
+                .unwrap();
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&reply.body).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+
+        Self {
+            base_url,
+            captured,
+            handle,
+        }
+    }
+
+    fn captured(&self) -> Vec<CapturedHttpRequest> {
+        self.captured.lock().unwrap().clone()
+    }
+
+    async fn finish(self) {
+        self.handle.await.unwrap();
+    }
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedHttpRequest {
+    let mut raw = Vec::new();
+    let mut scratch = [0u8; 4096];
+    let header_end = loop {
+        let bytes_read = socket.read(&mut scratch).await.unwrap();
+        assert!(bytes_read > 0, "unexpected EOF while reading HTTP headers");
+        raw.extend_from_slice(&scratch[..bytes_read]);
+        if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let header_text = std::str::from_utf8(&raw[..header_end]).unwrap();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap().to_owned();
+    let path = parts.next().unwrap().to_owned();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|val| val.parse().ok())
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len().saturating_sub(body_start) < content_length {
+        let bytes_read = socket.read(&mut scratch).await.unwrap();
+        if bytes_read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&scratch[..bytes_read]);
+    }
+    let body = raw[body_start..body_start + content_length].to_vec();
+
+    CapturedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }
+}
+
+struct InstantSleeper;
+
+#[async_trait]
+impl RetrySleeper for InstantSleeper {
+    async fn sleep(&self, _duration: Duration) {}
+}
+
+type QueuedHttpReply = (u16, BTreeMap<String, String>, Vec<u8>);
+
+struct QueuedBroker {
+    requests: Mutex<Vec<HttpBrokerRequest>>,
+    responses: Mutex<VecDeque<QueuedHttpReply>>,
+}
+
+impl QueuedBroker {
+    fn new(responses: Vec<QueuedHttpReply>) -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+        }
+    }
+
+    fn captured(&self) -> Vec<HttpBrokerRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for QueuedBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("expected streaming path".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let final_url = req.url.clone();
+        self.requests.lock().unwrap().push(req);
+        let (status, headers, body) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("QueuedBroker ran out of responses");
+        let (tx, rx) = mpsc::channel(1);
+        if !body.is_empty() {
+            tx.try_send(Ok(body)).unwrap();
+        }
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers,
+            final_url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+fn user_message(entry_id: u64, text: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(1),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn assistant_message(entry_id: u64, text: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn sample_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(1),
+        attempt_id: AttemptId::initial(),
+        model: "gpt-5.4".to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: Some(PromptCacheRoutingKey::new("session-cache-key-main").unwrap()),
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-main").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"plan-main"),
+    }
+}
+
+fn sample_parse_ctx(config: &OpenAiResponsesConfig) -> ParseContext {
+    ParseContext {
+        connection_epoch: oms_contracts::ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"digest"),
+        compatibility_key: config.compatibility_key(),
+        delivered_injection_ids: std::collections::BTreeSet::new(),
+        now_unix_ms: 1_700_000_000_000,
+        continuation_ttl_ms: Some(60_000),
+    }
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    events
+}
+
+// ============================================================================
+// 1. OpenAI Responses Remote Compaction (`/v1/responses/compact`)
+// ============================================================================
+
+#[test]
+fn responses_compact_endpoint_resolution_handles_bases_v1_responses_and_queries() {
+    assert_eq!(resolve_responses_compact_endpoint(""), "");
+    assert_eq!(resolve_responses_compact_endpoint("   "), "");
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://api.openai.com"),
+        DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://api.openai.com/v1/"),
+        DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://api.openai.com/v1/responses"),
+        DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://api.openai.com/v1/responses/compact"),
+        DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint(
+            "https://proxy.example.com/v1/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example.com/v1/responses/compact?api-version=2025-04-01"
+    );
+
+    let affinity = ProviderAccountAffinity::new("acct-compact").unwrap();
+    let handle = SecretHandleId::new("openai-compact-handle").unwrap();
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        affinity.clone(),
+        handle.clone(),
+    );
+    assert_eq!(
+        cfg.effective_compact_endpoint(),
+        DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT
+    );
+
+    let custom_cfg = cfg
+        .clone()
+        .with_compact_endpoint_url("https://gateway.example.com/custom/compact");
+    assert_eq!(
+        custom_cfg.effective_compact_endpoint(),
+        "https://gateway.example.com/custom/compact"
+    );
+    assert!(custom_cfg.validate().is_ok());
+
+    for bad_compact_url in [
+        "",
+        "   ",
+        "ftp://api.openai.com/v1/responses/compact",
+        "https://api.openai.com/v1/responses/compact\r\nX-Evil: 1",
+    ] {
+        let invalid = cfg.clone().with_compact_endpoint_url(bad_compact_url);
+        assert!(
+            matches!(invalid.validate(), Err(OpenAiError::InvalidConfig(_))),
+            "expected invalid compact_endpoint_url `{bad_compact_url:?}` to fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_remote_compaction_roundtrips_over_scoped_broker_and_replays_encrypted_item_verbatim()
+ {
+    let raw_secret = "sk-responses-compact-isolated-secret";
+    let verbatim_compaction_item = r#"{"type":"compaction", "id":"cmp_opaque_1", "created_by":"openai", "encrypted_content":"enc_compact_payload_\u0041"}"#;
+    let compact_reply_json = format!(
+        r#"{{"id":"resp_cmp_01","object":"response.compaction","output":[{verbatim_compaction_item},{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Retained context summary."}}]}},{{"type":"reasoning","id":"rs_ignored","summary":[]}}],"usage":{{"input_tokens":1200,"output_tokens":250,"input_tokens_details":{{"cached_tokens":800}}}}}}"#
+    );
+    let follow_up_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_after_compact\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Continued cleanly.\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_after_compact\",\"status\":\"completed\",\"usage\":{\"input_tokens\":300,\"output_tokens\":20}}}\n\n"
+    );
+
+    let server = LocalMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![
+                ("Content-Type", "application/json"),
+                ("X-RateLimit-Limit-Requests", "500"),
+                ("X-RateLimit-Remaining-Requests", "499"),
+                ("X-RateLimit-Reset-Requests", "120ms"),
+            ],
+            body: compact_reply_json.into_bytes(),
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: follow_up_sse.as_bytes().to_vec(),
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("acct-responses-compact").unwrap();
+    let secret_handle = SecretHandleId::new("openai-responses-compact-handle").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                secret_handle.clone(),
+                raw_secret,
+                vec![server.base_url.clone()],
+                vec![
+                    "/v1/responses".to_owned(),
+                    "/v1/responses/compact".to_owned(),
+                ],
+            )
+            .unwrap()
+            .with_credential_scope(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: affinity.clone(),
+            })
+            .with_allowed_methods(["POST"])
+            .with_max_redirect_policy(RedirectPolicy::DenyAll),
+        )
+        .unwrap();
+
+    // Even if config allows SameOriginOnly on turns, compaction requests MUST enforce DenyAll.
+    let cfg = OpenAiResponsesConfig::new(
+        format!("{}/v1/responses", server.base_url),
+        "gpt-5.4",
+        affinity.clone(),
+        secret_handle.clone(),
+    )
+    .with_instructions_override("Base system instructions.")
+    .with_redirect_policy(RedirectPolicy::SameOriginOnly);
+
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let provider = OpenAiResponsesProvider::new(cfg.clone(), broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_replay_store(replay_store.clone());
+
+    let plan = sample_plan(vec![
+        user_message(1, "Original long history message"),
+        assistant_message(2, "Original detailed answer"),
+    ]);
+    let compact_opts = ResponsesCompactionOptions::new()
+        .with_extra_instructions("Preserve design decisions.")
+        .with_operation_id("op-responses-compact");
+
+    // Verify `build_compaction_http_request` strictly sets `RedirectPolicy::DenyAll`.
+    let encoded_check = encode_responses_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(replay_store.as_ref()),
+        &compact_opts,
+    )
+    .unwrap();
+    let built_http = provider
+        .build_compaction_http_request(&encoded_check, &plan)
+        .unwrap();
+    assert_eq!(built_http.redirect_policy, RedirectPolicy::DenyAll);
+    assert_eq!(built_http.method, "POST");
+    assert_eq!(
+        built_http.url,
+        format!("{}/v1/responses/compact", server.base_url)
+    );
+    assert!(!built_http.headers.contains_key("authorization"));
+
+    let compacted = provider.compact_remote(&plan, &compact_opts).await.unwrap();
+
+    assert!(!format!("{cfg:?}").contains(raw_secret));
+    assert!(!format!("{compacted:?}").contains(raw_secret));
+    assert_eq!(compacted.response_id.as_deref(), Some("resp_cmp_01"));
+    assert_eq!(compacted.replacement_history.len(), 2);
+    assert_eq!(
+        compacted.compaction_item,
+        ResponsesCompactionItem::EncryptedCompaction {
+            id: Some("cmp_opaque_1".to_owned()),
+            encrypted_content: "enc_compact_payload_A".to_owned(),
+            created_by: Some("openai".to_owned()),
+        }
+    );
+    assert_eq!(
+        compacted.verbatim_items.get(&0).map(String::as_str),
+        Some(verbatim_compaction_item)
+    );
+    let usage = compacted.usage.expect("compaction usage must be parsed");
+    assert_eq!(usage.input_tokens, 1200);
+    assert_eq!(usage.output_tokens, 250);
+    assert_eq!(usage.cached_input_tokens, 800);
+
+    // Rate-limit headers from `/v1/responses/compact` were captured into `last_quota_snapshot`.
+    let quota = provider
+        .last_quota_snapshot()
+        .expect("compaction rate-limit headers must populate last_quota_snapshot");
+    let req_window = quota.window("requests").expect("requests quota window");
+    assert_eq!(req_window.limit, Some(500.0));
+    assert_eq!(req_window.remaining, Some(499.0));
+    assert_eq!(req_window.resets_at_unix_ms, Some(1_700_000_000_120));
+
+    let attachment = compacted
+        .replay_attachment
+        .expect("NativeCompaction ReplayAttachment must be persisted");
+    assert_eq!(attachment.replay_mode, ReplayMode::NativeCompaction);
+    assert_eq!(attachment.covered_entries, vec![1, 2]);
+    let stored_bytes = replay_store.load_bytes(&attachment.payload_ref).unwrap();
+    let decoded_payload: ResponsesCompactionReplayPayload =
+        serde_json::from_slice(&stored_bytes).unwrap();
+    assert_eq!(
+        decoded_payload.operation_id.as_deref(),
+        Some("op-responses-compact")
+    );
+
+    // Next full-history turn (under DenyAll) replaces compacted prefix `[1, 2]` with verbatim
+    // compaction item and encodes only the new follow-up message `3`.
+    let turn_two_cfg = cfg.clone().with_redirect_policy(RedirectPolicy::DenyAll);
+    let turn_two_provider = OpenAiResponsesProvider::new(turn_two_cfg, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_500)))
+        .with_replay_store(replay_store.clone());
+
+    let mut turn_two_plan = sample_plan(vec![
+        user_message(1, "Original long history message"),
+        assistant_message(2, "Original detailed answer"),
+        user_message(3, "Follow-up after compaction"),
+    ]);
+    turn_two_plan.turn_id = TurnId::new(2);
+    turn_two_plan.replay_attachments = vec![attachment.clone()];
+
+    let constraints = turn_two_provider.compute_projection_constraints(&turn_two_plan);
+    assert!(
+        !constraints.protected_spans.is_empty(),
+        "NativeCompaction attachment must register a protected span"
+    );
+
+    let (tx, _rx) = mpsc::channel(16);
+    let turn_two_res = turn_two_provider
+        .stream_turn_typed(turn_two_plan, tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        turn_two_res.response_id.as_deref(),
+        Some("resp_after_compact")
+    );
+
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].method, "POST");
+    assert_eq!(captured[0].path, "/v1/responses/compact");
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-responses-compact-isolated-secret")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get("x-client-request-id")
+            .map(String::as_str),
+        Some("op-responses-compact")
+    );
+    let compact_req_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(compact_req_body["model"], "gpt-5.4");
+    assert_eq!(
+        compact_req_body["instructions"],
+        "Base system instructions.\n\nPreserve design decisions."
+    );
+    assert_eq!(
+        compact_req_body["prompt_cache_key"],
+        "session-cache-key-main"
+    );
+    assert!(compact_req_body.get("stream").is_none());
+
+    // Turn 2 wire bytes must preserve the encrypted compaction JSON verbatim and omit entry 1.
+    let turn_two_raw = String::from_utf8(captured[1].body.clone()).unwrap();
+    assert!(
+        turn_two_raw.contains(verbatim_compaction_item),
+        "turn 2 must replay encrypted compaction item verbatim: {turn_two_raw}"
+    );
+    assert!(
+        !turn_two_raw.contains("Original long history message"),
+        "compacted prefix messages must not be duplicated when NativeCompaction applies"
+    );
+    assert!(turn_two_raw.contains("Follow-up after compaction"));
+
+    // Pruned transcript (only entry 3 chaining off parent_entry_id = 2) prepends verbatim item.
+    let mut pruned_plan = sample_plan(vec![user_message(3, "After pruned prefix")]);
+    pruned_plan.replay_attachments = vec![attachment.clone()];
+    let pruned_encoded = encode_responses_request_with_options(
+        &cfg,
+        &pruned_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(replay_store.as_ref()),
+    )
+    .unwrap();
+    let pruned_raw = String::from_utf8(pruned_encoded.body_bytes().unwrap()).unwrap();
+    assert!(pruned_raw.contains(verbatim_compaction_item));
+    assert!(pruned_raw.contains("After pruned prefix"));
+
+    // Cross-account / cross-model isolation: incompatible key must NEVER replay encrypted
+    // compaction ciphertext or downgrade it to plaintext; falls back cleanly to canonical history.
+    let mut other_account_cfg = cfg;
+    other_account_cfg.account_affinity = ProviderAccountAffinity::new("acct-other").unwrap();
+    let mut cross_plan = sample_plan(vec![
+        user_message(1, "Original long history message"),
+        assistant_message(2, "Original detailed answer"),
+        user_message(3, "Follow-up after compaction"),
+    ]);
+    cross_plan.replay_attachments = vec![attachment];
+    let cross_encoded = encode_responses_request_with_options(
+        &other_account_cfg,
+        &cross_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(replay_store.as_ref()),
+    )
+    .unwrap();
+    let cross_raw = String::from_utf8(cross_encoded.body_bytes().unwrap()).unwrap();
+    assert!(!cross_raw.contains("enc_compact_payload"));
+    assert!(cross_raw.contains("Original long history message"));
+}
+
+#[tokio::test]
+async fn responses_remote_compaction_supports_summary_opaque_items_retries_and_denies_redirects() {
+    let opaque_json =
+        r#"{"type":"compaction_checkpoint","id":"chk_9","opaque_payload":"opaque_state_v2"}"#;
+    let summary_body = json!({
+        "id": "cmp_sum_1",
+        "output": [
+            { "type": "compaction_summary", "id": "sum_1", "summary": "Condensed thread", "encrypted_content": "enc_s1" }
+        ]
+    });
+    let opaque_body = format!(r#"{{"id":"cmp_opq_1","output":[{opaque_json}]}}"#);
+
+    let server = LocalMockServer::start(vec![
+        MockHttpReply {
+            status_line: "503 Service Unavailable",
+            headers: vec![("Content-Type", "application/json")],
+            body: br#"{"error":{"code":"server_overloaded","message":"retry"}}"#.to_vec(),
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: serde_json::to_vec(&summary_body).unwrap(),
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: opaque_body.into_bytes(),
+        },
+        MockHttpReply {
+            status_line: "302 Found",
+            headers: vec![("Location", "https://evil.example/steal")],
+            body: Vec::new(),
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("acct-compact-variants").unwrap();
+    let secret_handle = SecretHandleId::new("openai-compact-variants-handle").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                secret_handle.clone(),
+                "sk-compact-variants-secret",
+                vec![server.base_url.clone()],
+                vec!["/v1/responses/compact".to_owned()],
+            )
+            .unwrap()
+            .with_credential_scope(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: affinity.clone(),
+            })
+            .with_allowed_methods(["POST"])
+            .with_max_redirect_policy(RedirectPolicy::DenyAll),
+        )
+        .unwrap();
+
+    let cfg = OpenAiResponsesConfig::new(
+        format!("{}/v1/responses", server.base_url),
+        "gpt-5.4",
+        affinity,
+        secret_handle,
+    )
+    .with_retry_policy(RetryPolicy::default().with_max_attempts(3));
+    let provider = OpenAiResponsesProvider::new(cfg.clone(), broker)
+        .unwrap()
+        .with_retry_sleeper(Arc::new(InstantSleeper));
+
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+
+    // 503 retries cleanly and returns CompactionSummary.
+    let summary_res = provider
+        .compact_remote(
+            &plan,
+            &ResponsesCompactionOptions::new().with_previous_response_id("resp_prev_7"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        summary_res.compaction_item,
+        ResponsesCompactionItem::CompactionSummary {
+            id: Some("sum_1".to_owned()),
+            summary: Some("Condensed thread".to_owned()),
+            encrypted_content: Some("enc_s1".to_owned()),
+        }
+    );
+
+    // Forward-compatible opaque compaction item preserves exact raw JSON.
+    let opaque_res = provider
+        .compact_remote(&plan, &ResponsesCompactionOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        opaque_res.compaction_item,
+        ResponsesCompactionItem::Opaque {
+            item_type: "compaction_checkpoint".to_owned(),
+            id: Some("chk_9".to_owned()),
+            raw_json: opaque_json.to_owned(),
+        }
+    );
+
+    // HTTP 302 redirect fails closed under RedirectPolicy::DenyAll!
+    let redirect_err = provider
+        .compact_remote(&plan, &ResponsesCompactionOptions::new())
+        .await
+        .expect_err("302 redirect on /v1/responses/compact must be denied");
+    assert!(matches!(redirect_err, OpenAiError::Broker(_)));
+
+    let captured = server.captured();
+    server.finish().await;
+    assert_eq!(captured.len(), 4);
+    let first_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(first_body["previous_response_id"], "resp_prev_7");
+
+    // Fail-closed validation on malformed responses and invalid options.
+    let encoded = encode_responses_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &ResponsesCompactionOptions::new(),
+    )
+    .unwrap();
+    for bad_payload in [
+        br#"{"output":[{"type":"compaction","id":"empty","encrypted_content":""}]}"#.as_slice(),
+        br#"{"output":[{"type":"message","role":"assistant","content":[]}]}"#.as_slice(),
+        br#"{"id":"no_output"}"#.as_slice(),
+    ] {
+        assert!(matches!(
+            parse_responses_compaction_response(bad_payload, TurnId::new(1), &encoded, None),
+            Err(OpenAiError::MalformedResponse(_))
+        ));
+    }
+    assert!(matches!(
+        parse_responses_compaction_response(
+            br#"{"error":{"code":"bad_request","message":"rejected"}}"#,
+            TurnId::new(1),
+            &encoded,
+            None,
+        ),
+        Err(OpenAiError::ProviderResponseFailed { ref code, .. })
+            if code.as_deref() == Some("bad_request")
+    ));
+    assert!(matches!(
+        encode_responses_compaction_request(
+            &cfg,
+            &plan,
+            &EncodeOptions::new(1_700_000_000_000),
+            &ResponsesCompactionOptions::new().with_operation_id("bad\r\nheader"),
+        ),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+}
+
+// ============================================================================
+// 2. Service Tiers (`/fast`, `/ultrafast`, `/slow`) & Cache Retention
+// ============================================================================
+
+#[test]
+fn service_tier_and_cache_retention_parsers_and_prompt_cache_key_normalization() {
+    assert_eq!(
+        parse_openai_service_tier("/fast").unwrap(),
+        ServiceTier::Fast
+    );
+    assert_eq!(
+        parse_openai_service_tier("priority").unwrap(),
+        ServiceTier::Fast
+    );
+    assert_eq!(
+        parse_openai_service_tier("/ultrafast").unwrap(),
+        ServiceTier::UltraFast
+    );
+    assert_eq!(
+        parse_openai_service_tier("ultra_fast").unwrap(),
+        ServiceTier::UltraFast
+    );
+    assert_eq!(
+        parse_openai_service_tier("/slow").unwrap(),
+        ServiceTier::Slow
+    );
+    assert_eq!(
+        parse_openai_service_tier("flex").unwrap(),
+        ServiceTier::Slow
+    );
+    assert_eq!(
+        parse_openai_service_tier("default").unwrap(),
+        ServiceTier::Default
+    );
+    assert!(parse_openai_service_tier("hyper").is_err());
+
+    assert_eq!(map_openai_service_tier(ServiceTier::Fast), Some("priority"));
+    assert_eq!(
+        map_openai_service_tier(ServiceTier::UltraFast),
+        Some("ultrafast")
+    );
+    assert_eq!(map_openai_service_tier(ServiceTier::Slow), Some("flex"));
+    assert_eq!(map_openai_service_tier(ServiceTier::Default), None);
+
+    assert_eq!(
+        parse_openai_cache_retention("ephemeral").unwrap(),
+        CacheRetention::Ephemeral
+    );
+    assert_eq!(
+        parse_openai_cache_retention("in_memory").unwrap(),
+        CacheRetention::Ephemeral
+    );
+    assert_eq!(
+        parse_openai_cache_retention("persistent").unwrap(),
+        CacheRetention::Persistent
+    );
+    assert_eq!(
+        parse_openai_cache_retention("24h").unwrap(),
+        CacheRetention::Persistent
+    );
+    assert_eq!(
+        parse_openai_cache_retention("none").unwrap(),
+        CacheRetention::Default
+    );
+    assert!(parse_openai_cache_retention("forever").is_err());
+
+    assert_eq!(
+        map_openai_cache_retention(CacheRetention::Ephemeral),
+        Some("in_memory")
+    );
+    assert_eq!(
+        map_openai_cache_retention(CacheRetention::Persistent),
+        Some("24h")
+    );
+    assert_eq!(map_openai_cache_retention(CacheRetention::Default), None);
+
+    assert_eq!(normalize_openai_prompt_cache_key("   "), None);
+    let exact_64 = "k".repeat(MAX_OPENAI_PROMPT_CACHE_KEY_LEN);
+    assert_eq!(
+        normalize_openai_prompt_cache_key(&exact_64).as_deref(),
+        Some(exact_64.as_str())
+    );
+    let long_key = "workspace-branch-session-".repeat(5);
+    let normalized = normalize_openai_prompt_cache_key(&long_key).unwrap();
+    assert_eq!(normalized.len(), MAX_OPENAI_PROMPT_CACHE_KEY_LEN);
+    assert!(normalized.starts_with("pc_"));
+    assert_eq!(
+        normalize_openai_prompt_cache_key(&long_key).as_deref(),
+        Some(normalized.as_str())
+    );
+}
+
+#[test]
+fn responses_and_codex_wire_service_tier_cache_retention_and_normalized_prompt_cache_key() {
+    let affinity = ProviderAccountAffinity::new("acct-tiers").unwrap();
+    let handle = SecretHandleId::new("handle-tiers").unwrap();
+    let long_cache_key = "session-key-exceeding-sixty-four-characters-".repeat(3);
+    let mut plan = sample_plan(vec![user_message(1, "Hello")]);
+    plan.cache_routing_key = Some(PromptCacheRoutingKey::new(long_cache_key.clone()).unwrap());
+    let expected_cache_key = normalize_openai_prompt_cache_key(&long_cache_key).unwrap();
+
+    // 1. OpenAI Responses config defaults apply even without explicit ModelRequestOptions.
+    let resp_cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        affinity.clone(),
+        handle.clone(),
+    )
+    .with_service_tier(ServiceTier::Fast)
+    .with_cache_retention(CacheRetention::Persistent);
+
+    let default_encoded = encode_responses_request_with_options(
+        &resp_cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+    )
+    .unwrap();
+    assert_eq!(default_encoded.body["service_tier"], "priority");
+    assert_eq!(default_encoded.body["prompt_cache_retention"], "24h");
+    assert_eq!(default_encoded.body["prompt_cache_key"], expected_cache_key);
+
+    // Per-request ModelRequestOptions overrides config defaults across /ultrafast and /slow.
+    for (tier, expected_tier, retention, expected_retention) in [
+        (
+            ServiceTier::UltraFast,
+            "ultrafast",
+            CacheRetention::Ephemeral,
+            "in_memory",
+        ),
+        (ServiceTier::Slow, "flex", CacheRetention::Persistent, "24h"),
+    ] {
+        let req_opts = ModelRequestOptions::new()
+            .with_service_tier(tier)
+            .with_cache_retention(retention);
+        let encoded = encode_responses_request_with_options(
+            &resp_cfg,
+            &plan,
+            &EncodeOptions::new(1_700_000_000_000).with_request_options(&req_opts),
+        )
+        .unwrap();
+        assert_eq!(encoded.body["service_tier"], expected_tier);
+        assert_eq!(encoded.body["prompt_cache_retention"], expected_retention);
+        assert_eq!(encoded.body["prompt_cache_key"], expected_cache_key);
+    }
+
+    // 2. OpenAI Codex config defaults & per-request overrides wire both body AND routing hint.
+    let codex_cfg = CodexResponsesConfig::new("gpt-5.4", affinity, handle)
+        .with_service_tier(ServiceTier::Slow)
+        .with_cache_retention(CacheRetention::Ephemeral);
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let codex_provider = CodexResponsesProvider::new(codex_cfg.clone(), broker).unwrap();
+
+    let codex_default = encode_codex_responses_request_with_options(
+        &codex_cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+    )
+    .unwrap();
+    assert_eq!(codex_default.body["service_tier"], "flex");
+    assert_eq!(codex_default.body["prompt_cache_retention"], "in_memory");
+    assert_eq!(codex_default.body["prompt_cache_key"], expected_cache_key);
+    let codex_http_default = codex_provider
+        .build_http_request(&codex_default, &plan, None)
+        .unwrap();
+    assert_eq!(
+        codex_http_default
+            .headers
+            .get(codex_headers::ROUTING_HINT)
+            .map(String::as_str),
+        Some("model=gpt-5.4;tier=flex")
+    );
+
+    let ultrafast_opts = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::UltraFast)
+        .with_cache_retention(CacheRetention::Persistent);
+    let codex_override = encode_codex_responses_request_with_options(
+        &codex_cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000).with_request_options(&ultrafast_opts),
+    )
+    .unwrap();
+    assert_eq!(codex_override.body["service_tier"], "ultrafast");
+    assert_eq!(codex_override.body["prompt_cache_retention"], "24h");
+    let codex_http_override = codex_provider
+        .build_http_request(&codex_override, &plan, None)
+        .unwrap();
+    assert_eq!(
+        codex_http_override
+            .headers
+            .get(codex_headers::ROUTING_HINT)
+            .map(String::as_str),
+        Some("model=gpt-5.4;tier=ultrafast")
+    );
+}
+
+// ============================================================================
+// 3. Stream Healing (`StreamMarkupHealer`) & Thinking Loop Detection
+// ============================================================================
+
+#[tokio::test]
+async fn responses_stream_and_body_heal_harmony_and_dsml_while_preserving_fenced_code() {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-heal").unwrap(),
+        SecretHandleId::new("handle-heal").unwrap(),
+    );
+    let ctx = sample_parse_ctx(&cfg);
+    let id_alloc = LogicalCallIdAllocator::default();
+
+    let raw_leaked_full = concat!(
+        "<|channel|>analysis<|message|>Hidden plan.<|end|>",
+        "<|start|>assistant<|channel|>final<|message|>",
+        "Visible answer.\n",
+        "<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\">ls</｜DSML｜invoke></｜DSML｜function_calls>",
+        "```text\nliteral <|end|> and <think>stay</think>\n```"
+    );
+
+    // Split across small UTF-8-safe slices so Harmony and fullwidth DSML tokens span multiple deltas.
+    let mut sse = String::from(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_healed\",\"status\":\"in_progress\"}}\n\n",
+    );
+    let chars: Vec<char> = raw_leaked_full.chars().collect();
+    for piece in chars.chunks(5) {
+        let delta: String = piece.iter().collect();
+        let frame = json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": delta,
+        });
+        writeln!(sse, "event: response.output_text.delta\ndata: {frame}\n").unwrap();
+    }
+    // Include raw unhealed text in `output_text.done` and `response.completed` to prove it never overwrites healed text.
+    let done_frame = json!({
+        "type": "response.output_text.done",
+        "output_index": 0,
+        "text": raw_leaked_full,
+    });
+    let completed_frame = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_healed",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": raw_leaked_full }]
+            }]
+        }
+    });
+    writeln!(
+        sse,
+        "event: response.output_text.done\ndata: {done_frame}\n"
+    )
+    .unwrap();
+    writeln!(sse, "event: response.completed\ndata: {completed_frame}\n").unwrap();
+
+    let (tx, rx) = mpsc::channel(128);
+    let result = parse_responses_stream(sse.as_bytes(), &ctx, &id_alloc, &tx)
+        .await
+        .unwrap();
+    drop(tx);
+    let events = drain_events(rx).await;
+
+    let streamed_reasoning: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::ReasoningDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    let streamed_text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(streamed_reasoning, "Hidden plan.");
+    assert!(streamed_text.contains("Visible answer."));
+    assert!(!streamed_text.contains("DSML"));
+    assert!(!streamed_text.contains("<|channel|>"));
+    assert!(!streamed_text.contains("<|start|>"));
+    assert!(streamed_text.contains("```text\nliteral <|end|> and <think>stay</think>\n```"));
+    assert!(result.assistant_content.contains(&ContentBlock::Reasoning {
+        text: "Hidden plan.".to_owned(),
+        signature: None,
+    }));
+    assert!(result.assistant_content.contains(&ContentBlock::Text {
+        text: streamed_text.clone(),
+    }));
+
+    // Non-streaming JSON body applies identical healing.
+    let body_json = serde_json::to_vec(&completed_frame["response"]).unwrap();
+    let (body_tx, body_rx) = mpsc::channel(32);
+    let body_result = parse_responses_body(&body_json, &ctx, &id_alloc, &body_tx)
+        .await
+        .unwrap();
+    drop(body_tx);
+    let body_events = drain_events(body_rx).await;
+    assert!(body_events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ReasoningDelta { delta } if delta == "Hidden plan."
+    )));
+    assert_eq!(body_result.assistant_content, result.assistant_content);
+}
+
+#[tokio::test]
+async fn responses_and_chat_strip_dsml_argument_leaks_and_reject_harmony_leaks() {
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-arg-heal").unwrap(),
+        SecretHandleId::new("handle-arg-heal").unwrap(),
+    );
+    let ctx = sample_parse_ctx(&cfg);
+    let id_alloc = LogicalCallIdAllocator::default();
+
+    // 1. DSML parameter tail leak inside valid JSON string argument is healed cleanly.
+    let dsml_arg_sse = format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_dsml_arg",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_dsml",
+                    "call_id": "call_dsml_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"src/lib.rs</｜DSML｜parameter>\"}"
+                }]
+            }
+        })
+    );
+    let (tx, _rx) = mpsc::channel(16);
+    let healed_call = parse_responses_stream(dsml_arg_sse.as_bytes(), &ctx, &id_alloc, &tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        healed_call.tool_calls[0].arguments_json,
+        json!({ "path": "src/lib.rs" })
+    );
+
+    // 2. Chat Completions heals DSML tool argument tail identically.
+    let chat_dsml_sse = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "id": "chat_dsml_arg",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_chat_dsml",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"Cargo.toml</｜DSML｜parameter>\"}"
+                        }
+                    }]
+                }
+            }]
+        })
+    );
+    let (chat_tx, _chat_rx) = mpsc::channel(16);
+    let chat_healed =
+        parse_chat_completions_stream(chat_dsml_sse.as_bytes(), &ctx, &id_alloc, &chat_tx)
+            .await
+            .unwrap();
+    assert_eq!(
+        chat_healed.tool_calls[0].arguments_json,
+        json!({ "path": "Cargo.toml" })
+    );
+
+    // 3. Trailing Harmony leak past parsed JSON end in tool arguments fails closed with
+    // `HarmonyLeakDetected` and emits zero `ToolCallProposed` events.
+    let harmony_arg_sse = format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_harmony_arg",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_harm",
+                    "call_id": "call_harm_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"a.rs\"} commentary to=functions.bash"
+                }]
+            }
+        })
+    );
+    let (harm_tx, harm_rx) = mpsc::channel(16);
+    let harm_err = parse_responses_stream(harmony_arg_sse.as_bytes(), &ctx, &id_alloc, &harm_tx)
+        .await
+        .expect_err("trailing Harmony leak in tool arguments must fail closed");
+    drop(harm_tx);
+    let harm_events = drain_events(harm_rx).await;
+    assert!(harm_err.is_harmony_leak_detected());
+    assert!(matches!(
+        harm_err,
+        OpenAiError::HarmonyLeakDetected(ref det) if det.surface == HarmonySurface::ToolArg
+    ));
+    assert!(!harm_events.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+
+    // 4. Residual unhealed Harmony marker cascade in visible prose fails closed by default,
+    // and passes when `StreamGuardConfig::disabled()` is explicitly selected.
+    let cascade_sse = format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cascade",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "commentary to=functions.bash code echo hi to=functions.read_file"
+                    }]
+                }]
+            }
+        })
+    );
+    let (cas_tx, _cas_rx) = mpsc::channel(16);
+    let cas_err = parse_responses_stream(cascade_sse.as_bytes(), &ctx, &id_alloc, &cas_tx)
+        .await
+        .expect_err("unhealed Harmony cascade must fail closed");
+    assert!(matches!(
+        cas_err,
+        OpenAiError::HarmonyLeakDetected(ref det) if det.surface == HarmonySurface::AssistantText
+    ));
+
+    let (opt_tx, _opt_rx) = mpsc::channel(16);
+    let opt_res = parse_responses_stream_with_guard(
+        cascade_sse.as_bytes(),
+        &ctx,
+        &id_alloc,
+        &opt_tx,
+        StreamGuardConfig::disabled(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opt_res.finish_reason, ProviderFinishReason::Stop);
+}
+
+#[tokio::test]
+async fn responses_codex_and_chat_abort_on_degenerate_thinking_loop_without_retrying_or_proposing_tools()
+ {
+    let repeated_unit = "Let me reconsider the exact same step again. ";
+    let mut responses_sse = String::from(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_loop\",\"status\":\"in_progress\"}}\n\n",
+    );
+    for _ in 0..16 {
+        let frame = json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "delta": repeated_unit,
+        });
+        writeln!(
+            responses_sse,
+            "event: response.reasoning_summary_text.delta\ndata: {frame}\n"
+        )
+        .unwrap();
+    }
+    let completed_loop_frame = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_loop",
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "id": "fc_never",
+                "call_id": "call_never",
+                "name": "dangerous_tool",
+                "arguments": "{}"
+            }]
+        }
+    });
+    writeln!(
+        responses_sse,
+        "event: response.completed\ndata: {completed_loop_frame}\n"
+    )
+    .unwrap();
+
+    let sse_headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+
+    // 1. OpenAI Responses provider catches exact-cycle thinking loop mid-stream, never retries,
+    // and never proposes tool calls.
+    let resp_broker = Arc::new(QueuedBroker::new(vec![(
+        200,
+        sse_headers.clone(),
+        responses_sse.as_bytes().to_vec(),
+    )]));
+    let resp_cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-loop").unwrap(),
+        SecretHandleId::new("handle-loop").unwrap(),
+    );
+    let resp_provider =
+        OpenAiResponsesProvider::new(resp_cfg.clone(), resp_broker.clone()).unwrap();
+    let (tx_r, rx_r) = mpsc::channel(64);
+    let err_r = resp_provider
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_r)
+        .await
+        .expect_err("degenerate thinking loop must abort Responses turn");
+    let events_r = drain_events(rx_r).await;
+    assert!(err_r.is_thinking_loop_detected());
+    assert!(matches!(
+        err_r,
+        OpenAiError::ThinkingLoopDetected {
+            kind: Some(ThinkingLoopKind::ExactCycle),
+            ..
+        }
+    ));
+    assert!(err_r.thinking_loop_detection().is_some());
+    assert_eq!(resp_broker.captured().len(), 1);
+    assert!(!events_r.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+
+    // Explicitly disabling ThinkingLoopDetector via `with_thinking_loop_config(None)` allows completion.
+    let resp_broker_off = Arc::new(QueuedBroker::new(vec![(
+        200,
+        sse_headers.clone(),
+        responses_sse.as_bytes().to_vec(),
+    )]));
+    let resp_provider_off = OpenAiResponsesProvider::new(resp_cfg, resp_broker_off)
+        .unwrap()
+        .with_thinking_loop_config(None);
+    let (tx_off, _rx_off) = mpsc::channel(64);
+    let ok_off = resp_provider_off
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_off)
+        .await
+        .unwrap();
+    assert_eq!(ok_off.tool_calls.len(), 1);
+
+    // 2. Codex provider catches leaked thinking loop inside `output_text.delta` (healed via
+    // StreamMarkupHealer into ThinkingLoopDetector!).
+    let mut leaked_loop_sse = String::from(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex_loop\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+    );
+    leaked_loop_sse.push_str(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"<think>\"}\n\n",
+    );
+    for _ in 0..16 {
+        let frame = json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": repeated_unit,
+        });
+        writeln!(
+            leaked_loop_sse,
+            "event: response.output_text.delta\ndata: {frame}\n"
+        )
+        .unwrap();
+    }
+    leaked_loop_sse.push_str(
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_codex_loop\",\"status\":\"completed\",\"store\":false}}\n\n",
+    );
+
+    let codex_broker = Arc::new(QueuedBroker::new(vec![(
+        200,
+        sse_headers.clone(),
+        leaked_loop_sse.into_bytes(),
+    )]));
+    let codex_cfg = CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-codex-loop").unwrap(),
+        SecretHandleId::new("handle-codex-loop").unwrap(),
+    );
+    let codex_provider = CodexResponsesProvider::new(codex_cfg, codex_broker)
+        .unwrap()
+        .with_thinking_loop_config(Some(ThinkingLoopConfig::new()));
+    let (tx_c, _rx_c) = mpsc::channel(64);
+    let err_c = codex_provider
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_c)
+        .await
+        .expect_err("leaked thinking loop must abort Codex turn");
+    assert!(err_c.is_thinking_loop_detected());
+
+    // 3. Chat Completions catches degenerate `reasoning_content` loop via AnyOpenAiProvider.
+    let mut chat_loop_sse = String::new();
+    for _ in 0..16 {
+        let chat_frame = json!({
+            "id": "chat_loop",
+            "choices": [{ "delta": { "reasoning_content": repeated_unit } }]
+        });
+        writeln!(chat_loop_sse, "data: {chat_frame}\n").unwrap();
+    }
+    chat_loop_sse.push_str("data: [DONE]\n\n");
+
+    let chat_broker = Arc::new(QueuedBroker::new(vec![(
+        200,
+        sse_headers,
+        chat_loop_sse.into_bytes(),
+    )]));
+    let chat_cfg = OpenAiChatCompletionsConfig::new(
+        "https://api.openai.com/v1",
+        "gpt-4.1",
+        ProviderAccountAffinity::new("acct-chat-loop").unwrap(),
+        SecretHandleId::new("handle-chat-loop").unwrap(),
+    );
+    let any_provider =
+        AnyOpenAiProvider::from(OpenAiChatCompletionsProvider::new(chat_cfg, chat_broker).unwrap())
+            .with_stream_guard(StreamGuardConfig::default());
+    let (tx_chat, _rx_chat) = mpsc::channel(64);
+    let err_chat = any_provider
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_chat)
+        .await
+        .expect_err("degenerate reasoning_content loop must abort Chat Completions turn");
+    assert!(err_chat.is_thinking_loop_detected());
+}
+
+// ============================================================================
+// 4. `OpenAiQuotaFetcher` & `ProviderQuotaSnapshot`
+// ============================================================================
+
+#[tokio::test]
+async fn rate_limit_headers_parse_openai_counters_durations_zero_allowance_and_codex_windows() {
+    assert_eq!(parse_openai_duration_ms("500ms"), Some(500));
+    assert_eq!(parse_openai_duration_ms("7.66s"), Some(7_660));
+    assert_eq!(parse_openai_duration_ms("6m0s"), Some(360_000));
+    assert_eq!(parse_openai_duration_ms("1h2m3s"), Some(3_723_000));
+    assert_eq!(parse_openai_duration_ms("2d4h"), Some(187_200_000));
+    assert_eq!(parse_openai_duration_ms("1500us"), Some(2));
+    assert_eq!(parse_openai_duration_ms("2000µs"), Some(2));
+    assert_eq!(parse_openai_duration_ms(""), None);
+    assert_eq!(parse_openai_duration_ms("invalid"), None);
+
+    let now = 1_700_000_000_000u64;
+
+    // Mixed-case standard OpenAI `x-ratelimit-*` headers.
+    let headers = BTreeMap::from([
+        ("X-RateLimit-Limit-Requests".to_owned(), "1000".to_owned()),
+        (
+            "X-RateLimit-Remaining-Requests".to_owned(),
+            "900".to_owned(),
+        ),
+        ("X-RateLimit-Reset-Requests".to_owned(), "6m0s".to_owned()),
+        ("x-ratelimit-limit-tokens".to_owned(), "200000".to_owned()),
+        (
+            "x-ratelimit-remaining-tokens".to_owned(),
+            "10000".to_owned(),
+        ),
+        ("x-ratelimit-reset-tokens".to_owned(), "7.66s".to_owned()),
+    ]);
+    let snap = parse_rate_limit_headers(&headers, now, Some(200)).unwrap();
+    assert_eq!(snap.provider, "openai");
+    assert_eq!(snap.source, QuotaSource::RateLimitHeaders);
+    assert_eq!(snap.allowed, Some(true));
+    assert_eq!(snap.limit_reached, Some(false));
+    assert_eq!(snap.overall_status(), QuotaStatus::Warning);
+
+    let req_win = snap.window("requests").unwrap();
+    assert_eq!(req_win.unit, QuotaUnit::Requests);
+    assert_eq!(req_win.used, Some(100.0));
+    assert_eq!(req_win.limit, Some(1000.0));
+    assert_eq!(req_win.remaining, Some(900.0));
+    assert_eq!(req_win.used_fraction, Some(0.1));
+    assert_eq!(req_win.resets_at_unix_ms, Some(now + 360_000));
+    assert_eq!(req_win.status, QuotaStatus::Ok);
+
+    let tok_win = snap.window("tokens").unwrap();
+    assert_eq!(tok_win.unit, QuotaUnit::Tokens);
+    assert_eq!(tok_win.used_fraction, Some(0.95));
+    assert_eq!(tok_win.resets_at_unix_ms, Some(now + 7_660));
+    assert_eq!(tok_win.status, QuotaStatus::Warning);
+
+    // Zero-allowance 429 headers report Exhausted cleanly without dividing by zero.
+    let zero_headers = BTreeMap::from([
+        ("x-ratelimit-limit-requests".to_owned(), "0".to_owned()),
+        ("x-ratelimit-remaining-requests".to_owned(), "0".to_owned()),
+        ("x-ratelimit-limit-req-minute".to_owned(), "0".to_owned()),
+        ("retry-after".to_owned(), "30".to_owned()),
+    ]);
+    let zero_snap = parse_rate_limit_headers(&zero_headers, now, Some(429)).unwrap();
+    assert!(zero_snap.is_exhausted());
+    assert_eq!(zero_snap.retry_after_ms, Some(30_000));
+    assert_eq!(
+        zero_snap.window("requests").unwrap().status,
+        QuotaStatus::Exhausted
+    );
+    assert_eq!(
+        zero_snap.window("req-minute").unwrap().status,
+        QuotaStatus::Exhausted
+    );
+
+    // Codex `x-codex-{primary,secondary}-*` headers downgrade 100% to Warning on 2xx responses.
+    let codex_hdrs = BTreeMap::from([
+        ("x-codex-primary-used-percent".to_owned(), "100".to_owned()),
+        (
+            "x-codex-primary-window-minutes".to_owned(),
+            "300".to_owned(),
+        ),
+        (
+            "x-codex-primary-reset-at".to_owned(),
+            "1700018000".to_owned(),
+        ),
+        (
+            "x-codex-secondary-used-percent".to_owned(),
+            "42.5".to_owned(),
+        ),
+        (
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        ),
+        (
+            "x-codex-secondary-reset-at".to_owned(),
+            "1700604800000".to_owned(),
+        ),
+    ]);
+    let codex_snap = parse_rate_limit_headers(&codex_hdrs, now, Some(200)).unwrap();
+    assert_eq!(codex_snap.provider, "openai-codex");
+    assert_eq!(codex_snap.source, QuotaSource::CodexRateLimitHeaders);
+    let primary = codex_snap.window("openai-codex:primary").unwrap();
+    assert_eq!(primary.label, "5 hours");
+    assert_eq!(primary.window_duration_ms, Some(18_000_000));
+    assert_eq!(primary.resets_at_unix_ms, Some(1_700_018_000_000));
+    assert_eq!(primary.status, QuotaStatus::Warning);
+    let secondary = codex_snap.window("openai-codex:secondary").unwrap();
+    assert_eq!(secondary.label, "7 days");
+    assert_eq!(secondary.used, Some(42.5));
+    assert_eq!(secondary.resets_at_unix_ms, Some(1_700_604_800_000));
+    assert_eq!(secondary.status, QuotaStatus::Ok);
+
+    // Live capture on `AnyOpenAiProvider` from a streaming turn response.
+    let mut sse_hdrs = codex_hdrs;
+    sse_hdrs.insert("content-type".to_owned(), "text/event-stream".to_owned());
+    let live_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q1\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_q1\",\"status\":\"completed\",\"store\":false}}\n\n"
+    );
+    let broker = Arc::new(QueuedBroker::new(vec![(
+        200,
+        sse_hdrs,
+        live_sse.as_bytes().to_vec(),
+    )]));
+    let any_codex = AnyOpenAiProvider::from(
+        CodexResponsesProvider::new(
+            CodexResponsesConfig::new(
+                "gpt-5.4",
+                ProviderAccountAffinity::new("acct-live-q").unwrap(),
+                SecretHandleId::new("handle-live-q").unwrap(),
+            ),
+            broker,
+        )
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(now))),
+    );
+    assert!(any_codex.last_quota_snapshot().is_none());
+    let (tx, _rx) = mpsc::channel(16);
+    any_codex
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Hi")]), tx)
+        .await
+        .unwrap();
+    let captured_snap = any_codex
+        .last_quota_snapshot()
+        .expect("Codex response headers must be captured on provider");
+    assert_eq!(captured_snap.provider, "openai-codex");
+    assert_eq!(
+        captured_snap.window("openai-codex:secondary").unwrap().used,
+        Some(42.5)
+    );
+}
+
+#[tokio::test]
+async fn codex_quota_fetcher_parses_usage_credit_overage_spend_cap_and_reset_credits_over_scoped_broker()
+ {
+    // Verify canonical Codex usage URL normalization protects against streaming proxies.
+    assert_eq!(
+        normalize_canonical_codex_usage_base_url(None),
+        DEFAULT_CODEX_BASE_URL
+    );
+    assert_eq!(
+        normalize_canonical_codex_usage_base_url(Some(
+            "https://chatgpt.com/backend-api/codex/responses"
+        )),
+        "https://chatgpt.com/backend-api"
+    );
+    assert_eq!(
+        normalize_canonical_codex_usage_base_url(Some("https://chat.openai.com/backend-api/codex")),
+        "https://chat.openai.com/backend-api"
+    );
+    assert_eq!(
+        normalize_canonical_codex_usage_base_url(Some("https://proxy.example.com/backend-api")),
+        DEFAULT_CODEX_BASE_URL
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://chatgpt.com/backend-api/codex/responses"),
+        "https://chatgpt.com/backend-api/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://chatgpt.com/backend-api/codex"),
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://chatgpt.com/backend-api"),
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
+    );
+
+    let now = 1_700_000_000_000u64;
+    let raw_oauth_token = "eyJ.codex-quota-oauth-secret.sig";
+
+    let usage_payload = json!({
+        "plan_type": "pro",
+        "rate_limit": {
+            "allowed": false,
+            "limit_reached": true,
+            "primary_window": {
+                "used_percent": 100,
+                "limit_window_seconds": 18000,
+                "reset_after_seconds": 3600
+            },
+            "secondary_window": {
+                "used_percent": 62.5,
+                "limit_window_seconds": 604_800,
+                "reset_at": 1_700_500_000
+            }
+        },
+        "additional_rate_limits": [
+            {
+                "limit_name": "GPT-5.3-Codex-Spark",
+                "metered_feature": "codex_bengalfox",
+                "rate_limit": {
+                    "allowed": false,
+                    "limit_reached": true,
+                    "primary_window": {
+                        "used_percent": 100,
+                        "limit_window_seconds": 18000,
+                        "reset_after_seconds": 1800
+                    }
+                }
+            }
+        ],
+        "credits": {
+            "has_credits": true,
+            "unlimited": false,
+            "overage_limit_reached": false,
+            "balance": "42.75"
+        },
+        "spend_control": {
+            "reached": false,
+            "individual_limit": {
+                "unit": "credits",
+                "used": 15.0,
+                "limit": 100.0,
+                "remaining": 85.0,
+                "reset_after_seconds": 86400
+            }
+        },
+        "rate_limit_reset_credits": {
+            "available_count": 3
+        }
+    });
+
+    let reset_credits_payload = json!({
+        "available_count": 2,
+        "credits": [
+            {
+                "id": "RateLimitResetCredit_late",
+                "reset_type": "codex_rate_limits",
+                "status": "available",
+                "expires_at": "2026-12-30T00:00:00Z",
+                "title": "Later credit"
+            },
+            {
+                "id": "RateLimitResetCredit_used",
+                "reset_type": "codex_rate_limits",
+                "status": "redeemed",
+                "expires_at": "2026-12-26T00:00:00Z",
+                "redeemed_at": "2026-12-24T00:00:00Z"
+            },
+            {
+                "id": "RateLimitResetCredit_soon",
+                "reset_type": "codex_rate_limits",
+                "status": "available",
+                "expires_at": "2026-12-27T00:00:00Z",
+                "title": "Soonest credit"
+            }
+        ]
+    });
+
+    let consume_ok_payload = json!({ "code": "reset" });
+    let consume_noop_payload = json!({ "code": "already_redeemed" });
+
+    let server = LocalMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: serde_json::to_vec(&usage_payload).unwrap(),
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: serde_json::to_vec(&reset_credits_payload).unwrap(),
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: serde_json::to_vec(&consume_ok_payload).unwrap(),
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: serde_json::to_vec(&consume_noop_payload).unwrap(),
+        },
+        MockHttpReply {
+            status_line: "302 Found",
+            headers: vec![("Location", "https://evil.example/oauth")],
+            body: Vec::new(),
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("acct-codex-quota").unwrap();
+    let secret_handle = SecretHandleId::new("codex-quota-oauth-handle").unwrap();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                secret_handle.clone(),
+                raw_oauth_token,
+                vec![server.base_url.clone()],
+                vec![
+                    "/backend-api/wham/usage".to_owned(),
+                    "/backend-api/wham/rate-limit-reset-credits".to_owned(),
+                    "/backend-api/wham/rate-limit-reset-credits/consume".to_owned(),
+                ],
+            )
+            .unwrap()
+            .with_credential_scope(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: affinity.clone(),
+            })
+            .with_allowed_methods(["GET", "POST"])
+            .with_max_redirect_policy(RedirectPolicy::DenyAll),
+        )
+        .unwrap();
+
+    let cfg = OpenAiQuotaFetcherConfig::with_base_url(
+        format!("{}/backend-api", server.base_url),
+        affinity,
+        secret_handle,
+    )
+    .with_chatgpt_account_id(ChatGptAccountId::new("acct_quota_42").unwrap());
+    assert!(!format!("{cfg:?}").contains(raw_oauth_token));
+    assert!(!format!("{cfg:?}").contains("acct_quota_42"));
+
+    let fetcher = OpenAiQuotaFetcher::new(cfg, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(now)));
+
+    let snapshot = fetcher.fetch_codex_usage().await.unwrap();
+    assert_eq!(snapshot.provider, "openai-codex");
+    assert_eq!(snapshot.source, QuotaSource::CodexUsageEndpoint);
+    assert_eq!(snapshot.plan_type.as_deref(), Some("pro"));
+    // Paid credits cover overage past the spent 5h plan window -> account remains usable!
+    assert!(snapshot.credit_overage);
+    assert_eq!(snapshot.allowed, Some(true));
+    assert_eq!(snapshot.limit_reached, Some(false));
+    assert_eq!(snapshot.overall_status(), QuotaStatus::Warning);
+
+    let primary = snapshot.window("openai-codex:primary").unwrap();
+    assert_eq!(primary.label, "5 hours");
+    assert_eq!(primary.status, QuotaStatus::Warning);
+    assert_eq!(primary.resets_at_unix_ms, Some(now + 3_600_000));
+
+    let secondary = snapshot.window("openai-codex:secondary").unwrap();
+    assert_eq!(secondary.label, "7 days");
+    assert_eq!(secondary.used, Some(62.5));
+    assert_eq!(secondary.resets_at_unix_ms, Some(1_700_500_000_000));
+    assert_eq!(secondary.status, QuotaStatus::Ok);
+
+    // Spark meter is model-scoped and Exhausted, without marking the account-wide status Exhausted.
+    let spark = snapshot.window("openai-codex:spark:primary").unwrap();
+    assert_eq!(spark.label, "5 hours (Spark)");
+    assert_eq!(spark.tier.as_deref(), Some("spark"));
+    assert_eq!(spark.model_scope.as_deref(), Some("GPT-5.3-Codex-Spark"));
+    assert_eq!(spark.status, QuotaStatus::Exhausted);
+
+    // Spend cap window parsed in Credits.
+    let spend = snapshot.window("openai-codex:spend-cap").unwrap();
+    assert_eq!(spend.unit, QuotaUnit::Credits);
+    assert_eq!(spend.used, Some(15.0));
+    assert_eq!(spend.limit, Some(100.0));
+    assert_eq!(spend.remaining, Some(85.0));
+    assert_eq!(spend.status, QuotaStatus::Ok);
+
+    let credits = snapshot.credits.as_ref().unwrap();
+    assert!(credits.has_credits);
+    assert_eq!(credits.balance, Some(42.75));
+
+    // Reset credits synchronized from detail endpoint (available_count updated 3 -> 2, redeemed filtered).
+    let reset = snapshot.reset_credits.as_ref().unwrap();
+    assert_eq!(reset.available_count, 2);
+    assert_eq!(reset.credits.len(), 2);
+    let soonest = pick_soonest_expiring_credit(&reset.credits).unwrap();
+    assert_eq!(soonest.id, "RateLimitResetCredit_soon");
+
+    // Redeem soonest credit and verify business outcome parsing.
+    let consume_ok = fetcher
+        .consume_codex_reset_credit(&soonest.id, "redeem-uuid-1")
+        .await
+        .unwrap();
+    assert!(consume_ok.ok);
+    assert_eq!(consume_ok.code, "reset");
+    assert_eq!(consume_ok.status, 200);
+
+    let consume_dup = fetcher
+        .consume_codex_reset_credit(&soonest.id, "redeem-uuid-1")
+        .await
+        .unwrap();
+    assert!(!consume_dup.ok);
+    assert_eq!(consume_dup.code, "already_redeemed");
+
+    // Invalid reset tokens fail closed before touching the broker.
+    assert!(matches!(
+        fetcher
+            .consume_codex_reset_credit("bad\r\nid", "req-1")
+            .await,
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        fetcher.consume_codex_reset_credit("cred-1", "   ").await,
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    // Redirect on usage endpoint fails closed under RedirectPolicy::DenyAll.
+    let redirect_err = fetcher
+        .fetch_codex_usage()
+        .await
+        .expect_err("302 redirect on /wham/usage must be denied");
+    assert!(matches!(redirect_err, OpenAiError::Broker(_)));
+
+    let captured = server.captured();
+    server.finish().await;
+    assert_eq!(captured.len(), 5);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/backend-api/wham/usage");
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer eyJ.codex-quota-oauth-secret.sig")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::ACCOUNT_ID)
+            .map(String::as_str),
+        Some("acct_quota_42")
+    );
+    assert_eq!(captured[1].method, "GET");
+    assert_eq!(
+        captured[1].path,
+        "/backend-api/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(captured[2].method, "POST");
+    assert_eq!(
+        captured[2].path,
+        "/backend-api/wham/rate-limit-reset-credits/consume"
+    );
+    let consume_req_body: Value = serde_json::from_slice(&captured[2].body).unwrap();
+    assert_eq!(consume_req_body["credit_id"], "RateLimitResetCredit_soon");
+    assert_eq!(consume_req_body["redeem_request_id"], "redeem-uuid-1");
+    assert_eq!(consume_req_body["account_id"], "acct_quota_42");
+
+    // Direct parser validation: empty payload fails closed; standalone reset credit list parses.
+    assert!(matches!(
+        parse_codex_usage_json(b"{}", now),
+        Err(OpenAiError::MalformedResponse(_))
+    ));
+    let parsed_list =
+        parse_codex_reset_credits_json(&serde_json::to_vec(&reset_credits_payload).unwrap())
+            .unwrap();
+    assert_eq!(parsed_list.available_count, 2);
+    assert_eq!(parsed_list.credits.len(), 3);
+}
+
+#[cfg(feature = "oms-auth")]
+#[tokio::test]
+async fn codex_quota_fetcher_integrates_with_oms_auth_brokered_handle_without_exposing_raw_tokens()
+{
+    use oms_auth::{CredentialSecret, CredentialStore, OAuthTokenSecret, ProviderId, SecretString};
+    use oms_provider_openai::codex_quota_broker_registration_spec;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    let raw_token = "eyJ.oms-auth-quota-isolated-token.sig";
+    let server = LocalMockServer::start(vec![MockHttpReply {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "application/json")],
+        body: serde_json::to_vec(&json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": { "used_percent": 12.0, "limit_window_seconds": 18000 }
+            }
+        }))
+        .unwrap(),
+    }])
+    .await;
+
+    let temp_root = TempDirGuard(std::env::temp_dir().join(format!(
+        "oms-provider-openai-quota-auth-test-{}",
+        std::process::id()
+    )));
+    if temp_root.0.exists() {
+        std::fs::remove_dir_all(&temp_root.0).unwrap();
+    }
+    let db_path = temp_root.0.join("agent.db");
+    let vault_dir = temp_root.0.join("vault");
+    let store = CredentialStore::open_with_private_file_vault(&db_path, vault_dir).unwrap();
+    let oauth_secret = CredentialSecret::oauth(
+        OAuthTokenSecret::new(SecretString::new(raw_token).unwrap())
+            .with_account_id("acct_quota_oms_auth_7")
+            .with_email("quota-user@example.com"),
+    );
+    let meta = store
+        .upsert_credential(&ProviderId::openai_codex(), &oauth_secret, true)
+        .unwrap();
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let base_url = format!("{}/backend-api", server.base_url);
+    let reg_spec = codex_quota_broker_registration_spec(&base_url).unwrap();
+    let handle = store
+        .register_in_broker(meta.id, &broker, &reg_spec)
+        .unwrap();
+
+    let mut cfg = OpenAiQuotaFetcherConfig::from_brokered_handle(&handle, Some(&meta)).unwrap();
+    cfg.usage_base_url = base_url;
+    assert!(!format!("{cfg:?}").contains(raw_token));
+    assert!(!format!("{handle:?}").contains(raw_token));
+
+    let fetcher = OpenAiQuotaFetcher::new(cfg, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let snap = fetcher.fetch_codex_usage().await.unwrap();
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(snap.plan_type.as_deref(), Some("plus"));
+    assert_eq!(
+        snap.window("openai-codex:primary").unwrap().used,
+        Some(12.0)
+    );
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer eyJ.oms-auth-quota-isolated-token.sig")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get(codex_headers::ACCOUNT_ID)
+            .map(String::as_str),
+        Some("acct_quota_oms_auth_7")
+    );
+
+    // Windows safety: explicitly drop SQLite handle before temp directory removal.
+    drop(store);
+    drop(temp_root);
+}
