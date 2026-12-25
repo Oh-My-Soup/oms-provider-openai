@@ -317,23 +317,9 @@ async fn process_sse_frame(
             if !delta.is_empty() {
                 acc.stream_guard.push_reasoning(delta)?;
                 let item_id = payload.get("item_id").and_then(Value::as_str);
-                let output_index =
-                    acc.resolve_stream_index(read_output_index(&payload)?, item_id, "reasoning")?;
-                acc.record_item_id(item_id, output_index);
-                acc.streamed_reasoning_indices.insert(output_index);
-                match acc.items.entry(output_index) {
-                    std::collections::btree_map::Entry::Occupied(mut occ) => {
-                        if let OutputItemState::Reasoning { text, .. } = occ.get_mut() {
-                            text.push_str(delta);
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(OutputItemState::Reasoning {
-                            text: delta.to_owned(),
-                            signature: None,
-                            signed_item: None,
-                        });
-                    }
+                let output_index = read_output_index(&payload)?;
+                if let Some(text) = acc.reasoning_text(output_index, item_id)? {
+                    text.push_str(delta);
                 }
                 send_event(
                     event_gate,
@@ -434,31 +420,35 @@ async fn process_sse_frame(
 
         "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
-            if let Some(item) = payload.get("item") {
-                ingest_message_refusals(acc, item, event_gate).await?;
-                if acc.is_isolated_or_aborted() {
-                    return Ok(false);
-                }
-                let item_id = item.get("id").and_then(Value::as_str);
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                let raw_output_index = read_output_index(&payload)?;
-                let output_index = if matches!(item_type, "message" | "reasoning") {
-                    acc.resolve_stream_index(raw_output_index, item_id, item_type)?
-                } else {
-                    acc.resolve_index(raw_output_index, item_id)?
-                };
-                if item_type == "message" && acc.active_text_index == Some(output_index) {
-                    flush_active_text(acc, event_gate).await?;
-                }
-                if let Some(stored_index) =
-                    ingest_output_item(acc, output_index, item, id_alloc, true, event_gate).await?
-                {
-                    acc.done_indices.insert(stored_index);
-                    if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed))
-                    {
-                        acc.keep_signed_item(stored_index, item_json);
-                    }
-                }
+            let Some(item) = payload.get("item") else {
+                return Ok(false);
+            };
+            ingest_message_refusals(acc, item, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
+
+            let item_id = item.get("id").and_then(Value::as_str);
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let raw_output_index = read_output_index(&payload)?;
+            let output_index = if matches!(item_type, "message" | "reasoning") {
+                acc.resolve_stream_index(raw_output_index, item_id, item_type)?
+            } else {
+                acc.resolve_index(raw_output_index, item_id)?
+            };
+            if item_type == "message" && acc.active_text_index == Some(output_index) {
+                flush_active_text(acc, event_gate).await?;
+            }
+
+            let Some(stored_index) =
+                ingest_output_item(acc, output_index, item, id_alloc, true, event_gate).await?
+            else {
+                return Ok(false);
+            };
+
+            acc.done_indices.insert(stored_index);
+            if let Some(item_json) = reasoning_item(item).and_then(|_| frame_item(trimmed)) {
+                acc.keep_signed_item(stored_index, item_json);
             }
         }
 
