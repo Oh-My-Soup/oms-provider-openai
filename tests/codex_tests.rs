@@ -26,11 +26,13 @@ use oms_provider_openai::{
     CodexResponsesProvider, CodexTextVerbosity, DEFAULT_CODEX_COMPACT_ENDPOINT,
     DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail,
     InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
-    ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID, ReplayPayloadStore, RetryPolicy,
-    StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
-    encode_codex_compaction_request, encode_codex_responses_request_with_options,
-    is_official_codex_endpoint, normalize_codex_reasoning_effort, parse_codex_compaction_response,
-    resolve_codex_compact_endpoint, resolve_codex_responses_endpoint, sanitize_codex_call_id,
+    MAX_OPENAI_PROMPT_CACHE_KEY_LEN, ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID,
+    ReplayPayloadStore, RetryPolicy, StaticCodexAttestationProvider, codex_headers,
+    codex_routing_hint, encode_codex_compaction_request,
+    encode_codex_responses_request_with_options, is_official_codex_endpoint,
+    normalize_codex_reasoning_effort, normalize_openai_prompt_cache_key,
+    parse_codex_compaction_response, resolve_codex_compact_endpoint,
+    resolve_codex_responses_endpoint, sanitize_codex_call_id,
 };
 use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker};
 use serde_json::{Value, json};
@@ -1458,4 +1460,105 @@ fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when
         provider.build_compaction_http_request(&set_encoded, &plan, None),
         Err(OpenAiError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn codex_compaction_normalizes_long_prompt_cache_key_to_match_responses_request() {
+    let affinity = ProviderAccountAffinity::new("codex-cache-key").unwrap();
+    let secret_handle = SecretHandleId::new("codex-cache-key-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+
+    let long_key = "codex-workspace-session-branch-routing-key-".repeat(4);
+    assert!(long_key.len() > MAX_OPENAI_PROMPT_CACHE_KEY_LEN);
+    let expected = normalize_openai_prompt_cache_key(&long_key).unwrap();
+    assert_eq!(expected.len(), MAX_OPENAI_PROMPT_CACHE_KEY_LEN);
+    assert!(expected.starts_with("pc_"));
+
+    let mut long_plan = sample_plan(vec![user_message(1, "Compact with long key")]);
+    long_plan.cache_routing_key = Some(PromptCacheRoutingKey::new(long_key).unwrap());
+
+    let responses_encoded =
+        encode_codex_responses_request_with_options(&cfg, &long_plan, &encode_opts).unwrap();
+    let compact_encoded = encode_codex_compaction_request(
+        &cfg,
+        &long_plan,
+        &encode_opts,
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        compact_encoded.body["prompt_cache_key"],
+        responses_encoded.body["prompt_cache_key"]
+    );
+    assert_eq!(compact_encoded.body["prompt_cache_key"], expected);
+
+    // Keys within the 64-byte wire limit are preserved verbatim.
+    let short_plan = sample_plan(vec![user_message(1, "Compact with short key")]);
+    let short_compact = encode_codex_compaction_request(
+        &cfg,
+        &short_plan,
+        &encode_opts,
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(short_compact.body["prompt_cache_key"], "codex-session-key");
+}
+
+#[cfg(feature = "oms-auth")]
+#[test]
+fn codex_broker_registration_specs_reject_query_or_fragment_before_path_and_whitespace() {
+    use oms_provider_openai::{
+        codex_broker_registration_spec, codex_quota_broker_registration_spec,
+    };
+
+    for malformed in [
+        "https://chatgpt.com?x=/wham/usage",
+        "https://chatgpt.com#x=/wham/usage",
+        "https://chatgpt.com?x=/codex/responses",
+        "https://chatgpt.com#x=/codex/responses",
+        "https://user@chatgpt.com/backend-api/wham/usage",
+        "https://chatgpt.com evil/backend-api/wham/usage",
+        "https://chatgpt.com\\backend-api/wham/usage",
+        "https://chatgpt.com/backend-api\r\nX-Evil: 1",
+        "ftp://chatgpt.com/backend-api",
+    ] {
+        assert!(
+            matches!(
+                codex_broker_registration_spec(malformed),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "codex_broker_registration_spec must reject `{malformed:?}`"
+        );
+        assert!(
+            matches!(
+                codex_quota_broker_registration_spec(malformed),
+                Err(OpenAiError::InvalidConfig(_))
+            ),
+            "codex_quota_broker_registration_spec must reject `{malformed:?}`"
+        );
+    }
+
+    let quota_spec =
+        codex_quota_broker_registration_spec("https://chatgpt.com/backend-api").unwrap();
+    assert_eq!(quota_spec.allowed_origins, vec!["https://chatgpt.com"]);
+    assert_eq!(
+        quota_spec.allowed_path_prefixes,
+        vec![
+            "/backend-api/wham/usage",
+            "/backend-api/wham/rate-limit-reset-credits",
+            "/backend-api/wham/rate-limit-reset-credits/consume",
+        ]
+    );
+
+    let turn_spec = codex_broker_registration_spec("https://chatgpt.com/backend-api").unwrap();
+    assert_eq!(turn_spec.allowed_origins, vec!["https://chatgpt.com"]);
+    assert_eq!(
+        turn_spec.allowed_path_prefixes,
+        vec![
+            "/backend-api/codex/responses",
+            "/backend-api/codex/responses/compact",
+        ]
+    );
 }

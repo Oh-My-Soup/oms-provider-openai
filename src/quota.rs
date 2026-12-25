@@ -340,51 +340,9 @@ impl OpenAiQuotaFetcherConfig {
         handle: &oms_auth::BrokeredCredentialHandle,
         meta: Option<&oms_auth::StoredCredentialMeta>,
     ) -> Result<Self, OpenAiError> {
-        if handle.provider != oms_auth::ProviderId::openai_codex() {
-            return Err(OpenAiError::InvalidConfig(format!(
-                "expected brokered handle for `openai-codex`, got `{}`",
-                handle.provider
-            )));
-        }
-        if handle.provider_instance != PROVIDER_MODULE_ID {
-            return Err(OpenAiError::InvalidConfig(format!(
-                "expected brokered handle scoped to `{PROVIDER_MODULE_ID}`, got `{}`",
-                handle.provider_instance
-            )));
-        }
-        if !handle
-            .credential_header
-            .eq_ignore_ascii_case("authorization")
-            || handle.credential_prefix.as_deref() != Some("Bearer ")
-        {
-            return Err(OpenAiError::InvalidConfig(
-                "expected brokered handle configured for `authorization` with `Bearer ` prefix"
-                    .to_owned(),
-            ));
-        }
-        if let Some(stored) = meta {
-            if stored.id != handle.credential_id
-                || stored.provider != handle.provider
-                || stored.account_affinity != handle.account_affinity
-                || stored.identity_key != handle.identity_key
-            {
-                return Err(OpenAiError::InvalidConfig(
-                    "stored credential metadata does not match brokered credential handle"
-                        .to_owned(),
-                ));
-            }
-        }
-        let mut config = Self::new(
-            handle.account_affinity.clone(),
-            handle.secret_handle.clone(),
-        );
-        if let Some(account_id_raw) = meta
-            .and_then(|stored| stored.account_id.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            config.chatgpt_account_id = Some(ChatGptAccountId::new(account_id_raw)?);
-        }
+        let validated = crate::codex::validate_codex_brokered_handle(handle, meta)?;
+        let mut config = Self::new(validated.account_affinity, validated.secret_handle);
+        config.chatgpt_account_id = validated.chatgpt_account_id;
         config.validate()?;
         Ok(config)
     }
@@ -540,17 +498,17 @@ impl OpenAiQuotaFetcher {
     /// enriching available reset credits from `/wham/rate-limit-reset-credits`.
     pub async fn fetch_codex_usage(&self) -> Result<ProviderQuotaSnapshot, OpenAiError> {
         let req = self.build_codex_usage_request()?;
-        let (status, body) = self.execute_json_request(req).await?;
-        if !(200..300).contains(&status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&body);
+        let response = self.execute_json_request(req).await?;
+        if !(200..300).contains(&response.status) {
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.bytes);
             return Err(OpenAiError::HttpStatus {
-                status,
+                status: response.status,
                 provider_code,
                 body_excerpt,
             });
         }
         let now_unix_ms = self.clock.now_unix_ms();
-        let mut snapshot = parse_codex_usage_json(&body, now_unix_ms)?;
+        let mut snapshot = parse_codex_usage_json(&response.bytes, now_unix_ms)?;
 
         if self.config.fetch_reset_credit_details
             && snapshot
@@ -578,16 +536,16 @@ impl OpenAiQuotaFetcher {
     /// Fetch saved Codex rate-limit reset credits from `GET /wham/rate-limit-reset-credits`.
     pub async fn fetch_codex_reset_credits(&self) -> Result<CodexResetCreditList, OpenAiError> {
         let req = self.build_codex_reset_credits_request()?;
-        let (status, body) = self.execute_json_request(req).await?;
-        if !(200..300).contains(&status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&body);
+        let response = self.execute_json_request(req).await?;
+        if !(200..300).contains(&response.status) {
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.bytes);
             return Err(OpenAiError::HttpStatus {
-                status,
+                status: response.status,
                 provider_code,
                 body_excerpt,
             });
         }
-        parse_codex_reset_credits_json(&body)
+        parse_codex_reset_credits_json(&response.bytes)
     }
 
     /// Redeem one banked Codex rate-limit reset credit via
@@ -598,33 +556,59 @@ impl OpenAiQuotaFetcher {
         redeem_request_id: &str,
     ) -> Result<CodexResetConsumeResult, OpenAiError> {
         let req = self.build_codex_reset_consume_request(credit_id, redeem_request_id)?;
-        let (status, body) = self.execute_json_request(req).await?;
-        Ok(codex::parse_codex_reset_consume_json(&body, status))
+        let response = self.execute_json_request(req).await?;
+        let payload = if response.truncated {
+            &[][..]
+        } else {
+            &response.bytes
+        };
+        Ok(codex::parse_codex_reset_consume_json(
+            payload,
+            response.status,
+        ))
     }
 
     async fn execute_json_request(
         &self,
         req: HttpBrokerRequest,
-    ) -> Result<(u16, Vec<u8>), OpenAiError> {
+    ) -> Result<QuotaHttpBody, OpenAiError> {
         let stream_resp = self
             .http_broker
             .execute_http_stream(req)
             .await
             .map_err(OpenAiError::Broker)?;
         let status = stream_resp.status;
-        let body = ResponseBody::new(stream_resp);
-        let bytes = if (200..300).contains(&status) {
-            body.read_to_end().await.map_err(OpenAiError::Broker)?
+        let mut body = ResponseBody::new(stream_resp);
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        if (200..300).contains(&status) {
+            while let Some(chunk) = body.next_chunk().await.map_err(OpenAiError::Broker)? {
+                let next_len = bytes.len().saturating_add(chunk.len());
+                if next_len > MAX_QUOTA_RESPONSE_BYTES {
+                    return Err(OpenAiError::MalformedResponse(format!(
+                        "quota response length {next_len} exceeds maximum allowed {MAX_QUOTA_RESPONSE_BYTES} bytes"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
         } else {
-            body.read_error_body().await
-        };
-        if bytes.len() > MAX_QUOTA_RESPONSE_BYTES {
-            return Err(OpenAiError::MalformedResponse(format!(
-                "quota response length {} exceeds maximum allowed {MAX_QUOTA_RESPONSE_BYTES} bytes",
-                bytes.len()
-            )));
+            while let Ok(Some(chunk)) = body.next_chunk().await {
+                let remaining = MAX_QUOTA_RESPONSE_BYTES.saturating_sub(bytes.len());
+                if chunk.len() > remaining {
+                    if let Some(prefix) = chunk.get(..remaining) {
+                        bytes.extend_from_slice(prefix);
+                    }
+                    truncated = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
         }
-        Ok((status, bytes))
+        Ok(QuotaHttpBody {
+            status,
+            bytes,
+            truncated,
+        })
     }
 
     fn wrap_broker_request(
@@ -665,6 +649,12 @@ impl OpenAiQuotaFetcher {
             capability_epoch: epochs.capability_epoch,
         }
     }
+}
+
+struct QuotaHttpBody {
+    status: u16,
+    bytes: Vec<u8>,
+    truncated: bool,
 }
 
 fn validate_reset_token(field: &str, raw: &str) -> Result<String, OpenAiError> {

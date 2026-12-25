@@ -365,7 +365,8 @@ impl OpenAiResponsesProvider {
         let connection_epoch = self.connection_epoch();
         let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
             .with_connection_epoch(connection_epoch)
-            .with_replay_store(self.replay_store.as_ref());
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(self.no_encrypted_reasoning.load(Ordering::Relaxed));
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
@@ -461,10 +462,9 @@ impl OpenAiResponsesProvider {
             let mut options = EncodeOptions::new(self.clock.now_unix_ms())
                 .with_connection_epoch(connection_epoch)
                 .with_request_options(&request_options)
+                .with_replay_store(self.replay_store.as_ref())
+                .with_omit_encrypted_reasoning(omit_reasoning)
                 .with_force_full_history_fallback(lost_response);
-            if !omit_reasoning {
-                options = options.with_replay_store(self.replay_store.as_ref());
-            }
             if let Some(resolver) = &self.contribution_resolver {
                 options = options.with_contribution_resolver(resolver.as_ref());
             }
@@ -501,7 +501,7 @@ impl OpenAiResponsesProvider {
                 lost_response = true;
             } else if encoded.uses_encrypted_reasoning() && error.is_rejected_reasoning() {
                 omit_reasoning = true;
-                include_was_rejected = encoded.verbatim_input.is_empty();
+                include_was_rejected = !encoded.has_encrypted_reasoning_input;
             } else {
                 return Err(error);
             }

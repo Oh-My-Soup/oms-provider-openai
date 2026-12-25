@@ -5,7 +5,7 @@
 use oms_auth::{
     BrokerRegistrationSpec, BrokeredCredentialHandle, ProviderId, StoredCredentialMeta,
 };
-use oms_contracts::RedirectPolicy;
+use oms_contracts::{ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
 
 use super::config::{ChatGptAccountId, CodexResponsesConfig};
 use crate::{
@@ -72,6 +72,67 @@ pub fn codex_quota_broker_registration_spec(
     )
 }
 
+/// Validated non-secret fields extracted from a Codex `oms-auth` [`BrokeredCredentialHandle`] and
+/// optional [`StoredCredentialMeta`].
+pub(crate) struct ValidatedCodexBrokeredHandle {
+    pub(crate) account_affinity: ProviderAccountAffinity,
+    pub(crate) secret_handle: SecretHandleId,
+    pub(crate) chatgpt_account_id: Option<ChatGptAccountId>,
+}
+
+/// Validate an `openai-codex` [`BrokeredCredentialHandle`] and optional [`StoredCredentialMeta`]
+/// fail-closed (`R19`, `CS-34`, `CS-85`).
+pub(crate) fn validate_codex_brokered_handle(
+    handle: &BrokeredCredentialHandle,
+    meta: Option<&StoredCredentialMeta>,
+) -> Result<ValidatedCodexBrokeredHandle, OpenAiError> {
+    if handle.provider != ProviderId::openai_codex() {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "expected brokered handle for `openai-codex`, got `{}`",
+            handle.provider
+        )));
+    }
+    if handle.provider_instance != PROVIDER_MODULE_ID {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "expected brokered handle scoped to `{PROVIDER_MODULE_ID}`, got `{}`",
+            handle.provider_instance
+        )));
+    }
+    if !handle
+        .credential_header
+        .eq_ignore_ascii_case("authorization")
+        || handle.credential_prefix.as_deref() != Some("Bearer ")
+    {
+        return Err(OpenAiError::InvalidConfig(
+            "expected brokered handle configured for `authorization` with `Bearer ` prefix"
+                .to_owned(),
+        ));
+    }
+    if let Some(stored) = meta {
+        if stored.id != handle.credential_id
+            || stored.provider != handle.provider
+            || stored.account_affinity != handle.account_affinity
+            || stored.identity_key != handle.identity_key
+        {
+            return Err(OpenAiError::InvalidConfig(
+                "stored credential metadata does not match brokered credential handle".to_owned(),
+            ));
+        }
+    }
+    let chatgpt_account_id = meta
+        .and_then(|stored| stored.account_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ChatGptAccountId::new)
+        .transpose()?;
+
+    Ok(ValidatedCodexBrokeredHandle {
+        account_affinity: handle.account_affinity.clone(),
+        secret_handle: handle.secret_handle.clone(),
+        chatgpt_account_id,
+    })
+}
+
 impl CodexResponsesConfig {
     /// Build a [`CodexResponsesConfig`] from a brokered `oms-auth` [`BrokeredCredentialHandle`]
     /// and optional non-secret [`StoredCredentialMeta`] (`R19`).
@@ -90,52 +151,9 @@ impl CodexResponsesConfig {
         handle: &BrokeredCredentialHandle,
         meta: Option<&StoredCredentialMeta>,
     ) -> Result<Self, OpenAiError> {
-        if handle.provider != ProviderId::openai_codex() {
-            return Err(OpenAiError::InvalidConfig(format!(
-                "expected brokered handle for `openai-codex`, got `{}`",
-                handle.provider
-            )));
-        }
-        if handle.provider_instance != PROVIDER_MODULE_ID {
-            return Err(OpenAiError::InvalidConfig(format!(
-                "expected brokered handle scoped to `{PROVIDER_MODULE_ID}`, got `{}`",
-                handle.provider_instance
-            )));
-        }
-        if !handle
-            .credential_header
-            .eq_ignore_ascii_case("authorization")
-            || handle.credential_prefix.as_deref() != Some("Bearer ")
-        {
-            return Err(OpenAiError::InvalidConfig(
-                "expected brokered handle configured for `authorization` with `Bearer ` prefix"
-                    .to_owned(),
-            ));
-        }
-        if let Some(stored) = meta {
-            if stored.id != handle.credential_id
-                || stored.provider != handle.provider
-                || stored.account_affinity != handle.account_affinity
-                || stored.identity_key != handle.identity_key
-            {
-                return Err(OpenAiError::InvalidConfig(
-                    "stored credential metadata does not match brokered credential handle"
-                        .to_owned(),
-                ));
-            }
-        }
-        let mut config = Self::new(
-            model,
-            handle.account_affinity.clone(),
-            handle.secret_handle.clone(),
-        );
-        if let Some(account_id_raw) = meta
-            .and_then(|stored| stored.account_id.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            config.chatgpt_account_id = Some(ChatGptAccountId::new(account_id_raw)?);
-        }
+        let validated = validate_codex_brokered_handle(handle, meta)?;
+        let mut config = Self::new(model, validated.account_affinity, validated.secret_handle);
+        config.chatgpt_account_id = validated.chatgpt_account_id;
         config.validate()?;
         Ok(config)
     }
@@ -148,9 +166,9 @@ fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
         ));
     }
     let trimmed = url.trim();
-    if trimmed.contains('\\') {
+    if trimmed.bytes().any(|byte| byte <= 0x20 || byte == 0x7F) || trimmed.contains('\\') {
         return Err(OpenAiError::InvalidConfig(
-            "Codex endpoint URL must not contain backslash characters".to_owned(),
+            "Codex endpoint URL must not contain whitespace or backslash characters".to_owned(),
         ));
     }
     let (scheme, remainder) = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -162,10 +180,10 @@ fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
             "Codex endpoint URL must start with https:// or http://".to_owned(),
         ));
     };
-    let (authority, raw_path) = match remainder.find('/') {
-        Some(slash_idx) => (
-            remainder.get(..slash_idx).unwrap_or_default(),
-            remainder.get(slash_idx..).unwrap_or("/"),
+    let (authority, raw_rest) = match remainder.find(['/', '?', '#']) {
+        Some(delim_idx) => (
+            remainder.get(..delim_idx).unwrap_or_default(),
+            remainder.get(delim_idx..).unwrap_or_default(),
         ),
         None => (remainder, "/"),
     };
@@ -174,7 +192,13 @@ fn split_origin_and_path(url: &str) -> Result<(String, String), OpenAiError> {
             "Codex endpoint URL must contain a valid host without embedded userinfo".to_owned(),
         ));
     }
-    let path_only = raw_path
+    if !raw_rest.starts_with('/') {
+        return Err(OpenAiError::InvalidConfig(
+            "Codex endpoint URL must include a path starting with `/` before any query or fragment"
+                .to_owned(),
+        ));
+    }
+    let path_only = raw_rest
         .split(['?', '#'])
         .next()
         .filter(|path| !path.is_empty())

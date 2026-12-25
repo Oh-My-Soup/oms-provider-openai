@@ -62,9 +62,12 @@ pub struct EncodeOptions<'a> {
     pub image_detail: Option<ImageDetail>,
     /// Optional additive request options (`ServiceTier`, `CacheRetention`, `SamplingParams`).
     pub request_options: Option<&'a ModelRequestOptions>,
-    /// Store with the encrypted reasoning items. Without it, the request neither asks for them nor
-    /// has any.
+    /// Store with replay payloads (encrypted reasoning and native compaction attachments).
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    /// Omit `include: ["reasoning.encrypted_content"]` and replayed encrypted reasoning items
+    /// while preserving [`oms_contracts::ReplayMode::NativeCompaction`] replay from
+    /// `replay_store`.
+    pub omit_encrypted_reasoning: bool,
     /// Send the full history even when the continuation is valid, because the server lost the
     /// response.
     pub force_full_history_fallback: bool,
@@ -80,6 +83,7 @@ impl<'a> EncodeOptions<'a> {
             image_detail: None,
             request_options: None,
             replay_store: None,
+            omit_encrypted_reasoning: false,
             force_full_history_fallback: false,
         }
     }
@@ -114,6 +118,11 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
         self.replay_store = Some(store);
+        self
+    }
+
+    pub const fn with_omit_encrypted_reasoning(mut self, omit: bool) -> Self {
+        self.omit_encrypted_reasoning = omit;
         self
     }
 
@@ -176,8 +185,11 @@ pub enum FallbackReason {
 pub struct EncodedResponsesRequest {
     /// Serialized `OpenAI` Responses JSON request body.
     pub body: Value,
-    /// Exact JSON text of the encrypted reasoning items in `body["input"]`, by index.
+    /// Exact JSON text of verbatim items (encrypted reasoning or native compaction) in
+    /// `body["input"]`, by index.
     pub verbatim_input: BTreeMap<usize, String>,
+    /// Whether `body["input"]` contains at least one replayed encrypted reasoning item.
+    pub(crate) has_encrypted_reasoning_input: bool,
     /// Whether incremental continuation or full canonical fallback was selected.
     pub strategy: RequestReplayStrategy,
     /// Projection digest covering ALL messages currently in `plan.messages`, used
@@ -199,9 +211,9 @@ impl EncodedResponsesRequest {
             .map_err(|error| OpenAiError::Json(error.to_string()))
     }
 
-    /// Whether the request asks for encrypted reasoning or contains some.
+    /// Whether the request asks for encrypted reasoning or contains replayed encrypted reasoning.
     pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
-        self.body.get("include").is_some() || !self.verbatim_input.is_empty()
+        self.body.get("include").is_some() || self.has_encrypted_reasoning_input
     }
 }
 
@@ -352,7 +364,10 @@ pub fn encode_responses_request_with_options(
 
     // The server has the reasoning of the turns before a continuation.
     let reasoning_items = match options.replay_store {
-        Some(store) if strategy != RequestReplayStrategy::Continuation => {
+        Some(store)
+            if strategy != RequestReplayStrategy::Continuation
+                && !options.omit_encrypted_reasoning =>
+        {
             load_reasoning_items(plan, &compat_key, store)
         }
         _ => HashMap::new(),
@@ -475,7 +490,7 @@ pub fn encode_responses_request_with_options(
     {
         body.insert("reasoning".to_owned(), json!({ "effort": effort }));
         // Models without reasoning reject this field.
-        if options.replay_store.is_some() {
+        if options.replay_store.is_some() && !options.omit_encrypted_reasoning {
             body.insert("include".to_owned(), json!([INCLUDE_ENCRYPTED_REASONING]));
         }
     }
@@ -497,6 +512,7 @@ pub fn encode_responses_request_with_options(
     Ok(EncodedResponsesRequest {
         body: Value::Object(body),
         verbatim_input: input.verbatim,
+        has_encrypted_reasoning_input: input.has_encrypted_reasoning,
         strategy,
         next_projection_digest,
         covered_entries,
@@ -536,8 +552,10 @@ pub(crate) fn build_responses_compaction_input_and_instructions(
     );
 
     let reasoning_items = match options.replay_store {
-        Some(store) => load_reasoning_items(plan, compat_key, store),
-        None => HashMap::new(),
+        Some(store) if !options.omit_encrypted_reasoning => {
+            load_reasoning_items(plan, compat_key, store)
+        }
+        _ => HashMap::new(),
     };
 
     let mut input = InputItems::default();

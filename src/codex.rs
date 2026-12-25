@@ -29,6 +29,8 @@ use std::fmt;
 use async_trait::async_trait;
 
 #[cfg(feature = "oms-auth")]
+pub(crate) use self::auth::validate_codex_brokered_handle;
+#[cfg(feature = "oms-auth")]
 pub use self::auth::{codex_broker_registration_spec, codex_quota_broker_registration_spec};
 pub use self::{
     compaction::{

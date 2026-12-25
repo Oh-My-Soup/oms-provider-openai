@@ -18,6 +18,8 @@ pub(crate) struct InputItems {
     pub(crate) items: Vec<Value>,
     /// Exact JSON text of the items that must be sent as the API returned them, by index.
     pub(crate) verbatim: BTreeMap<usize, String>,
+    /// Whether at least one replayed encrypted reasoning item was pushed into `items`.
+    pub(crate) has_encrypted_reasoning: bool,
 }
 
 impl InputItems {
@@ -34,6 +36,12 @@ impl InputItems {
             .map_err(|error| OpenAiError::Json(error.to_string()))?;
         self.verbatim.insert(self.items.len(), item_json.to_owned());
         self.items.push(item);
+        Ok(())
+    }
+
+    pub(crate) fn push_verbatim_reasoning(&mut self, item_json: &str) -> Result<(), OpenAiError> {
+        self.push_verbatim(item_json)?;
+        self.has_encrypted_reasoning = true;
         Ok(())
     }
 
@@ -115,7 +123,7 @@ impl<'a> AssistantSegment<'a> {
             return Ok(());
         }
         for item_json in self.reasoning_items {
-            input.push_verbatim(item_json)?;
+            input.push_verbatim_reasoning(item_json)?;
         }
         if !self.text_parts.is_empty() {
             input.items.push(json!({

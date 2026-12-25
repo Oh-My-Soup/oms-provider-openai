@@ -66,7 +66,11 @@ pub(crate) fn load_native_compaction_prefix(
             continue;
         }
 
-        let consumed_len = match_compaction_attachment_prefix(plan, &attachment.covered_entries)?;
+        let Some(consumed_len) =
+            match_compaction_attachment_prefix(plan, &attachment.covered_entries)
+        else {
+            continue;
+        };
         let covered_len = attachment.covered_entries.len();
 
         let should_consider = best_match

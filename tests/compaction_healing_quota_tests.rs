@@ -9,7 +9,10 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Write as _,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,11 +29,12 @@ use oms_provider_openai::{
     DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT,
     DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, HarmonySurface,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_OPENAI_PROMPT_CACHE_KEY_LEN,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiQuotaFetcher,
-    OpenAiQuotaFetcherConfig, OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID,
-    ParseContext, QuotaSource, QuotaStatus, QuotaUnit, ReplayPayloadStore, ResponsesCompactionItem,
-    ResponsesCompactionOptions, ResponsesCompactionReplayPayload, RetryPolicy, RetrySleeper,
-    StreamGuardConfig, ThinkingLoopConfig, ThinkingLoopKind, codex_headers,
+    MAX_QUOTA_RESPONSE_BYTES, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
+    OpenAiError, OpenAiQuotaFetcher, OpenAiQuotaFetcherConfig, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, PROVIDER_MODULE_ID, ParseContext, QuotaSource, QuotaStatus, QuotaUnit,
+    ReplayPayloadStore, ResponsesCompactionItem, ResponsesCompactionOptions,
+    ResponsesCompactionReplayPayload, RetryPolicy, RetrySleeper, StreamGuardConfig,
+    ThinkingLoopConfig, ThinkingLoopKind, codex_headers,
     encode_codex_responses_request_with_options, encode_responses_compaction_request,
     encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
     normalize_canonical_codex_usage_base_url, normalize_openai_prompt_cache_key,
@@ -1960,7 +1964,630 @@ async fn codex_quota_fetcher_integrates_with_oms_auth_brokered_handle_without_ex
         Some("acct_quota_oms_auth_7")
     );
 
+    // Deduplicated brokered-handle validation rejects mismatched provider, scope, header, prefix,
+    // and credential metadata on OpenAiQuotaFetcherConfig too.
+    let mut wrong_provider = handle.clone();
+    wrong_provider.provider = ProviderId::anthropic();
+    assert!(matches!(
+        OpenAiQuotaFetcherConfig::from_brokered_handle(&wrong_provider, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+    let mut wrong_scope = handle.clone();
+    wrong_scope.provider_instance = "oms/provider-other".to_owned();
+    assert!(matches!(
+        OpenAiQuotaFetcherConfig::from_brokered_handle(&wrong_scope, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+    let mut wrong_prefix = handle.clone();
+    wrong_prefix.credential_prefix = Some("Basic ".to_owned());
+    assert!(matches!(
+        OpenAiQuotaFetcherConfig::from_brokered_handle(&wrong_prefix, Some(&meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+    let mut mismatched_meta = meta.clone();
+    mismatched_meta.account_affinity = ProviderAccountAffinity::new("other-quota-acct").unwrap();
+    assert!(matches!(
+        OpenAiQuotaFetcherConfig::from_brokered_handle(&handle, Some(&mismatched_meta)),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
     // Windows safety: explicitly drop SQLite handle before temp directory removal.
     drop(store);
     drop(temp_root);
+}
+
+// ============================================================================
+// Verifier Remediation Regression Tests
+// ============================================================================
+
+#[test]
+fn native_compaction_replay_skips_non_matching_attachments_to_select_matching_checkpoint() {
+    let affinity = ProviderAccountAffinity::new("acct-multi-compact").unwrap();
+    let handle = SecretHandleId::new("handle-multi-compact").unwrap();
+    let cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        affinity,
+        handle,
+    );
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let encode_opts = EncodeOptions::new(1_700_000_000_000).with_replay_store(&replay_store);
+
+    let persist_compaction = |entries: Vec<CanonicalMessage>, turn: u64, item_json: &str| {
+        let mut plan = sample_plan(entries);
+        plan.turn_id = TurnId::new(turn);
+        let encoded = encode_responses_compaction_request(
+            &cfg,
+            &plan,
+            &encode_opts,
+            &ResponsesCompactionOptions::new(),
+        )
+        .unwrap();
+        let body = format!(r#"{{"id":"resp_cmp_{turn}","output":[{item_json}]}}"#);
+        parse_responses_compaction_response(
+            body.as_bytes(),
+            TurnId::new(turn),
+            &encoded,
+            Some(&replay_store),
+        )
+        .unwrap()
+        .replay_attachment
+        .expect("compaction attachment persisted")
+    };
+
+    let earlier_item =
+        r#"{"type":"compaction", "id":"cmp_earlier", "encrypted_content":"enc_earlier_v1"}"#;
+    let newer_item =
+        r#"{"type":"compaction", "id":"cmp_newer", "encrypted_content":"enc_newer_v2"}"#;
+    let stale_branch_item =
+        r#"{"type":"compaction", "id":"cmp_stale", "encrypted_content":"enc_stale_branch"}"#;
+
+    let earlier_attachment = persist_compaction(
+        vec![user_message(1, "Turn 1"), assistant_message(2, "Reply 1")],
+        1,
+        earlier_item,
+    );
+    let newer_attachment = persist_compaction(
+        vec![
+            user_message(1, "Turn 1"),
+            assistant_message(2, "Reply 1"),
+            user_message(3, "Turn 2"),
+            assistant_message(4, "Reply 2"),
+        ],
+        2,
+        newer_item,
+    );
+    let stale_branch_attachment = persist_compaction(
+        vec![
+            user_message(90, "Other branch"),
+            assistant_message(91, "Other branch reply"),
+        ],
+        3,
+        stale_branch_item,
+    );
+
+    // Pruned transcript starting at entry 5 (parent_entry_id == Some(4)):
+    // Earlier/stale non-matching attachments before OR after `newer_attachment` must never abort
+    // the search or discard `best_match`.
+    for ordering in [
+        vec![earlier_attachment.clone(), newer_attachment.clone()],
+        vec![newer_attachment.clone(), earlier_attachment.clone()],
+        vec![
+            stale_branch_attachment.clone(),
+            earlier_attachment.clone(),
+            newer_attachment.clone(),
+        ],
+        vec![
+            newer_attachment.clone(),
+            stale_branch_attachment.clone(),
+            earlier_attachment.clone(),
+        ],
+    ] {
+        let mut pruned_plan = sample_plan(vec![user_message(5, "Follow-up after prune")]);
+        pruned_plan.replay_attachments = ordering;
+        let encoded =
+            encode_responses_request_with_options(&cfg, &pruned_plan, &encode_opts).unwrap();
+        let raw = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        assert!(
+            raw.contains(newer_item),
+            "pruned transcript must replay matching newer compaction verbatim: {raw}"
+        );
+        assert!(!raw.contains("cmp_earlier"));
+        assert!(!raw.contains("cmp_stale"));
+        assert!(raw.contains("Follow-up after prune"));
+    }
+
+    // Unpruned transcript [1..=5] with a stale/branch attachment placed before OR after valid
+    // prefix attachments must still select the most comprehensive matching attachment [1..=4].
+    for ordering in [
+        vec![
+            stale_branch_attachment.clone(),
+            earlier_attachment.clone(),
+            newer_attachment.clone(),
+        ],
+        vec![
+            newer_attachment,
+            stale_branch_attachment,
+            earlier_attachment,
+        ],
+    ] {
+        let mut full_plan = sample_plan(vec![
+            user_message(1, "Turn 1"),
+            assistant_message(2, "Reply 1"),
+            user_message(3, "Turn 2"),
+            assistant_message(4, "Reply 2"),
+            user_message(5, "Follow-up unpruned"),
+        ]);
+        full_plan.replay_attachments = ordering;
+        let encoded =
+            encode_responses_request_with_options(&cfg, &full_plan, &encode_opts).unwrap();
+        let raw = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        assert!(
+            raw.contains(newer_item),
+            "unpruned transcript must select most comprehensive matching compaction: {raw}"
+        );
+        assert!(!raw.contains("Turn 1"));
+        assert!(!raw.contains("Turn 2"));
+        assert!(raw.contains("Follow-up unpruned"));
+    }
+}
+
+#[tokio::test]
+async fn omitting_encrypted_reasoning_preserves_native_compaction_replay_and_avoids_false_fallback()
+{
+    let sse_headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+    let json_headers = BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+    let ok_sse = |id: &str| {
+        format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\",\"status\":\"in_progress\"}}}}\n\n\
+event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}}\n\n\
+event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{id}\",\"status\":\"completed\"}}}}\n\n"
+        )
+    };
+    let verbatim_compaction =
+        r#"{"type":"compaction", "id":"cmp_persist_1", "encrypted_content":"enc_cmp_persist"}"#;
+    let verbatim_reasoning = r#"{"type":"reasoning", "id":"rs_post_1", "summary":[{"type":"summary_text","text":"Step"}], "encrypted_content":"enc_rs_post"}"#;
+
+    let affinity = ProviderAccountAffinity::new("acct-reasoning-compaction").unwrap();
+    let handle = SecretHandleId::new("handle-reasoning-compaction").unwrap();
+    let reasoning_cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        affinity.clone(),
+        handle.clone(),
+    )
+    .with_reasoning_effort("high")
+    .with_retry_policy(RetryPolicy::no_retry());
+
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let base_plan = sample_plan(vec![
+        user_message(1, "Old user turn"),
+        assistant_message(2, "Old assistant turn"),
+    ]);
+    let compact_encoded = encode_responses_compaction_request(
+        &reasoning_cfg,
+        &base_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(replay_store.as_ref()),
+        &ResponsesCompactionOptions::new(),
+    )
+    .unwrap();
+    let compaction_attachment = parse_responses_compaction_response(
+        format!(r#"{{"id":"resp_cmp_p","output":[{verbatim_compaction}]}}"#).as_bytes(),
+        TurnId::new(1),
+        &compact_encoded,
+        Some(replay_store.as_ref()),
+    )
+    .unwrap()
+    .replay_attachment
+    .unwrap();
+
+    // 1. After a model rejects `include: ["reasoning.encrypted_content"]`, the provider sets
+    // `no_encrypted_reasoning = true`, yet subsequent turns MUST still replay `NativeCompaction`
+    // items verbatim from `replay_store`.
+    let unsupported_err =
+        br#"{"error":{"message":"Encrypted content is not supported with this model."}}"#.to_vec();
+    let broker_1 = Arc::new(QueuedBroker::new(vec![
+        (400, json_headers.clone(), unsupported_err.clone()),
+        (200, sse_headers.clone(), ok_sse("resp_no_inc").into_bytes()),
+        (
+            200,
+            sse_headers.clone(),
+            ok_sse("resp_compacted_kept").into_bytes(),
+        ),
+    ]));
+    let provider_1 = OpenAiResponsesProvider::new(reasoning_cfg.clone(), broker_1.clone())
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_100)))
+        .with_replay_store(replay_store.clone());
+
+    let (tx, _rx) = mpsc::channel(16);
+    provider_1
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Probe model")]), tx)
+        .await
+        .unwrap();
+
+    let mut pruned_plan = sample_plan(vec![user_message(3, "Continue compacted session")]);
+    pruned_plan.turn_id = TurnId::new(2);
+    pruned_plan.replay_attachments = vec![compaction_attachment.clone()];
+    let (tx, _rx) = mpsc::channel(16);
+    provider_1
+        .stream_turn_typed(pruned_plan.clone(), tx)
+        .await
+        .unwrap();
+
+    let captured_1 = broker_1.captured();
+    assert_eq!(captured_1.len(), 3);
+    let turn_2_body = String::from_utf8(captured_1[2].body.clone()).unwrap();
+    assert!(
+        !turn_2_body.contains("\"include\""),
+        "turn 2 must keep omitting reasoning include: {turn_2_body}"
+    );
+    assert!(
+        turn_2_body.contains(verbatim_compaction),
+        "turn 2 must still replay NativeCompaction verbatim when no_encrypted_reasoning is set: {turn_2_body}"
+    );
+    assert!(turn_2_body.contains("Continue compacted session"));
+
+    // 2. A turn carrying ONLY a `NativeCompaction` item in `verbatim_input` (no `include`, no
+    // encrypted reasoning items) MUST NOT falsely trigger reasoning fallback on a 400 matching
+    // `is_rejected_reasoning()`, and MUST NOT retry without `replay_store` / drop history.
+    let no_reasoning_cfg = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        affinity,
+        handle,
+    )
+    .with_retry_policy(RetryPolicy::no_retry());
+    let compaction_400 = br#"{"error":{"code":"invalid_encrypted_content","message":"Compaction encrypted item rejected"}}"#.to_vec();
+    let broker_2 = Arc::new(QueuedBroker::new(vec![(
+        400,
+        json_headers.clone(),
+        compaction_400,
+    )]));
+    let provider_2 = OpenAiResponsesProvider::new(no_reasoning_cfg, broker_2.clone())
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_200)))
+        .with_replay_store(replay_store.clone());
+    let (tx, _rx) = mpsc::channel(16);
+    let err = provider_2
+        .stream_turn_typed(pruned_plan.clone(), tx)
+        .await
+        .expect_err("400 on compaction-only turn must surface without dropping compacted history");
+    assert!(matches!(err, OpenAiError::HttpStatus { status: 400, .. }));
+    assert_eq!(
+        broker_2.captured().len(),
+        1,
+        "provider must not retry without replay_store when only NativeCompaction is in verbatim_input"
+    );
+
+    // 3. When a turn carries BOTH `include: ["reasoning.encrypted_content"]` AND a
+    // `NativeCompaction` item (but NO encrypted reasoning input items), rejecting `include`
+    // retries once without `include`, keeps `NativeCompaction`, AND remembers
+    // `no_encrypted_reasoning = true` for subsequent turns.
+    let broker_3 = Arc::new(QueuedBroker::new(vec![
+        (400, json_headers.clone(), unsupported_err),
+        (
+            200,
+            sse_headers.clone(),
+            ok_sse("resp_retry_kept_cmp").into_bytes(),
+        ),
+        (
+            200,
+            sse_headers.clone(),
+            ok_sse("resp_next_no_inc").into_bytes(),
+        ),
+    ]));
+    let provider_3 = OpenAiResponsesProvider::new(reasoning_cfg.clone(), broker_3.clone())
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_300)))
+        .with_replay_store(replay_store.clone());
+    let (tx, _rx) = mpsc::channel(16);
+    provider_3
+        .stream_turn_typed(pruned_plan.clone(), tx)
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    provider_3
+        .stream_turn_typed(pruned_plan.clone(), tx)
+        .await
+        .unwrap();
+
+    let captured_3 = broker_3.captured();
+    assert_eq!(captured_3.len(), 3);
+    let first_raw = String::from_utf8(captured_3[0].body.clone()).unwrap();
+    let retry_raw = String::from_utf8(captured_3[1].body.clone()).unwrap();
+    let next_raw = String::from_utf8(captured_3[2].body.clone()).unwrap();
+    assert!(first_raw.contains("\"include\"") && first_raw.contains(verbatim_compaction));
+    assert!(!retry_raw.contains("\"include\"") && retry_raw.contains(verbatim_compaction));
+    assert!(
+        !next_raw.contains("\"include\"") && next_raw.contains(verbatim_compaction),
+        "provider must remember no_encrypted_reasoning even though compaction occupied verbatim_input"
+    );
+
+    // 4. When a turn carries BOTH `NativeCompaction` AND a replayed encrypted reasoning item,
+    // rejecting the reasoning item omits only reasoning + `include`, preserves `NativeCompaction`,
+    // and keeps `no_encrypted_reasoning = false` so the next turn asks for `include` again.
+    let reasoning_turn_sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_rs_gen\",\"status\":\"in_progress\"}}}}\n\n\
+event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{verbatim_reasoning}}}\n\n\
+event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Post-compaction answer\"}}\n\n\
+event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_rs_gen\",\"status\":\"completed\"}}}}\n\n"
+    );
+    let bad_item_400 = br#"{"error":{"code":"invalid_encrypted_content","message":"Item rs_post_1 could not be verified"}}"#.to_vec();
+    let broker_4 = Arc::new(QueuedBroker::new(vec![
+        (200, sse_headers.clone(), reasoning_turn_sse.into_bytes()),
+        (400, json_headers, bad_item_400),
+        (
+            200,
+            sse_headers.clone(),
+            ok_sse("resp_rs_retried").into_bytes(),
+        ),
+        (200, sse_headers, ok_sse("resp_rs_reasked").into_bytes()),
+    ]));
+    let provider_4 = OpenAiResponsesProvider::new(reasoning_cfg, broker_4.clone())
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_400)))
+        .with_replay_store(replay_store.clone());
+
+    let (tx, _rx) = mpsc::channel(16);
+    let post_turn = provider_4.stream_turn_typed(pruned_plan, tx).await.unwrap();
+
+    let mut combined_plan = sample_plan(vec![
+        user_message(3, "Continue compacted session"),
+        CanonicalMessage {
+            entry_id: 4,
+            parent_entry_id: Some(3),
+            turn_id: TurnId::new(2),
+            role: MessageRole::Assistant,
+            content: post_turn.assistant_content,
+            created_at_unix_ms: 1_700_000_000_401,
+            injection_receipts: Vec::new(),
+        },
+        user_message(5, "Next question"),
+    ]);
+    combined_plan.turn_id = TurnId::new(3);
+    combined_plan.replay_attachments = vec![compaction_attachment];
+    combined_plan
+        .replay_attachments
+        .extend(post_turn.replay_attachments);
+
+    let (tx, _rx) = mpsc::channel(16);
+    provider_4
+        .stream_turn_typed(combined_plan.clone(), tx)
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    provider_4
+        .stream_turn_typed(combined_plan, tx)
+        .await
+        .unwrap();
+
+    let captured_4 = broker_4.captured();
+    assert_eq!(captured_4.len(), 4);
+    let combined_initial = String::from_utf8(captured_4[1].body.clone()).unwrap();
+    let combined_retry = String::from_utf8(captured_4[2].body.clone()).unwrap();
+    let combined_later = String::from_utf8(captured_4[3].body.clone()).unwrap();
+    assert!(
+        combined_initial.contains(verbatim_compaction)
+            && combined_initial.contains(verbatim_reasoning)
+            && combined_initial.contains("\"include\"")
+    );
+    assert!(
+        combined_retry.contains(verbatim_compaction)
+            && !combined_retry.contains("rs_post_1")
+            && !combined_retry.contains("\"include\""),
+        "reasoning item retry must keep NativeCompaction verbatim while dropping reasoning: {combined_retry}"
+    );
+    assert!(
+        combined_later.contains("\"include\"") && combined_later.contains(verbatim_compaction),
+        "single-item reasoning refusal must not permanently disable reasoning include"
+    );
+}
+
+struct StreamedQuotaReply {
+    status: u16,
+    chunks: Vec<Vec<u8>>,
+    chunks_delivered: Arc<AtomicUsize>,
+}
+
+struct ChunkedQuotaBroker {
+    replies: Mutex<VecDeque<StreamedQuotaReply>>,
+}
+
+impl ChunkedQuotaBroker {
+    fn new(replies: Vec<StreamedQuotaReply>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ChunkedQuotaBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("expected streaming path".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("ChunkedQuotaBroker ran out of replies");
+        let (tx, rx) = mpsc::channel(1);
+        let delivered = Arc::clone(&reply.chunks_delivered);
+        let chunks = reply.chunks;
+        tokio::spawn(async move {
+            for chunk in chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+                delivered.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        Ok(HttpBrokerStreamResponse {
+            status: reply.status,
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+#[tokio::test]
+async fn quota_fetcher_enforces_streaming_size_limit_before_buffering_and_preserves_http_error_status()
+ {
+    let chunk_size = 64 * 1024;
+    let total_oversized_chunks = 64; // 4 MiB total (> 1 MiB limit, < 32 MiB SSE limit)
+
+    let delivered_200 = Arc::new(AtomicUsize::new(0));
+    let oversized_200_chunks: Vec<Vec<u8>> = (0..total_oversized_chunks)
+        .map(|_| vec![b' '; chunk_size])
+        .collect();
+
+    // Valid 200 payload padded to exact MAX_QUOTA_RESPONSE_BYTES must succeed.
+    let base_valid = br#"{"plan_type":"pro","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}"#;
+    let mut exact_limit_body = base_valid.to_vec();
+    exact_limit_body.resize(MAX_QUOTA_RESPONSE_BYTES, b' ');
+    let exact_chunks: Vec<Vec<u8>> = exact_limit_body
+        .chunks(chunk_size)
+        .map(<[u8]>::to_vec)
+        .collect();
+
+    // Oversized 502 error response must preserve HTTP 502 status instead of MalformedResponse.
+    let delivered_502 = Arc::new(AtomicUsize::new(0));
+    let mut error_502_chunks = vec![b"<html><body>Bad Gateway from upstream ".to_vec()];
+    for _ in 0..total_oversized_chunks {
+        error_502_chunks.push(vec![b'E'; chunk_size]);
+    }
+
+    // Oversized 504 error on reset-credits listing must also preserve HTTP 504 status.
+    let delivered_504 = Arc::new(AtomicUsize::new(0));
+    let mut error_504_chunks = vec![b"Gateway Timeout on reset credits ".to_vec()];
+    for _ in 0..total_oversized_chunks {
+        error_504_chunks.push(vec![b'T'; chunk_size]);
+    }
+
+    // Oversized 503 error on consume endpoint starting with `{"code":"reset"}` padded past 1 MiB
+    // must NOT be misparsed as ok/reset and must preserve HTTP status 503.
+    let delivered_503 = Arc::new(AtomicUsize::new(0));
+    let mut error_503_chunks = vec![br#"{"code":"reset"}"#.to_vec()];
+    for _ in 0..total_oversized_chunks {
+        error_503_chunks.push(vec![b' '; chunk_size]);
+    }
+
+    let broker = Arc::new(ChunkedQuotaBroker::new(vec![
+        StreamedQuotaReply {
+            status: 200,
+            chunks: oversized_200_chunks,
+            chunks_delivered: Arc::clone(&delivered_200),
+        },
+        StreamedQuotaReply {
+            status: 200,
+            chunks: exact_chunks,
+            chunks_delivered: Arc::new(AtomicUsize::new(0)),
+        },
+        StreamedQuotaReply {
+            status: 502,
+            chunks: error_502_chunks,
+            chunks_delivered: Arc::clone(&delivered_502),
+        },
+        StreamedQuotaReply {
+            status: 504,
+            chunks: error_504_chunks,
+            chunks_delivered: Arc::clone(&delivered_504),
+        },
+        StreamedQuotaReply {
+            status: 503,
+            chunks: error_503_chunks,
+            chunks_delivered: Arc::clone(&delivered_503),
+        },
+    ]));
+
+    let cfg = OpenAiQuotaFetcherConfig::new(
+        ProviderAccountAffinity::new("acct-quota-bounds").unwrap(),
+        SecretHandleId::new("handle-quota-bounds").unwrap(),
+    );
+    let fetcher = OpenAiQuotaFetcher::new(cfg, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+
+    // 1. Oversized 200 fails closed with MalformedResponse and stops pulling chunks well before EOF.
+    let oversized_err = fetcher
+        .fetch_codex_usage()
+        .await
+        .expect_err("oversized 200 quota response must fail closed");
+    assert!(matches!(oversized_err, OpenAiError::MalformedResponse(_)));
+    assert!(
+        delivered_200.load(Ordering::Relaxed) <= 19,
+        "reader must abort once MAX_QUOTA_RESPONSE_BYTES is exceeded instead of draining full 4 MiB body (delivered={})",
+        delivered_200.load(Ordering::Relaxed)
+    );
+
+    // 2. Exact MAX_QUOTA_RESPONSE_BYTES 200 response parses cleanly.
+    let exact_snap = fetcher.fetch_codex_usage().await.unwrap();
+    assert_eq!(exact_snap.plan_type.as_deref(), Some("pro"));
+
+    // 3. Oversized 502 preserves HTTP 502 status & scrubbed body excerpt, and bounds memory/reads.
+    let err_502 = fetcher
+        .fetch_codex_usage()
+        .await
+        .expect_err("502 error response must return HttpStatus");
+    match err_502 {
+        OpenAiError::HttpStatus {
+            status,
+            body_excerpt,
+            ..
+        } => {
+            assert_eq!(status, 502);
+            assert!(body_excerpt.contains("Bad Gateway from upstream"));
+        }
+        other => panic!("expected HttpStatus(502), got {other:?}"),
+    }
+    assert!(
+        delivered_502.load(Ordering::Relaxed) <= 20,
+        "oversized error reader must stop once MAX_QUOTA_RESPONSE_BYTES is reached (delivered={})",
+        delivered_502.load(Ordering::Relaxed)
+    );
+
+    // 4. Oversized 504 on fetch_codex_reset_credits preserves HTTP 504 status.
+    let err_504 = fetcher
+        .fetch_codex_reset_credits()
+        .await
+        .expect_err("504 error response must return HttpStatus");
+    match err_504 {
+        OpenAiError::HttpStatus {
+            status,
+            body_excerpt,
+            ..
+        } => {
+            assert_eq!(status, 504);
+            assert!(body_excerpt.contains("Gateway Timeout on reset credits"));
+        }
+        other => panic!("expected HttpStatus(504), got {other:?}"),
+    }
+    assert!(
+        delivered_504.load(Ordering::Relaxed) <= 20,
+        "oversized reset-credits error reader must stop once MAX_QUOTA_RESPONSE_BYTES is reached (delivered={})",
+        delivered_504.load(Ordering::Relaxed)
+    );
+
+    // 5. Oversized 503 on consume endpoint preserves status 503 without parsing truncated JSON.
+    let consume_503 = fetcher
+        .consume_codex_reset_credit("cred_oversized", "req_oversized")
+        .await
+        .unwrap();
+    assert!(!consume_503.ok);
+    assert_eq!(consume_503.status, 503);
+    assert_eq!(consume_503.code, "http_503");
+    assert!(
+        delivered_503.load(Ordering::Relaxed) <= 20,
+        "oversized consume error reader must stop once MAX_QUOTA_RESPONSE_BYTES is reached (delivered={})",
+        delivered_503.load(Ordering::Relaxed)
+    );
 }

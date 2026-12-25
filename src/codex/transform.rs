@@ -378,8 +378,10 @@ pub(super) fn build_codex_input_and_instructions(
     );
 
     let reasoning_items = match options.replay_store {
-        Some(store) => load_reasoning_items(plan, compat_key, store),
-        None => HashMap::new(),
+        Some(store) if !options.omit_encrypted_reasoning => {
+            load_reasoning_items(plan, compat_key, store)
+        }
+        _ => HashMap::new(),
     };
 
     let mut input = InputItems::default();

@@ -20,7 +20,7 @@ use super::{
     },
 };
 use crate::{
-    config::PROVIDER_MODULE_ID,
+    config::{PROVIDER_MODULE_ID, normalize_openai_prompt_cache_key},
     encode::{EncodeOptions, input_items::serialize_body},
     error::OpenAiError,
     parse::parse_token_usage,
@@ -184,10 +184,14 @@ pub fn encode_codex_compaction_request(
 
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(model.clone()));
-    if let Some(ref routing_key) = plan.cache_routing_key {
+    if let Some(prompt_cache_key) = plan
+        .cache_routing_key
+        .as_ref()
+        .and_then(|routing_key| normalize_openai_prompt_cache_key(routing_key.as_str()))
+    {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(routing_key.as_str().to_owned()),
+            Value::String(prompt_cache_key),
         );
     }
 
