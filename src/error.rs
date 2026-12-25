@@ -1,11 +1,14 @@
 //! Error definitions for `oms-provider-openai` (RFC-0001 §4.4 Slot 1, B4, R19).
 
+use std::time::Duration;
+
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::MalformedCorrelationKind;
 use oms_provider_support::{
     HarmonyLeakDetection, ImageEncodeError, LogicalCallIdsExhausted, ResponseFrameError,
-    StreamReceiverClosed, ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution,
-    WireCallIdConflict, scrub_error_label,
+    RetryableHttpOutcome, StreamReceiverClosed, ThinkingLoopDetection, ThinkingLoopKind,
+    UnresolvedContribution, WireCallIdConflict, classify_retryable_status,
+    provider_rejected_from_http_outcome, scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -42,6 +45,8 @@ pub enum OpenAiError {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Provider emitted an explicit `response.failed` or `error` event.
@@ -136,6 +141,7 @@ impl OpenAiError {
                 status: status @ (400 | 404),
                 provider_code,
                 body_excerpt,
+                ..
             } => {
                 let message = body_excerpt.to_ascii_lowercase();
                 is_lost_code(provider_code.as_deref())
@@ -159,6 +165,7 @@ impl OpenAiError {
                 status: 400,
                 provider_code,
                 body_excerpt,
+                ..
             } => {
                 let message = body_excerpt.to_ascii_lowercase();
                 provider_code.as_deref() == Some(INVALID_CONTENT)
@@ -210,6 +217,38 @@ impl From<OpenAiError> for SdkError {
             OpenAiError::Broker(sdk_err) => sdk_err,
             OpenAiError::Contract(contract_err) => Self::Contract(contract_err),
             OpenAiError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            OpenAiError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow = is_openai_context_overflow(
+                    Some(status),
+                    provider_code.as_deref(),
+                    body_excerpt,
+                );
+                let outcome = if retryable && !context_overflow {
+                    RetryableHttpOutcome::Retryable {
+                        status,
+                        retry_after,
+                    }
+                } else {
+                    RetryableHttpOutcome::NonRetryable { status }
+                };
+                provider_rejected_from_http_outcome(outcome, context_overflow, err.to_string())
+                    .unwrap_or_else(|| Self::Internal(err.to_string()))
+            }
+            OpenAiError::ProviderResponseFailed {
+                ref code,
+                ref message,
+            } => {
+                let (outcome, context_overflow) =
+                    classify_stream_failure_rejection(code.as_deref(), message);
+                provider_rejected_from_http_outcome(outcome, context_overflow, err.to_string())
+                    .unwrap_or_else(|| Self::Internal(err.to_string()))
+            }
             OpenAiError::ImageEncode(ref img_err) => match img_err {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
@@ -223,7 +262,103 @@ impl From<OpenAiError> for SdkError {
             OpenAiError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            OpenAiError::MalformedNativeCorrelation { .. }
+            | OpenAiError::IdOverflow(_)
+            | OpenAiError::MalformedResponse(_)
+            | OpenAiError::ThinkingLoopDetected { .. }
+            | OpenAiError::HarmonyLeakDetected(_)
+            | OpenAiError::Json(_)
+            | OpenAiError::UnresolvedContribution(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+/// Detect `OpenAI` / `Codex` context-length overflow rejections from typed provider error codes
+/// (`context_length_exceeded`) or HTTP 400 / in-stream diagnostic messages.
+pub(crate) fn is_openai_context_overflow(
+    status_hint: Option<u16>,
+    code: Option<&str>,
+    message: &str,
+) -> bool {
+    if code.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "context_length_exceeded" | "model_max_prompt_tokens_exceeded" | "max_tokens_exceeded"
+        )
+    }) {
+        return true;
+    }
+    if status_hint.is_some_and(|status| status != 400) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the context window")
+        || lower.contains("context window")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+}
+
+/// Map an in-stream `response.failed` / `error` payload into a [`RetryableHttpOutcome`] and
+/// `context_overflow` flag for structured [`SdkError::ProviderRejected`] conversion.
+fn classify_stream_failure_rejection(
+    code: Option<&str>,
+    message: &str,
+) -> (RetryableHttpOutcome, bool) {
+    if is_openai_context_overflow(None, code, message) {
+        return (RetryableHttpOutcome::NonRetryable { status: 400 }, true);
+    }
+    if let Some(status) = code.map(str::trim).and_then(|raw| raw.parse::<u16>().ok()) {
+        return (classify_retryable_status(status), false);
+    }
+    let outcome = match code.map(|raw| raw.trim().to_ascii_lowercase()).as_deref() {
+        Some("rate_limit_exceeded" | "too_many_requests") => RetryableHttpOutcome::Retryable {
+            status: 429,
+            retry_after: None,
+        },
+        Some("server_error" | "internal_error" | "internal_server_error") => {
+            RetryableHttpOutcome::Retryable {
+                status: 500,
+                retry_after: None,
+            }
+        }
+        Some("bad_gateway") => RetryableHttpOutcome::Retryable {
+            status: 502,
+            retry_after: None,
+        },
+        Some(
+            "service_unavailable"
+            | "overloaded"
+            | "server_is_overloaded"
+            | "slow_down"
+            | "model_overloaded",
+        ) => RetryableHttpOutcome::Retryable {
+            status: 503,
+            retry_after: None,
+        },
+        Some("timeout" | "gateway_timeout" | "request_timeout") => {
+            RetryableHttpOutcome::Retryable {
+                status: 504,
+                retry_after: None,
+            }
+        }
+        Some("insufficient_quota") => RetryableHttpOutcome::NonRetryable { status: 429 },
+        Some(
+            "invalid_request_error"
+            | "invalid_encrypted_content"
+            | "previous_response_not_found"
+            | "response_not_found"
+            | "bad_request",
+        ) => RetryableHttpOutcome::NonRetryable { status: 400 },
+        Some("authentication_error" | "invalid_api_key" | "unauthorized") => {
+            RetryableHttpOutcome::NonRetryable { status: 401 }
+        }
+        Some("permission_denied" | "forbidden") => {
+            RetryableHttpOutcome::NonRetryable { status: 403 }
+        }
+        Some("not_found" | "model_not_found") => RetryableHttpOutcome::NonRetryable { status: 404 },
+        _ => RetryableHttpOutcome::NonRetryable { status: 500 },
+    };
+    (outcome, false)
 }

@@ -485,12 +485,7 @@ impl OpenAiQuotaFetcher {
         let req = self.build_codex_usage_request()?;
         let response = self.execute_json_request(req).await?;
         if !(200..300).contains(&response.status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.bytes);
-            return Err(OpenAiError::HttpStatus {
-                status: response.status,
-                provider_code,
-                body_excerpt,
-            });
+            return Err(self.http_status_error(&response));
         }
         let now_unix_ms = self.clock.now_unix_ms();
         let mut snapshot = parse_codex_usage_json(&response.bytes, now_unix_ms)?;
@@ -523,12 +518,7 @@ impl OpenAiQuotaFetcher {
         let req = self.build_codex_reset_credits_request()?;
         let response = self.execute_json_request(req).await?;
         if !(200..300).contains(&response.status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.bytes);
-            return Err(OpenAiError::HttpStatus {
-                status: response.status,
-                provider_code,
-                body_excerpt,
-            });
+            return Err(self.http_status_error(&response));
         }
         parse_codex_reset_credits_json(&response.bytes)
     }
@@ -563,6 +553,7 @@ impl OpenAiQuotaFetcher {
             .await
             .map_err(OpenAiError::Broker)?;
         let status = stream_resp.status;
+        let headers = stream_resp.headers.clone();
         let mut body = ResponseBody::new(stream_resp);
         let mut bytes = Vec::new();
         let mut truncated = false;
@@ -591,9 +582,26 @@ impl OpenAiQuotaFetcher {
         }
         Ok(QuotaHttpBody {
             status,
+            headers,
             bytes,
             truncated,
         })
+    }
+
+    fn http_status_error(&self, response: &QuotaHttpBody) -> OpenAiError {
+        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.bytes);
+        let outcome = oms_provider_support::classify_http_response(
+            response.status,
+            &response.headers,
+            self.clock.now_unix_ms(),
+        );
+        OpenAiError::HttpStatus {
+            status: response.status,
+            provider_code,
+            body_excerpt,
+            retryable: outcome.is_retryable(),
+            retry_after: outcome.retry_after(),
+        }
     }
 
     fn wrap_broker_request(
@@ -638,6 +646,7 @@ impl OpenAiQuotaFetcher {
 
 struct QuotaHttpBody {
     status: u16,
+    headers: BTreeMap<String, String>,
     bytes: Vec<u8>,
     truncated: bool,
 }

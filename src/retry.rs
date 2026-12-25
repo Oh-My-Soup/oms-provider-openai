@@ -16,26 +16,43 @@ pub use oms_provider_support::retry::{RetrySleeper, TokioRetrySleeper};
 use oms_sdk::{CancelSignal, Clock, SdkError};
 use tokio::sync::mpsc;
 
-use crate::error::OpenAiError;
+use crate::error::{OpenAiError, is_openai_context_overflow};
 
 /// Classify a non-2xx HTTP response using [`classify_http_response`] into a
-/// [`PreDeltaAttemptOutcome`].
+/// [`PreDeltaAttemptOutcome`] carrying the structured [`OpenAiError::HttpStatus`].
 pub(crate) fn classify_http_error_outcome<T>(
     status: u16,
     headers: &BTreeMap<String, String>,
-    error: OpenAiError,
+    provider_code: Option<String>,
+    body_excerpt: String,
     now_unix_ms: u64,
 ) -> PreDeltaAttemptOutcome<T, OpenAiError> {
+    let context_overflow =
+        is_openai_context_overflow(Some(status), provider_code.as_deref(), &body_excerpt);
     match classify_http_response(status, headers, now_unix_ms) {
-        RetryableHttpOutcome::Retryable { retry_after, .. } => {
+        RetryableHttpOutcome::Retryable { retry_after, .. } if !context_overflow => {
             PreDeltaAttemptOutcome::RetryableError {
-                error,
+                error: OpenAiError::HttpStatus {
+                    status,
+                    provider_code,
+                    body_excerpt,
+                    retryable: true,
+                    retry_after,
+                },
                 emitted_any_delta: false,
                 retry_after,
             }
         }
-        RetryableHttpOutcome::Success | RetryableHttpOutcome::NonRetryable { .. } => {
-            PreDeltaAttemptOutcome::FatalError(error)
+        RetryableHttpOutcome::Retryable { .. }
+        | RetryableHttpOutcome::Success
+        | RetryableHttpOutcome::NonRetryable { .. } => {
+            PreDeltaAttemptOutcome::FatalError(OpenAiError::HttpStatus {
+                status,
+                provider_code,
+                body_excerpt,
+                retryable: false,
+                retry_after: None,
+            })
         }
     }
 }

@@ -21,11 +21,12 @@ use oms_contracts::{
     ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
-    AnyOpenAiProvider, ChatCompletionsCompat, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
-    DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail, ImageEncodeError,
-    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MaxTokensField,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, RetryPolicy, RetrySleeper, compute_projection_digest,
+    AnyOpenAiProvider, ChatCompletionsCompat, Clock, CodexResponsesConfig, CodexResponsesProvider,
+    DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT, DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions,
+    FixedClock, ImageDetail, ImageEncodeError, InMemoryImagePayloadResolver,
+    InMemoryReplayPayloadStore, MaxTokensField, ModelProvider, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    RetryPolicy, RetrySleeper, compute_projection_digest,
     encode_chat_completions_request_with_options, encode_responses_request_with_options,
     map_openai_cache_retention, map_openai_service_tier,
 };
@@ -1435,4 +1436,257 @@ async fn responses_allows_pre_delta_in_band_lost_response_fallback_without_dupli
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn responses_chat_and_codex_stream_turn_map_http_and_stream_failures_to_provider_rejected() {
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+
+    // 1. Responses API: HTTP 429 + Retry-After -> ProviderRejected { status: 429, retryable: true, retry_after }.
+    let resp_429_broker = Arc::new(StreamingMockBroker::new(vec![error_response(
+        429,
+        BTreeMap::from([("retry-after".to_owned(), "7".to_owned())]),
+        r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
+    )]));
+    let resp_429_provider = OpenAiResponsesProvider::new(
+        responses_config().with_retry_policy(RetryPolicy::no_retry()),
+        resp_429_broker,
+    )
+    .unwrap()
+    .with_clock(Arc::clone(&clock));
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&resp_429_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("429 must map to SdkError::ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(7)
+    ));
+
+    // 2. Responses API: HTTP 400 context_length_exceeded -> context_overflow: true, retryable: false.
+    let resp_400_broker = Arc::new(StreamingMockBroker::new(vec![error_response(
+        400,
+        BTreeMap::new(),
+        r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#,
+    )]));
+    let resp_400_provider = OpenAiResponsesProvider::new(
+        responses_config().with_retry_policy(RetryPolicy::no_retry()),
+        resp_400_broker,
+    )
+    .unwrap()
+    .with_clock(Arc::clone(&clock));
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&resp_400_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("400 overflow must map to SdkError::ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    // 3. Responses API: HTTP 200 in-stream `response.failed` with `rate_limit_exceeded`,
+    //    `context_length_exceeded`, and non-retryable `insufficient_quota`.
+    let resp_stream_rl = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_rl\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit exceeded in stream\"}}}\n\n"
+    );
+    let resp_stream_overflow = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ovf\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Context window exceeded\"}}}\n\n"
+    );
+    let resp_stream_quota = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_quota\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exceeded\"}}}\n\n"
+    );
+    let resp_stream_broker = Arc::new(StreamingMockBroker::new(vec![
+        sse_response(resp_stream_rl),
+        sse_response(resp_stream_overflow),
+        sse_response(resp_stream_quota),
+    ]));
+    let resp_stream_provider = OpenAiResponsesProvider::new(
+        responses_config().with_retry_policy(RetryPolicy::no_retry()),
+        resp_stream_broker,
+    )
+    .unwrap()
+    .with_clock(Arc::clone(&clock));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&resp_stream_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("in-stream rate_limit_exceeded must map to retryable ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&resp_stream_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("in-stream context_length_exceeded must map to overflow ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&resp_stream_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("in-stream insufficient_quota must map to non-retryable 429 ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: false,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 4. Chat Completions API: HTTP 429 + Retry-After, HTTP 400 overflow, and in-stream server_error.
+    let chat_broker = Arc::new(StreamingMockBroker::new(vec![
+        error_response(
+            429,
+            BTreeMap::from([("retry-after".to_owned(), "5".to_owned())]),
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Slow down"}}"#,
+        ),
+        error_response(
+            400,
+            BTreeMap::new(),
+            r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 128000 tokens."}}"#,
+        ),
+        sse_response(
+            "data: {\"error\":{\"code\":\"server_error\",\"message\":\"Upstream failure\"}}\n\n",
+        ),
+    ]));
+    let chat_provider = OpenAiChatCompletionsProvider::new(
+        chat_config().with_retry_policy(RetryPolicy::no_retry()),
+        chat_broker,
+    )
+    .unwrap()
+    .with_clock(Arc::clone(&clock));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&chat_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("Chat 429 must map to ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(5)
+    ));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&chat_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("Chat 400 overflow must map to ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&chat_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("Chat in-stream server_error must map to retryable 500 ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 500,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 5. Codex Responses backend: HTTP 429 + Retry-After and in-stream context_length_exceeded.
+    let codex_broker = Arc::new(StreamingMockBroker::new(vec![
+        error_response(
+            429,
+            BTreeMap::from([("retry-after".to_owned(), "11".to_owned())]),
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Codex rate limited"}}"#,
+        ),
+        sse_response(resp_stream_overflow),
+    ]));
+    let codex_cfg = CodexResponsesConfig::new(
+        "gpt-5.3-codex",
+        ProviderAccountAffinity::new("acct-codex").unwrap(),
+        SecretHandleId::new("openai-codex-oauth").unwrap(),
+    )
+    .with_retry_policy(RetryPolicy::no_retry());
+    let codex_provider = CodexResponsesProvider::new(codex_cfg, codex_broker)
+        .unwrap()
+        .with_clock(clock);
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&codex_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("Codex 429 must map to ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(11)
+    ));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err = ModelProvider::stream_turn(&codex_provider, simple_user_plan(), tx)
+        .await
+        .expect_err("Codex in-stream overflow must map to ProviderRejected");
+    assert!(matches!(
+        err,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
 }
