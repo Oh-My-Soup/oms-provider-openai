@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult,
 };
 use oms_provider_support::{ImagePayloadResolver, RetryPolicy};
 use oms_sdk::{Provider, SdkError};
@@ -191,25 +191,18 @@ impl Provider for AnyOpenAiProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         match self {
             Self::Responses(provider) => {
-                provider
-                    .stream_turn_with_options(plan, options, event_tx)
-                    .await
+                provider.stream_turn_with_options(envelope, event_tx).await
             }
             Self::ChatCompletions(provider) => {
-                provider
-                    .stream_turn_with_options(plan, options, event_tx)
-                    .await
+                provider.stream_turn_with_options(envelope, event_tx).await
             }
             Self::CodexResponses(provider) => {
-                provider
-                    .stream_turn_with_options(plan, options, event_tx)
-                    .await
+                provider.stream_turn_with_options(envelope, event_tx).await
             }
         }
     }

@@ -1,4 +1,4 @@
-//! `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend (`[P0-05]`, RFC-0001 §4.3, §4.4 Slot 1,
+//! `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend (RFC-0001 §4.3, §4.4 Slot 1,
 //! R19, B4, B5).
 //!
 //! Activates [`crate::DEFAULT_CODEX_RESPONSES_ENDPOINT`] cleanly with:
@@ -13,12 +13,7 @@
 //!   parameter stripping).
 //! - Codex remote compaction helper (`/responses/compact`) with `ReplayMode::NativeCompaction`
 //!   attachment persistence.
-//! - Optional `oms-auth` integration feature (`feature = "oms-auth"`) bridging
-//!   `BrokeredCredentialHandle` and `BrokerRegistrationSpec` without adding dependencies to the
-//!   default build.
 
-#[cfg(feature = "oms-auth")]
-mod auth;
 mod compaction;
 mod config;
 mod provider;
@@ -28,8 +23,6 @@ use std::fmt;
 
 use async_trait::async_trait;
 
-#[cfg(feature = "oms-auth")]
-pub use self::auth::codex_broker_registration_spec;
 pub use self::{
     compaction::{
         CodexCompactionItem, CodexCompactionOptions, CodexCompactionReplayPayload,

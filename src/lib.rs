@@ -36,8 +36,6 @@ pub mod replay;
 pub mod retry;
 
 pub use any_provider::AnyOpenAiProvider;
-#[cfg(feature = "oms-auth")]
-pub use codex::codex_broker_registration_spec;
 pub use codex::{
     CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId, CodexAttestationProvider,
     CodexCompactionItem, CodexCompactionOptions, CodexCompactionReplayPayload,

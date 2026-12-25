@@ -196,7 +196,7 @@ pub fn encode_codex_compaction_request(
         body.insert(
             "include".to_owned(),
             Value::Array(
-                collect_codex_include(&config.extra_include)
+                collect_codex_include(&config.extra_include, true)
                     .into_iter()
                     .map(Value::String)
                     .collect(),

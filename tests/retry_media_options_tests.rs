@@ -1,4 +1,4 @@
-//! Integration tests for `[P0-01]`: shared pre-delta transient HTTP and empty-completion retry,
+//! Integration tests for pre-delta transient HTTP and empty-completion retry,
 //! post-delta non-retry (`R9`/`R13`), multimodal `ImageRef` resolution & wire encoding for both
 //! `OpenAI` Responses and Chat Completions, and `Provider::stream_turn_with_options` honoring
 //! `ServiceTier`, `CacheRetention`, and `SamplingParams`.
@@ -436,7 +436,8 @@ async fn responses_retries_benign_empty_completion_without_duplicate_lifecycle_e
         }]
     );
 
-    // Caller must observe ONLY the committed attempt's RequestAcknowledged and Completed events!
+    // First attempt acknowledges the turn promptly; retries deduplicate RequestAcknowledged,
+    // and only the committed attempt emits Completed.
     let acks: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -444,7 +445,7 @@ async fn responses_retries_benign_empty_completion_without_duplicate_lifecycle_e
             _ => None,
         })
         .collect();
-    assert_eq!(acks, vec!["resp_real_attempt".to_owned()]);
+    assert_eq!(acks, vec!["resp_empty_attempt".to_owned()]);
     let completed_count = events
         .iter()
         .filter(|event| matches!(event, ProviderEvent::Completed(_)))
@@ -536,7 +537,7 @@ async fn chat_completions_retries_pre_delta_http_and_empty_completion_but_not_po
     let clock = Arc::new(FixedClock::new(1_700_000_000_000));
     let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
     let broker = Arc::new(StreamingMockBroker::new(vec![
-        QueuedStreamOutcome::Error(SdkError::TimedOut("connect timeout".to_owned())),
+        QueuedStreamOutcome::Error(SdkError::connection_lost("pre-response connection reset")),
         error_response(
             502,
             BTreeMap::new(),
@@ -623,7 +624,7 @@ fn responses_and_chat_encode_multimodal_image_refs_as_native_data_uris() {
     let png_ref = BlobRef::new(format!("blob:sha256:{}", png_digest.as_hex())).unwrap();
 
     let webp_bytes = b"RIFFWEBP";
-    let webp_ref = BlobRef::new("blob:screenshot-1").unwrap();
+    let webp_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(webp_bytes));
 
     let mut resolver = InMemoryImagePayloadResolver::new();
     resolver.insert(png_ref.clone(), png_bytes.to_vec());
@@ -752,8 +753,64 @@ fn responses_and_chat_encode_multimodal_image_refs_as_native_data_uris() {
     );
 }
 
+#[tokio::test]
+async fn responses_does_not_retry_timeout_or_post_200_transport_drop_before_first_delta() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock.clone()));
+
+    // 1. Pre-response timeout must fail immediately without retrying.
+    let timeout_broker = Arc::new(StreamingMockBroker::new(vec![
+        QueuedStreamOutcome::Error(SdkError::TimedOut("request timed out".to_owned())),
+        sse_response(&responses_text_sse("resp_unused", "Never sent")),
+    ]));
+    let provider = OpenAiResponsesProvider::new(responses_config(), timeout_broker.clone())
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_retry_sleeper(sleeper.clone());
+    let (tx, _rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn_typed(simple_user_plan(), tx)
+        .await
+        .expect_err("timeout must not be retried");
+    assert!(matches!(err, OpenAiError::Broker(SdkError::TimedOut(_))));
+    assert_eq!(timeout_broker.captured_requests().len(), 1);
+    assert_eq!(sleeper.recorded(), [] as [Duration; 0]);
+
+    // 2. Post-200 transport drop after `response.created` (before first delta) must NOT retry.
+    let created_only = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ack_then_drop\",\"status\":\"in_progress\"}}\n\n";
+    let drop_broker = Arc::new(StreamingMockBroker::new(vec![
+        QueuedStreamOutcome::Response {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            chunks: vec![
+                Ok(created_only.as_bytes().to_vec()),
+                Err(SdkError::connection_lost(
+                    "stream dropped while model was thinking",
+                )),
+            ],
+        },
+        sse_response(&responses_text_sse("resp_unused_2", "Never sent")),
+    ]));
+    let drop_provider = OpenAiResponsesProvider::new(responses_config(), drop_broker.clone())
+        .unwrap()
+        .with_clock(clock)
+        .with_retry_sleeper(sleeper.clone());
+    let (tx2, _rx2) = mpsc::channel(16);
+    let drop_err = drop_provider
+        .stream_turn_typed(simple_user_plan(), tx2)
+        .await
+        .expect_err("post-200 connection drop must not be retried");
+    assert!(matches!(
+        drop_err,
+        OpenAiError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(drop_broker.captured_requests().len(), 1);
+    assert_eq!(sleeper.recorded(), [] as [Duration; 0]);
+}
+
 #[test]
-fn image_ref_encoding_fails_closed_on_missing_resolver_bad_mime_and_digest_mismatch() {
+fn image_ref_falls_back_to_placeholder_without_resolver_or_blob_and_fails_closed_on_bad_mime_or_digest()
+ {
     let valid_ref = BlobRef::new("blob:missing").unwrap();
     let plan_missing = sample_plan(vec![sample_message(
         1,
@@ -764,30 +821,43 @@ fn image_ref_encoding_fails_closed_on_missing_resolver_bad_mime_and_digest_misma
         }],
     )]);
 
-    // Missing resolver fails closed instead of downgrading to placeholder text.
-    let resp_err = encode_responses_request_with_options(
+    // Missing resolver preserves the text placeholder instead of breaking the session.
+    let resp_placeholder = encode_responses_request_with_options(
         &responses_config(),
         &plan_missing,
         &EncodeOptions::new(1_700_000_000_000),
     )
-    .expect_err("Responses must fail closed without ImagePayloadResolver");
-    assert!(matches!(
-        resp_err,
-        OpenAiError::ImageEncode(ImageEncodeError::MissingPayload { .. })
-    ));
+    .expect("Responses must fall back to text placeholder without ImagePayloadResolver");
+    assert_eq!(
+        resp_placeholder.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": "[image_ref: image/png blob:missing]" })
+    );
 
-    let chat_err = encode_chat_completions_request_with_options(
+    let chat_placeholder = encode_chat_completions_request_with_options(
         &chat_config(),
         &plan_missing,
         &EncodeOptions::new(1_700_000_000_000),
     )
-    .expect_err("Chat Completions must fail closed without ImagePayloadResolver");
-    assert!(matches!(
-        chat_err,
-        OpenAiError::ImageEncode(ImageEncodeError::MissingPayload { .. })
-    ));
+    .expect("Chat Completions must fall back to text placeholder without ImagePayloadResolver");
+    assert_eq!(
+        chat_placeholder.body["messages"][0]["content"],
+        "[image_ref: image/png blob:missing]"
+    );
 
-    // Disallowed MIME type (SVG) rejected fail-closed.
+    // Configured resolver missing a deleted blob also falls back to placeholder text.
+    let empty_resolver = InMemoryImagePayloadResolver::new();
+    let resp_missing_blob = encode_responses_request_with_options(
+        &responses_config(),
+        &plan_missing,
+        &EncodeOptions::new(1_700_000_000_000).with_image_resolver(&empty_resolver),
+    )
+    .expect("missing blob must fall back to text placeholder");
+    assert_eq!(
+        resp_missing_blob.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": "[image_ref: image/png blob:missing]" })
+    );
+
+    // Disallowed MIME type (SVG) rejected fail-closed when resolver is present.
     let mut resolver = InMemoryImagePayloadResolver::new();
     resolver.insert(valid_ref.clone(), b"<svg/>".to_vec());
     let plan_svg = sample_plan(vec![sample_message(
@@ -890,7 +960,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
 
     let (tx_resp, _rx_resp) = mpsc::channel(16);
     let resp_result = resp_provider
-        .stream_turn_with_options(simple_user_plan(), options.clone(), tx_resp)
+        .stream_turn_with_options(simple_user_plan().with_options(options.clone()), tx_resp)
         .await
         .unwrap();
     assert_eq!(resp_result.finish_reason, ProviderFinishReason::Stop);
@@ -923,7 +993,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         .unwrap();
     let (tx_chat, _rx_chat) = mpsc::channel(16);
     let chat_result = chat_provider
-        .stream_turn_with_options(simple_user_plan(), slow_options, tx_chat)
+        .stream_turn_with_options(simple_user_plan().with_options(slow_options), tx_chat)
         .await
         .unwrap();
     assert_eq!(chat_result.finish_reason, ProviderFinishReason::Stop);
@@ -944,7 +1014,7 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
 #[tokio::test]
 async fn provider_with_image_resolver_streams_multimodal_user_turn_end_to_end() {
     let png_bytes = b"\x89PNG\r\n\x1a\nhello-vision";
-    let blob_ref = BlobRef::new("blob:vision-1").unwrap();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(png_bytes));
     let mut resolver = InMemoryImagePayloadResolver::new();
     resolver.insert(blob_ref.clone(), png_bytes.to_vec());
 
@@ -980,8 +1050,8 @@ async fn provider_with_image_resolver_streams_multimodal_user_turn_end_to_end() 
 #[tokio::test]
 async fn chat_provider_with_image_resolver_streams_multimodal_turn_and_rejects_empty_image() {
     let jpeg_bytes = b"\xFF\xD8\xFF\xE0fake-jpeg";
-    let jpeg_ref = BlobRef::new("blob:chat-vision").unwrap();
-    let empty_ref = BlobRef::new("blob:chat-empty").unwrap();
+    let jpeg_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(jpeg_bytes));
+    let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b""));
     let mut resolver = InMemoryImagePayloadResolver::new();
     resolver.insert(jpeg_ref.clone(), jpeg_bytes.to_vec());
     resolver.insert(empty_ref.clone(), Vec::new());
@@ -1077,7 +1147,7 @@ async fn responses_returns_last_empty_completion_once_when_empty_retry_budget_is
             _ => None,
         })
         .collect();
-    assert_eq!(acks, vec!["resp_empty_final".to_owned()]);
+    assert_eq!(acks, vec!["resp_empty_first".to_owned()]);
     let completed_count = events
         .iter()
         .filter(|event| matches!(event, ProviderEvent::Completed(_)))
@@ -1330,7 +1400,7 @@ async fn responses_allows_pre_delta_in_band_lost_response_fallback_without_dupli
             _ => None,
         })
         .collect();
-    assert_eq!(acks, vec!["resp_full_history".to_owned()]);
+    assert_eq!(acks, vec!["resp_failed_early".to_owned()]);
     assert_eq!(
         events
             .iter()

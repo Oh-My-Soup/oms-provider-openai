@@ -60,6 +60,20 @@ impl EncodedCodexRequest {
         serialize_body(&self.body, &self.verbatim_input)
             .map_err(|error| OpenAiError::Json(error.to_string()))
     }
+
+    /// Whether the request asks for encrypted reasoning or replays stored encrypted reasoning items.
+    pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
+        let requests_encrypted_reasoning = self
+            .body
+            .get("include")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(INCLUDE_ENCRYPTED_REASONING))
+            });
+        requests_encrypted_reasoning || !self.verbatim_input.is_empty()
+    }
 }
 
 /// Normalize a requested reasoning effort for the `OpenAI` Codex Responses backend.
@@ -199,6 +213,15 @@ pub fn encode_codex_responses_request_with_options(
     plan: &ProviderRequestPlan,
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedCodexRequest, OpenAiError> {
+    encode_codex_responses_request_internal(config, plan, options, false)
+}
+
+pub(super) fn encode_codex_responses_request_internal(
+    config: &CodexResponsesConfig,
+    plan: &ProviderRequestPlan,
+    options: &EncodeOptions<'_>,
+    omit_encrypted_reasoning: bool,
+) -> Result<EncodedCodexRequest, OpenAiError> {
     config.validate()?;
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
@@ -283,15 +306,13 @@ pub fn encode_codex_responses_request_with_options(
         }
     }
 
-    body.insert(
-        "include".to_owned(),
-        Value::Array(
-            collect_codex_include(&config.extra_include)
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
+    let include_entries = collect_codex_include(&config.extra_include, !omit_encrypted_reasoning);
+    if !include_entries.is_empty() {
+        body.insert(
+            "include".to_owned(),
+            Value::Array(include_entries.into_iter().map(Value::String).collect()),
+        );
+    }
 
     if config.responses_lite {
         apply_codex_responses_lite_shape(&mut body, &mut input, instructions.as_deref());
@@ -399,15 +420,21 @@ pub(super) fn build_codex_input_and_instructions(
     Ok((instructions, input, contributions.delivered_injection_ids))
 }
 
-pub(super) fn collect_codex_include(extra_include: &[String]) -> Vec<String> {
+pub(super) fn collect_codex_include(
+    extra_include: &[String],
+    include_encrypted_reasoning: bool,
+) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::with_capacity(extra_include.len().saturating_add(1));
-    if seen.insert(INCLUDE_ENCRYPTED_REASONING.to_owned()) {
+    if include_encrypted_reasoning && seen.insert(INCLUDE_ENCRYPTED_REASONING.to_owned()) {
         out.push(INCLUDE_ENCRYPTED_REASONING.to_owned());
     }
     for entry in extra_include {
         let trimmed = entry.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+        if !trimmed.is_empty()
+            && (include_encrypted_reasoning || trimmed != INCLUDE_ENCRYPTED_REASONING)
+            && seen.insert(trimmed.to_owned())
+        {
             out.push(trimmed.to_owned());
         }
     }

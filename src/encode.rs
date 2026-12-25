@@ -29,7 +29,6 @@ use oms_provider_support::{
     extract_host_call_order, full_history_call_ids, has_native_call_ids, join_instructions,
     native_call_ids, order_tool_results, resolve_and_encode_image_ref,
     resolve_request_contributions, scrub_error_label, turn_local_position,
-    validate_image_media_type,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
@@ -122,24 +121,25 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Resolve and encode a canonical [`ContentBlock::ImageRef`] fail-closed (`CS-34`, `CS-37`).
+/// Resolve and encode a canonical [`ContentBlock::ImageRef`].
+///
+/// Returns `Ok(None)` when no [`ImagePayloadResolver`] is configured or when the referenced
+/// blob is unavailable (`ImageEncodeError::MissingPayload`), allowing callers to preserve a
+/// text placeholder instead of wedging a session on historical images. Integrity and validation
+/// failures (such as digest mismatch, unsupported MIME type, or oversized/empty payload) still
+/// fail closed (`CS-34`, `CS-37`).
 pub(crate) fn resolve_image_block(
     blob_ref: &BlobRef,
     media_type: &str,
     options: &EncodeOptions<'_>,
-) -> Result<EncodedImageBlock, OpenAiError> {
-    if let Some(resolver) = options.image_resolver {
-        Ok(resolve_and_encode_image_ref(
-            blob_ref,
-            media_type,
-            resolver,
-            options.image_detail,
-        )?)
-    } else {
-        validate_image_media_type(media_type)?;
-        Err(OpenAiError::ImageEncode(ImageEncodeError::MissingPayload {
-            blob_ref: blob_ref.clone(),
-        }))
+) -> Result<Option<EncodedImageBlock>, OpenAiError> {
+    let Some(resolver) = options.image_resolver else {
+        return Ok(None);
+    };
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, options.image_detail) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(ImageEncodeError::MissingPayload { .. }) => Ok(None),
+        Err(error) => Err(OpenAiError::ImageEncode(error)),
     }
 }
 
@@ -638,8 +638,17 @@ pub(crate) fn encode_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded_img = resolve_image_block(blob_ref, media_type, options)?;
-                            content_parts.push(encoded_img.to_openai_responses_input_image_block());
+                            if let Some(encoded_img) =
+                                resolve_image_block(blob_ref, media_type, options)?
+                            {
+                                content_parts
+                                    .push(encoded_img.to_openai_responses_input_image_block());
+                            } else {
+                                content_parts.push(json!({
+                                    "type": "input_text",
+                                    "text": format!("[image_ref: {media_type} {blob_ref}]"),
+                                }));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -797,8 +806,9 @@ fn encode_responses_tool_outcome(
     options: &EncodeOptions<'_>,
 ) -> Result<Value, OpenAiError> {
     if let ToolOutcome::Completed { output } = outcome {
-        if tool_output_has_images(output) {
+        if tool_output_has_images(output) && options.image_resolver.is_some() {
             let mut parts: Vec<Value> = Vec::with_capacity(output.content_blocks.len());
+            let mut resolved_any_image = false;
             for block in &output.content_blocks {
                 match block {
                     ContentBlock::Text { text } => {
@@ -808,8 +818,17 @@ fn encode_responses_tool_outcome(
                         blob_ref,
                         media_type,
                     } => {
-                        let encoded_img = resolve_image_block(blob_ref, media_type, options)?;
-                        parts.push(encoded_img.to_openai_responses_input_image_block());
+                        if let Some(encoded_img) =
+                            resolve_image_block(blob_ref, media_type, options)?
+                        {
+                            parts.push(encoded_img.to_openai_responses_input_image_block());
+                            resolved_any_image = true;
+                        } else {
+                            parts.push(json!({
+                                "type": "input_text",
+                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
+                            }));
+                        }
                     }
                     ContentBlock::ArtifactRef {
                         blob_ref,
@@ -833,7 +852,9 @@ fn encode_responses_tool_outcome(
                     | ContentBlock::ToolResult(_) => {}
                 }
             }
-            return Ok(Value::Array(parts));
+            if resolved_any_image {
+                return Ok(Value::Array(parts));
+            }
         }
     }
     Ok(Value::String(encode_tool_outcome(outcome)))

@@ -13,7 +13,8 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
+    ProviderTurnResult, ReplayMode,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
@@ -24,8 +25,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, OpenAiResponsesConfig, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock,
+        Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, OpenAiResponsesConfig,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedResponsesRequest, RequestReplayStrategy,
@@ -35,8 +36,9 @@ use crate::{
     parse::{ERROR_FORMAT, ParseContext, parse_response},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
-        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, classify_attempt_error,
-        classify_http_error_outcome, classify_turn_completion, run_pre_delta_turn,
+        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, TurnAckTracker,
+        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
+        run_pre_delta_turn,
     },
 };
 
@@ -198,6 +200,15 @@ impl OpenAiResponsesProvider {
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.build_http_request_with_epochs(encoded, plan, self.epoch_provider.current_epochs())
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedResponsesRequest,
+        plan: &ProviderRequestPlan,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, OpenAiError> {
         let body_bytes = encoded.body_bytes()?;
 
         let mut headers = BTreeMap::new();
@@ -216,8 +227,6 @@ impl OpenAiResponsesProvider {
                 routing_key.as_str().to_owned(),
             );
         }
-
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -297,6 +306,8 @@ impl OpenAiResponsesProvider {
     ) -> Result<ProviderTurnResult, OpenAiError> {
         request_options.validate()?;
         let connection_epoch = self.connection_epoch();
+        let epochs = self.epoch_provider.current_epochs();
+        let ack_tracker = TurnAckTracker::new();
         let mut lost_response = false;
         let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
         let mut include_was_rejected = false;
@@ -321,7 +332,14 @@ impl OpenAiResponsesProvider {
             let encoded = encode_responses_request_with_options(&self.config, &plan, &options)?;
 
             let failure = match self
-                .send_encoded_with_retry(&encoded, &plan, connection_epoch, &event_tx)
+                .send_encoded_with_retry(
+                    &encoded,
+                    &plan,
+                    connection_epoch,
+                    epochs,
+                    &ack_tracker,
+                    &event_tx,
+                )
                 .await
             {
                 Ok(result) => {
@@ -357,6 +375,8 @@ impl OpenAiResponsesProvider {
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
         connection_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
+        ack_tracker: &TurnAckTracker,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SendEncodedFailure> {
         let emitted_any_delta = AtomicBool::new(false);
@@ -367,12 +387,14 @@ impl OpenAiResponsesProvider {
             self.clock.as_ref(),
             self.retry_sleeper.as_ref(),
             event_tx,
-            |_attempt_num| {
+            |_attempt_num, _inner_ack| {
                 self.send_encoded_attempt(
                     encoded,
                     plan,
                     connection_epoch,
+                    epochs,
                     event_tx,
+                    ack_tracker.clone(),
                     &emitted_any_delta,
                 )
             },
@@ -384,21 +406,27 @@ impl OpenAiResponsesProvider {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single attempt forwards frozen plan, epochs, event sink, ack tracker, and delta latch"
+    )]
     async fn send_encoded_attempt(
         &self,
         encoded: &EncodedResponsesRequest,
         plan: &ProviderRequestPlan,
         connection_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: TurnAckTracker,
         emitted_any_delta: &AtomicBool,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
-        let http_req = match self.build_http_request(encoded, plan) {
+        let http_req = match self.build_http_request_with_epochs(encoded, plan, epochs) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
         let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
             Ok(resp) => resp,
-            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+            Err(sdk_err) => return classify_pre_response_error(sdk_err),
         };
 
         let status = stream_resp.status;
@@ -412,13 +440,7 @@ impl OpenAiResponsesProvider {
                 provider_code,
                 body_excerpt,
             };
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                error,
-                self.clock.now_unix_ms(),
-                &self.config.retry_policy,
-            );
+            return classify_http_error_outcome(status, &headers, error, self.clock.now_unix_ms());
         }
 
         let body = ResponseBody::new(stream_resp);
@@ -433,7 +455,7 @@ impl OpenAiResponsesProvider {
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
-        let mut gate = EventGate::pre_delta(event_tx);
+        let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
         let parsed = parse_response(
             body,
             &parse_ctx,
@@ -447,8 +469,9 @@ impl OpenAiResponsesProvider {
             emitted_any_delta.store(true, Ordering::Release);
         }
         match parsed {
-            Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
-            Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
+            Ok(result) => classify_turn_completion(result, gate),
+            // Once HTTP 200 has arrived, transport errors must not trigger another attempt.
+            Err(error) => PreDeltaAttemptOutcome::FatalError(error),
         }
     }
 }
@@ -483,11 +506,10 @@ impl Provider for OpenAiResponsesProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_with_options_typed(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

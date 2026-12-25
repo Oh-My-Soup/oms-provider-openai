@@ -1,12 +1,13 @@
-//! Comprehensive tests for `[P0-05]` `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend:
+//! Integration tests for the `OpenAI` Codex (`ChatGPT` `OAuth`) Responses backend:
 //! endpoint resolution, identity/security validation (`R19`), request transformation, attestation
-//! headers, remote compaction (`/responses/compact`), real local mock HTTP server streaming with
-//! [`oms_security_runtime::ScopedHttpCredentialBroker`], and optional `oms-auth` integration.
+//! headers, remote compaction (`/responses/compact`), and loopback HTTP streaming behind a
+//! scoped credential broker boundary.
 
 #![forbid(unsafe_code)]
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,10 +15,10 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    ContentBlock, ContentDigest, CredentialScope, MessageRole, ModelRequestOptions,
-    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SamplingParams, SecretHandleId,
-    ServiceTier, SessionId, TurnId,
+    ContentBlock, ContentDigest, CredentialScope, HttpBrokerRequest, HttpBrokerResponse,
+    MessageRole, ModelRequestOptions, PromptCacheRoutingKey, ProviderAccountAffinity,
+    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId,
+    SamplingParams, SecretHandleId, ServiceTier, SessionId, TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId,
@@ -32,13 +33,229 @@ use oms_provider_openai::{
     is_official_codex_endpoint, normalize_codex_reasoning_effort, parse_codex_compaction_response,
     resolve_codex_compact_endpoint, resolve_codex_responses_endpoint, sanitize_codex_call_id,
 };
-use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
 };
+
+// ============================================================================
+// Self-Contained Scoped Loopback Broker Fixture (Zero `oms-engine` Dev-Dep)
+// ============================================================================
+
+#[derive(Clone)]
+struct RegisteredTestSecret {
+    value: String,
+    allowed_origins: Vec<String>,
+    allowed_paths: Vec<String>,
+    scope: Option<CredentialScope>,
+}
+
+#[derive(Default)]
+struct LoopbackCredentialBroker {
+    secrets: Mutex<BTreeMap<SecretHandleId, RegisteredTestSecret>>,
+}
+
+impl LoopbackCredentialBroker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn register_secret(
+        &self,
+        handle: SecretHandleId,
+        value: impl Into<String>,
+        allowed_origins: Vec<String>,
+        allowed_paths: Vec<String>,
+        scope: CredentialScope,
+    ) {
+        self.secrets.lock().unwrap().insert(
+            handle,
+            RegisteredTestSecret {
+                value: value.into(),
+                allowed_origins,
+                allowed_paths,
+                scope: Some(scope),
+            },
+        );
+    }
+}
+
+fn split_http_url(url: &str) -> Result<(String, String, String), SdkError> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        SdkError::InvalidArgument(format!("loopback broker requires http://: {url}"))
+    })?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (
+            rest.get(..idx).unwrap_or_default().to_owned(),
+            rest.get(idx..).unwrap_or("/").to_owned(),
+        ),
+        None => (rest.to_owned(), "/".to_owned()),
+    };
+    let origin = format!("http://{host_port}");
+    Ok((origin, host_port, path))
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LoopbackCredentialBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "LoopbackCredentialBroker only supports streaming requests".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (origin, host_port, path) = split_http_url(&req.url)?;
+        let mut headers = req.headers.clone();
+
+        if let Some(ref handle) = req.secret_handle {
+            let entry = self
+                .secrets
+                .lock()
+                .unwrap()
+                .get(handle)
+                .cloned()
+                .ok_or_else(|| SdkError::NotFound(format!("unknown secret handle: {handle}")))?;
+            if !entry
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == &origin)
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "origin `{origin}` not allowed"
+                )));
+            }
+            if !entry
+                .allowed_paths
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "path `{path}` not allowed"
+                )));
+            }
+            if entry.scope.as_ref() != req.credential_scope.as_ref() {
+                return Err(SdkError::CapabilityDenied(
+                    "credential scope mismatch".to_owned(),
+                ));
+            }
+            if let Some(ref header_name) = req.credential_header {
+                let prefix = req.credential_prefix.as_deref().unwrap_or("");
+                headers.insert(header_name.clone(), format!("{prefix}{}", entry.value));
+            }
+        }
+
+        let mut stream = TcpStream::connect(&host_port)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let mut wire = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            req.method,
+            path,
+            host_port,
+            req.body.len()
+        );
+        for (name, value) in &headers {
+            wire.push_str(name);
+            wire.push_str(": ");
+            wire.push_str(value);
+            wire.push_str("\r\n");
+        }
+        wire.push_str("\r\n");
+        stream
+            .write_all(wire.as_bytes())
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+        stream
+            .write_all(&req.body)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let mut raw_response = Vec::new();
+        stream
+            .read_to_end(&mut raw_response)
+            .await
+            .map_err(|err| SdkError::connection_lost(err.to_string()))?;
+
+        let header_end = raw_response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| SdkError::Internal("malformed mock HTTP response".to_owned()))?;
+        let head = String::from_utf8_lossy(raw_response.get(..header_end).unwrap_or_default());
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(500);
+        let mut resp_headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                resp_headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
+            }
+        }
+
+        let body_bytes = raw_response
+            .get(header_end.saturating_add(4)..)
+            .unwrap_or_default();
+        let is_chunked = resp_headers
+            .get("transfer-encoding")
+            .is_some_and(|val| val.to_ascii_lowercase().contains("chunked"));
+        let decoded_chunks = if is_chunked {
+            decode_chunked_body(body_bytes)
+        } else if body_bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![body_bytes.to_vec()]
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            for chunk in decoded_chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers: resp_headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+fn decode_chunked_body(mut rest: &[u8]) -> Vec<Vec<u8>> {
+    let mut chunks = Vec::new();
+    while let Some(pos) = rest.windows(2).position(|window| window == b"\r\n") {
+        let size_str = String::from_utf8_lossy(rest.get(..pos).unwrap_or_default());
+        let Ok(size) = usize::from_str_radix(size_str.trim(), 16) else {
+            break;
+        };
+        rest = rest.get(pos.saturating_add(2)..).unwrap_or_default();
+        if size == 0 {
+            break;
+        }
+        let data = rest.get(..size).unwrap_or_default().to_vec();
+        chunks.push(data);
+        rest = rest.get(size.saturating_add(2)..).unwrap_or_default();
+    }
+    chunks
+}
 
 // ============================================================================
 // Local Mock HTTP/1.1 Server Fixture (Real TCP Loopback)
@@ -122,7 +339,7 @@ impl LocalCodexMockServer {
     }
 }
 
-async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedHttpRequest {
+async fn read_http_request(socket: &mut TcpStream) -> CapturedHttpRequest {
     let mut raw = Vec::new();
     let mut scratch = [0u8; 4096];
     let header_end = loop {
@@ -327,7 +544,7 @@ fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_
     );
 
     let png_bytes = b"\x89PNG\r\n\x1a\ncodex-image";
-    let img_ref = BlobRef::new("blob:codex-img").unwrap();
+    let img_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(png_bytes));
     let mut img_resolver = InMemoryImagePayloadResolver::new();
     img_resolver.insert(img_ref.clone(), png_bytes.to_vec());
 
@@ -453,7 +670,7 @@ fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_
 }
 
 // ============================================================================
-// End-to-End Local Mock HTTP Server + Real `ScopedHttpCredentialBroker`
+// End-to-End Local Mock HTTP Server + Scoped Loopback Broker
 // ============================================================================
 
 struct FailingAttestationProvider;
@@ -508,24 +725,17 @@ data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_codex_live\
 
     let affinity = ProviderAccountAffinity::new("codex-primary").unwrap();
     let secret_handle = SecretHandleId::new("codex-oauth-live-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                raw_oauth_token,
-                vec![server.base_url.clone()],
-                vec!["/codex/responses".to_owned()],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        raw_oauth_token,
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
 
     let cfg =
         CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
@@ -564,7 +774,7 @@ data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_codex_live\
     let options = ModelRequestOptions::new().with_service_tier(ServiceTier::Fast);
     let (tx, rx) = mpsc::channel(32);
     let result = dyn_provider
-        .stream_turn_with_options(plan, options, tx)
+        .stream_turn_with_options(plan.with_options(options), tx)
         .await
         .unwrap();
     let events = drain_events(rx).await;
@@ -700,27 +910,20 @@ async fn codex_remote_compaction_posts_to_compact_endpoint_and_persists_native_a
 
     let affinity = ProviderAccountAffinity::new("codex-compact-acct").unwrap();
     let secret_handle = SecretHandleId::new("codex-compact-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                "oauth-compact-token",
-                vec![server.base_url.clone()],
-                vec![
-                    "/codex/responses".to_owned(),
-                    "/codex/responses/compact".to_owned(),
-                ],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-compact-token",
+        vec![server.base_url.clone()],
+        vec![
+            "/codex/responses".to_owned(),
+            "/codex/responses/compact".to_owned(),
+        ],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
 
     let cfg =
         CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
@@ -866,24 +1069,17 @@ data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_c1\",\"stat
 
     let affinity = ProviderAccountAffinity::new("codex-no-acct").unwrap();
     let secret_handle = SecretHandleId::new("codex-oauth-handle-2").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                "oauth-token-no-acct",
-                vec![server.base_url.clone()],
-                vec!["/codex/responses".to_owned()],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-token-no-acct",
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
 
     // No `chatgpt_account_id` set, even though an attestation provider is attached:
     // both `chatgpt-account-id` and `x-oai-attestation` must be omitted cleanly!
@@ -935,198 +1131,7 @@ data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_c1\",\"stat
 }
 
 // ============================================================================
-// Optional `oms-auth` Integration Test (`feature = "oms-auth"`)
-// ============================================================================
-
-#[cfg(feature = "oms-auth")]
-#[tokio::test]
-async fn codex_integrates_with_oms_auth_brokered_oauth_handle_without_exposing_raw_tokens() {
-    use oms_auth::{CredentialSecret, CredentialStore, OAuthTokenSecret, ProviderId, SecretString};
-    use oms_provider_openai::codex_broker_registration_spec;
-
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
-
-    let raw_access_token = "eyJ.oms-auth-codex-token-isolated.sig";
-    let sse_reply = concat!(
-        "event: response.created\n",
-        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_auth_bridge\",\"status\":\"in_progress\",\"store\":false}}\n\n",
-        "event: response.output_text.delta\n",
-        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"OAuth brokered!\"}\n\n",
-        "event: response.completed\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_auth_bridge\",\"status\":\"completed\",\"store\":false}}\n\n"
-    );
-    let server = LocalCodexMockServer::start(vec![MockHttpReply {
-        status_line: "200 OK",
-        headers: vec![("Content-Type", "text/event-stream")],
-        chunks: vec![sse_reply.as_bytes().to_vec()],
-    }])
-    .await;
-
-    let temp_root = TempDirGuard(std::env::temp_dir().join(format!(
-        "oms-provider-openai-codex-auth-test-{}",
-        std::process::id()
-    )));
-    if temp_root.0.exists() {
-        std::fs::remove_dir_all(&temp_root.0).unwrap();
-    }
-    let db_path = temp_root.0.join("agent.db");
-    let vault_dir = temp_root.0.join("vault");
-    let store = CredentialStore::open_with_private_file_vault(&db_path, vault_dir).unwrap();
-    let oauth_secret = CredentialSecret::oauth(
-        OAuthTokenSecret::new(SecretString::new(raw_access_token).unwrap())
-            .with_account_id("acct_from_oms_auth_42")
-            .with_email("codex-user@example.com")
-            .with_org_id("org-codex-1"),
-    );
-    let meta = store
-        .upsert_credential(&ProviderId::openai_codex(), &oauth_secret, true)
-        .unwrap();
-
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    let reg_spec = codex_broker_registration_spec(&server.base_url).unwrap();
-    let handle = store
-        .register_in_broker(meta.id, &broker, &reg_spec)
-        .unwrap();
-
-    let mut cfg =
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&meta)).unwrap();
-    cfg.endpoint_url = resolve_codex_responses_endpoint(&server.base_url);
-
-    // Verify raw access token never leaked into metadata, handle, or provider config.
-    assert!(!format!("{meta:?}").contains(raw_access_token));
-    assert!(!format!("{handle:?}").contains(raw_access_token));
-    assert!(!format!("{cfg:?}").contains(raw_access_token));
-    assert_eq!(
-        cfg.chatgpt_account_id
-            .as_ref()
-            .map(ChatGptAccountId::as_str),
-        Some("acct_from_oms_auth_42")
-    );
-
-    let provider = CodexResponsesProvider::new(cfg, broker).unwrap();
-    let (tx, _rx) = mpsc::channel(16);
-    let result = provider
-        .stream_turn_typed(sample_plan(vec![user_message(1, "Ping")]), tx)
-        .await
-        .unwrap();
-
-    let captured = server.captured();
-    server.finish().await;
-
-    assert_eq!(result.response_id.as_deref(), Some("resp_auth_bridge"));
-    assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0].headers.get("authorization").map(String::as_str),
-        Some("Bearer eyJ.oms-auth-codex-token-isolated.sig")
-    );
-    assert_eq!(
-        captured[0]
-            .headers
-            .get(codex_headers::ACCOUNT_ID)
-            .map(String::as_str),
-        Some("acct_from_oms_auth_42")
-    );
-
-    // Wrong provider handle fails closed.
-    let mut wrong_provider_handle = handle.clone();
-    wrong_provider_handle.provider = ProviderId::anthropic();
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &wrong_provider_handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    // Wrong provider_instance scope fails closed.
-    let mut wrong_scope_handle = handle.clone();
-    wrong_scope_handle.provider_instance = "oms/provider-other".to_owned();
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &wrong_scope_handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    // Mismatched credential metadata (`meta.id != handle.credential_id`, provider, affinity, or
-    // identity_key) fails closed so a different account's `chatgpt-account-id` cannot be bound.
-    let other_secret = CredentialSecret::oauth(
-        OAuthTokenSecret::new(SecretString::new("eyJ.second-account-token.sig").unwrap())
-            .with_account_id("acct_other_workspace_99")
-            .with_email("other-user@example.com")
-            .with_org_id("org-codex-2"),
-    );
-    let other_meta = store
-        .upsert_credential(&ProviderId::openai_codex(), &other_secret, false)
-        .unwrap();
-    assert_ne!(other_meta.id, handle.credential_id);
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&other_meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    let mut wrong_meta_provider = meta.clone();
-    wrong_meta_provider.provider = ProviderId::anthropic();
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&wrong_meta_provider)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    let mut wrong_meta_affinity = meta.clone();
-    wrong_meta_affinity.account_affinity = ProviderAccountAffinity::new("different-acct").unwrap();
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&wrong_meta_affinity)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    let mut wrong_meta_identity = meta.clone();
-    wrong_meta_identity.identity_key = other_meta.identity_key.clone();
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &handle, Some(&wrong_meta_identity)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    // Misconfigured brokered handles not using `authorization` / `Bearer ` fail closed.
-    let mut wrong_header_handle = handle.clone();
-    wrong_header_handle.credential_header = "x-api-key".to_owned();
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &wrong_header_handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    let mut missing_prefix_handle = handle.clone();
-    missing_prefix_handle.credential_prefix = None;
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &missing_prefix_handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    let mut basic_prefix_handle = handle.clone();
-    basic_prefix_handle.credential_prefix = Some("Basic ".to_owned());
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &basic_prefix_handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    let mut no_space_bearer_handle = handle.clone();
-    no_space_bearer_handle.credential_prefix = Some("Bearer".to_owned());
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4", &no_space_bearer_handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    // Unsafe model fails closed directly during config construction from handle.
-    assert!(matches!(
-        CodexResponsesConfig::from_brokered_handle("gpt-5.4;tier=ultrafast", &handle, Some(&meta)),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
-
-    drop(store);
-    drop(temp_root);
-}
-
-// ============================================================================
-// Wave 1A Verifier Remediation Regression Tests
+// Endpoint Validation, Stateless Guarantee & Rejected-Reasoning Fallback Tests
 // ============================================================================
 
 #[test]
@@ -1212,24 +1217,17 @@ async fn codex_omitting_store_false_in_response_completed_never_emits_continuati
 
     let affinity = ProviderAccountAffinity::new("codex-stateless").unwrap();
     let secret_handle = SecretHandleId::new("codex-stateless-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
-    broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                "oauth-stateless-token",
-                vec![server.base_url.clone()],
-                vec!["/codex/responses".to_owned()],
-            )
-            .unwrap()
-            .with_credential_scope(CredentialScope {
-                provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                account: affinity.clone(),
-            })
-            .with_allowed_methods(["POST"])
-            .with_max_redirect_policy(RedirectPolicy::DenyAll),
-        )
-        .unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-stateless-token",
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
 
     let cfg =
         CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle);
@@ -1272,7 +1270,7 @@ async fn codex_omitting_store_false_in_response_completed_never_emits_continuati
 fn codex_rejects_unsafe_model_values_in_config_plan_and_routing_hint_header() {
     let affinity = ProviderAccountAffinity::new("codex-model-guard").unwrap();
     let secret_handle = SecretHandleId::new("codex-model-guard-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let broker = Arc::new(LoopbackCredentialBroker::new());
 
     let oversized_model = "m".repeat(MAX_CODEX_HEADER_BYTES + 1);
     let hint_overflow_model = "m".repeat(MAX_CODEX_HEADER_BYTES - 2);
@@ -1365,7 +1363,7 @@ fn codex_rejects_unsafe_model_values_in_config_plan_and_routing_hint_header() {
 fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when_unset() {
     let affinity = ProviderAccountAffinity::new("codex-op-id").unwrap();
     let secret_handle = SecretHandleId::new("codex-op-id-handle").unwrap();
-    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let broker = Arc::new(LoopbackCredentialBroker::new());
     let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
     let provider = CodexResponsesProvider::new(cfg.clone(), broker).unwrap();
     let plan = sample_plan(vec![user_message(1, "Compact me")]);
@@ -1458,4 +1456,196 @@ fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when
         provider.build_compaction_http_request(&set_encoded, &plan, None),
         Err(OpenAiError::InvalidConfig(_))
     ));
+}
+
+#[tokio::test]
+async fn codex_retries_once_without_encrypted_reasoning_on_invalid_encrypted_content() {
+    let raw_reasoning_item = r#"{"type":"reasoning","id":"rs_bad_1","summary":[{"type":"summary_text","text":"Old step"}],"encrypted_content":"gAAAAABstale"}"#;
+    let turn_1_sse = format!(
+        concat!(
+            "event: response.created\n",
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_r1\",\"status\":\"in_progress\",\"store\":false}}}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{raw_reasoning_item}}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"First answer\"}}\n\n",
+            "event: response.completed\n",
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_r1\",\"status\":\"completed\",\"store\":false}}}}\n\n"
+        ),
+        raw_reasoning_item = raw_reasoning_item,
+    );
+    let turn_2_recovered_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r2_ok\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Recovered without reasoning\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r2_ok\",\"status\":\"completed\",\"store\":false}}\n\n"
+    );
+
+    let server = LocalCodexMockServer::start(vec![
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![turn_1_sse.into_bytes()],
+        },
+        MockHttpReply {
+            status_line: "400 Bad Request",
+            headers: vec![("Content-Type", "application/json")],
+            chunks: vec![
+                br#"{"error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}"#
+                    .to_vec(),
+            ],
+        },
+        MockHttpReply {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            chunks: vec![turn_2_recovered_sse.as_bytes().to_vec()],
+        },
+    ])
+    .await;
+
+    let affinity = ProviderAccountAffinity::new("codex-fallback").unwrap();
+    let secret_handle = SecretHandleId::new("codex-fallback-handle").unwrap();
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    broker.register_secret(
+        secret_handle.clone(),
+        "oauth-fallback-token",
+        vec![server.base_url.clone()],
+        vec!["/codex/responses".to_owned()],
+        CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: affinity.clone(),
+        },
+    );
+
+    let cfg =
+        CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
+            .with_reasoning_effort("medium");
+    let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let provider = CodexResponsesProvider::new(cfg, broker)
+        .unwrap()
+        .with_replay_store(replay_store);
+
+    let (tx_1, _rx_1) = mpsc::channel(16);
+    let result_1 = provider
+        .stream_turn_typed(sample_plan(vec![user_message(1, "Step one")]), tx_1)
+        .await
+        .unwrap();
+
+    let mut plan_2 = sample_plan(vec![
+        user_message(1, "Step one"),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: result_1.assistant_content,
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+        user_message(3, "Step two"),
+    ]);
+    plan_2.turn_id = TurnId::new(2);
+    plan_2.replay_attachments = result_1.replay_attachments;
+
+    let (tx_2, _rx_2) = mpsc::channel(16);
+    let result_2 = provider.stream_turn_typed(plan_2, tx_2).await.unwrap();
+    let captured = server.captured();
+    server.finish().await;
+
+    assert_eq!(result_2.response_id.as_deref(), Some("resp_r2_ok"));
+    assert_eq!(captured.len(), 3);
+    let failed_body: Value = serde_json::from_slice(&captured[1].body).unwrap();
+    let recovered_body: Value = serde_json::from_slice(&captured[2].body).unwrap();
+    assert!(
+        failed_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"),
+        "first attempt of turn 2 must include stored encrypted reasoning"
+    );
+    assert!(
+        !recovered_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"),
+        "fallback retry must omit encrypted reasoning items"
+    );
+    assert!(
+        recovered_body.get("include").is_none(),
+        "fallback retry must omit reasoning.encrypted_content from include"
+    );
+}
+
+#[test]
+fn openai_api_kind_parses_case_insensitively_infers_endpoints_and_resolves_urls() {
+    assert_eq!(
+        OpenAiApiKind::from_str("Responses").unwrap(),
+        OpenAiApiKind::Responses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("OPENAI-RESPONSES").unwrap(),
+        OpenAiApiKind::Responses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("Codex-Responses").unwrap(),
+        OpenAiApiKind::CodexResponses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("openai-codex-responses").unwrap(),
+        OpenAiApiKind::CodexResponses
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("Chat-Completions").unwrap(),
+        OpenAiApiKind::ChatCompletions
+    );
+    assert_eq!(
+        OpenAiApiKind::from_str("openai-completions").unwrap(),
+        OpenAiApiKind::ChatCompletions
+    );
+    assert!(matches!(
+        OpenAiApiKind::from_str("unknown-api"),
+        Err(OpenAiError::InvalidConfig(_))
+    ));
+
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://chatgpt.com/backend-api"),
+        Some(OpenAiApiKind::CodexResponses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://chatgpt.com/backend-api/codex/responses"),
+        Some(OpenAiApiKind::CodexResponses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("http://127.0.0.1:8080/codex/responses"),
+        Some(OpenAiApiKind::CodexResponses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://api.openai.com/v1/responses"),
+        Some(OpenAiApiKind::Responses)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://api.openai.com/v1/chat/completions"),
+        Some(OpenAiApiKind::ChatCompletions)
+    );
+    assert_eq!(
+        OpenAiApiKind::from_endpoint("https://api.openai.com/v1"),
+        None
+    );
+
+    assert_eq!(
+        OpenAiApiKind::Responses.resolve_endpoint("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/responses"
+    );
+    assert_eq!(
+        OpenAiApiKind::ChatCompletions.resolve_endpoint("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        OpenAiApiKind::CodexResponses.resolve_endpoint("https://chatgpt.com/backend-api"),
+        DEFAULT_CODEX_RESPONSES_ENDPOINT
+    );
 }

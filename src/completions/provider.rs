@@ -11,7 +11,8 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
+    ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
+    ProviderTurnResult,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
@@ -27,16 +28,17 @@ use super::{
 };
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_MODULE_ID, StaticEpochProvider,
-        SystemClock,
+        Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock,
     },
     encode::EncodeOptions,
     error::OpenAiError,
     parse::ParseContext,
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
-        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, classify_attempt_error,
-        classify_http_error_outcome, classify_turn_completion, run_pre_delta_turn,
+        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, TurnAckTracker,
+        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
+        run_pre_delta_turn,
     },
 };
 
@@ -183,6 +185,15 @@ impl OpenAiChatCompletionsProvider {
         encoded: &EncodedChatCompletionsRequest,
         plan: &ProviderRequestPlan,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.build_http_request_with_epochs(encoded, plan, self.epoch_provider.current_epochs())
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedChatCompletionsRequest,
+        plan: &ProviderRequestPlan,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, OpenAiError> {
         let body_bytes = serde_json::to_vec(&encoded.body)
             .map_err(|error| OpenAiError::Json(error.to_string()))?;
 
@@ -202,8 +213,6 @@ impl OpenAiChatCompletionsProvider {
                 routing_key.as_str().to_owned(),
             );
         }
-
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -288,6 +297,7 @@ impl OpenAiChatCompletionsProvider {
 
         let encoded =
             encode_chat_completions_request_with_options(&self.config, &plan, &encode_opts)?;
+        let epochs = self.epoch_provider.current_epochs();
         let policy = self.config.retry_policy;
 
         run_pre_delta_turn(
@@ -296,7 +306,16 @@ impl OpenAiChatCompletionsProvider {
             self.clock.as_ref(),
             self.retry_sleeper.as_ref(),
             &event_tx,
-            |_attempt_num| self.send_encoded_attempt(&encoded, &plan, conn_epoch, &event_tx),
+            |_attempt_num, ack_tracker| {
+                self.send_encoded_attempt(
+                    &encoded,
+                    &plan,
+                    conn_epoch,
+                    epochs,
+                    &event_tx,
+                    ack_tracker,
+                )
+            },
         )
         .await
     }
@@ -306,16 +325,18 @@ impl OpenAiChatCompletionsProvider {
         encoded: &EncodedChatCompletionsRequest,
         plan: &ProviderRequestPlan,
         conn_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
-        let http_req = match self.build_http_request(encoded, plan) {
+        let http_req = match self.build_http_request_with_epochs(encoded, plan, epochs) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
 
         let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
             Ok(resp) => resp,
-            Err(sdk_err) => return classify_attempt_error(OpenAiError::Broker(sdk_err), false),
+            Err(sdk_err) => return classify_pre_response_error(sdk_err),
         };
 
         let status = stream_resp.status;
@@ -329,13 +350,7 @@ impl OpenAiChatCompletionsProvider {
                 provider_code,
                 body_excerpt,
             };
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                error,
-                self.clock.now_unix_ms(),
-                &self.config.retry_policy,
-            );
+            return classify_http_error_outcome(status, &headers, error, self.clock.now_unix_ms());
         }
 
         let body = ResponseBody::new(stream_resp);
@@ -351,7 +366,7 @@ impl OpenAiChatCompletionsProvider {
             continuation_ttl_ms: None,
         };
 
-        let mut gate = EventGate::pre_delta(event_tx);
+        let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
         match parse_chat_response(
             body,
             &parse_ctx,
@@ -362,8 +377,9 @@ impl OpenAiChatCompletionsProvider {
         )
         .await
         {
-            Ok(result) => classify_turn_completion(result, gate, &self.config.retry_policy),
-            Err(error) => classify_attempt_error(error, gate.emitted_any_delta()),
+            Ok(result) => classify_turn_completion(result, gate),
+            // Once HTTP 200 has arrived, transport errors must not trigger another attempt.
+            Err(error) => PreDeltaAttemptOutcome::FatalError(error),
         }
     }
 }
@@ -393,11 +409,10 @@ impl Provider for OpenAiChatCompletionsProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_with_options_typed(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }
