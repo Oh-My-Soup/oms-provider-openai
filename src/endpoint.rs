@@ -28,17 +28,18 @@ impl OpenAiApiKind {
     /// generic base URL so callers can apply their own default dialect.
     pub fn from_endpoint(url: &str) -> Option<Self> {
         let trimmed = url.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
+        let (path, _query) = split_query(trimmed);
+        if path.is_empty() {
             return None;
         }
-        if trimmed.ends_with("/codex/responses")
-            || trimmed.ends_with("/codex")
+        if path.ends_with("/codex/responses")
+            || path.ends_with("/codex")
             || is_official_codex_endpoint(trimmed)
         {
             Some(Self::CodexResponses)
-        } else if trimmed.ends_with("/chat/completions") {
+        } else if path.ends_with("/chat/completions") {
             Some(Self::ChatCompletions)
-        } else if trimmed.ends_with("/responses") {
+        } else if path.ends_with("/responses") {
             Some(Self::Responses)
         } else {
             None
@@ -65,9 +66,11 @@ impl FromStr for OpenAiApiKind {
                 Ok(Self::ChatCompletions)
             }
             "openai-codex-responses" | "codex-responses" => Ok(Self::CodexResponses),
-            _ => Err(OpenAiError::InvalidConfig(format!(
-                "unsupported OpenAI API kind `{raw}`; expected `openai-completions`, `openai-responses`, or `openai-codex-responses`"
-            ))),
+            // The value is not shown, because it can be a key that was pasted into the wrong field.
+            _ => Err(OpenAiError::InvalidConfig(
+                "unsupported OpenAI API kind; expected `openai-completions`, `openai-responses`, or `openai-codex-responses`"
+                    .to_owned(),
+            )),
         }
     }
 }
@@ -82,36 +85,47 @@ impl fmt::Display for OpenAiApiKind {
     }
 }
 
+/// Split a URL before its query or fragment. Endpoint paths are read from the first part, without
+/// slashes at its end, and added to it.
+fn split_query(url: &str) -> (&str, &str) {
+    let url = url.trim();
+    let query_start = url.find(['?', '#']).unwrap_or(url.len());
+    let (path, query) = url.split_at_checked(query_start).unwrap_or((url, ""));
+    (path.trim_end_matches('/'), query)
+}
+
 /// Resolve a base URL or full endpoint into the canonical `/v1/chat/completions` URL:
 /// - If `base_url` ends with `/v1/chat/completions` (or `/chat/completions`), use as-is.
 /// - If `base_url` ends with `/v1` (e.g. `https://llm.example.com/v1`), append `/chat/completions`.
 /// - Otherwise append `/v1/chat/completions`.
+///
+/// A query stays behind the path, here and in the other resolvers.
 pub fn resolve_chat_completions_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    let (path, query) = split_query(base_url);
+    if path.is_empty() {
         return String::new();
     }
-    if trimmed.ends_with("/v1/chat/completions") || trimmed.ends_with("/chat/completions") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/chat/completions")
+    if path.ends_with("/chat/completions") {
+        format!("{path}{query}")
+    } else if path.ends_with("/v1") {
+        format!("{path}/chat/completions{query}")
     } else {
-        format!("{trimmed}/v1/chat/completions")
+        format!("{path}/v1/chat/completions{query}")
     }
 }
 
 /// Resolve a base URL or full endpoint into the canonical `/v1/responses` URL.
 pub fn resolve_responses_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    let (path, query) = split_query(base_url);
+    if path.is_empty() {
         return String::new();
     }
-    if trimmed.ends_with("/responses") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/responses")
+    if path.ends_with("/responses") {
+        format!("{path}{query}")
+    } else if path.ends_with("/v1") {
+        format!("{path}/responses{query}")
     } else {
-        format!("{trimmed}/v1/responses")
+        format!("{path}/v1/responses{query}")
     }
 }
 
@@ -121,16 +135,16 @@ pub fn resolve_responses_endpoint(base_url: &str) -> String {
 /// - If `base_url` ends with `/codex`, append `/responses`.
 /// - Otherwise append `/codex/responses`.
 pub fn resolve_codex_responses_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    let (path, query) = split_query(base_url);
+    if path.is_empty() {
         return DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/codex/responses") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/codex") {
-        format!("{trimmed}/responses")
+    if path.ends_with("/codex/responses") {
+        format!("{path}{query}")
+    } else if path.ends_with("/codex") {
+        format!("{path}/responses{query}")
     } else {
-        format!("{trimmed}/codex/responses")
+        format!("{path}/codex/responses{query}")
     }
 }
 
@@ -141,18 +155,18 @@ pub fn resolve_codex_responses_endpoint(base_url: &str) -> String {
 /// - If `base_url` ends with `/codex`, append `/responses/compact`.
 /// - Otherwise append `/codex/responses/compact`.
 pub fn resolve_codex_compact_endpoint(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    let (path, query) = split_query(base_url);
+    if path.is_empty() {
         return DEFAULT_CODEX_COMPACT_ENDPOINT.to_owned();
     }
-    if trimmed.ends_with("/responses/compact") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/responses") {
-        format!("{trimmed}/compact")
-    } else if trimmed.ends_with("/codex") {
-        format!("{trimmed}/responses/compact")
+    if path.ends_with("/responses/compact") {
+        format!("{path}{query}")
+    } else if path.ends_with("/responses") {
+        format!("{path}/compact{query}")
+    } else if path.ends_with("/codex") {
+        format!("{path}/responses/compact{query}")
     } else {
-        format!("{trimmed}/codex/responses/compact")
+        format!("{path}/codex/responses/compact{query}")
     }
 }
 

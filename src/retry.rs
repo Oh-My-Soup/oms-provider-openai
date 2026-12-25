@@ -3,7 +3,9 @@
 
 use std::{collections::BTreeMap, future::Future};
 
-use oms_contracts::{ProviderEvent, ProviderTurnResult};
+use oms_contracts::{
+    ConnectionEpoch, ModelRequestOptions, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
+};
 pub(crate) use oms_provider_support::retry::{
     EventGate, PendingTurnCommit, TurnAckTracker, classify_turn_completion,
 };
@@ -16,10 +18,24 @@ pub use oms_provider_support::retry::{RetrySleeper, TokioRetrySleeper};
 use oms_sdk::{CancelSignal, Clock, SdkError};
 use tokio::sync::mpsc;
 
-use crate::error::{OpenAiError, is_openai_context_overflow};
+use crate::{
+    config::EpochSnapshot,
+    error::{OpenAiError, is_openai_context_overflow},
+};
+
+/// The values that all requests of one turn share.
+pub(crate) struct Turn<'a> {
+    pub(crate) plan: &'a ProviderRequestPlan,
+    pub(crate) request_options: &'a ModelRequestOptions,
+    pub(crate) connection_epoch: ConnectionEpoch,
+    pub(crate) epochs: EpochSnapshot,
+    pub(crate) event_tx: &'a mpsc::Sender<ProviderEvent>,
+}
 
 /// Classify a non-2xx HTTP response using [`classify_http_response`] into a
 /// [`PreDeltaAttemptOutcome`] carrying the structured [`OpenAiError::HttpStatus`].
+///
+/// A context overflow and an exhausted quota are final, whatever the status and the headers say.
 pub(crate) fn classify_http_error_outcome<T>(
     status: u16,
     headers: &BTreeMap<String, String>,
@@ -27,10 +43,10 @@ pub(crate) fn classify_http_error_outcome<T>(
     body_excerpt: String,
     now_unix_ms: u64,
 ) -> PreDeltaAttemptOutcome<T, OpenAiError> {
-    let context_overflow =
-        is_openai_context_overflow(Some(status), provider_code.as_deref(), &body_excerpt);
+    let is_final = provider_code.as_deref() == Some("insufficient_quota")
+        || is_openai_context_overflow(Some(status), provider_code.as_deref(), &body_excerpt);
     match classify_http_response(status, headers, now_unix_ms) {
-        RetryableHttpOutcome::Retryable { retry_after, .. } if !context_overflow => {
+        RetryableHttpOutcome::Retryable { retry_after, .. } if !is_final => {
             PreDeltaAttemptOutcome::RetryableError {
                 error: OpenAiError::HttpStatus {
                     status,

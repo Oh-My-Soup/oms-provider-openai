@@ -7,7 +7,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,20 +18,21 @@ use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
     ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner, HttpBrokerRequest,
-    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, PromptCacheRoutingKey,
-    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RunId, SamplingParams, SecretHandleId, ServiceTier, SessionId,
-    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, PolicyEpoch,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, RunId, SamplingParams, SecretHandleId, ServiceTier,
+    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
-    AnyOpenAiProvider, ChatCompletionsCompat, Clock, CodexResponsesConfig, CodexResponsesProvider,
-    DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT, DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions,
-    FixedClock, ImageDetail, ImageEncodeError, InMemoryImagePayloadResolver,
-    InMemoryReplayPayloadStore, MaxTokensField, ModelProvider, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    RetryPolicy, RetrySleeper, compute_projection_digest,
-    encode_chat_completions_request_with_options, encode_responses_request_with_options,
-    map_openai_cache_retention, map_openai_service_tier,
+    AnyOpenAiProvider, ChatCompletionsCompat, Clock, CodexCompactionOptions, CodexResponsesConfig,
+    CodexResponsesProvider, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, EncodedResponsesRequest, EpochProvider,
+    EpochSnapshot, FallbackReason, FixedClock, ImageDetail, ImageEncodeError,
+    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MaxTokensField, ModelProvider,
+    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, RequestReplayStrategy, RetryPolicy, RetrySleeper,
+    compute_projection_digest, encode_chat_completions_request_with_options,
+    encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
 };
 use oms_sdk::{CancelSignal, HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
@@ -746,10 +750,11 @@ fn responses_and_chat_encode_multimodal_image_refs_as_native_data_uris() {
     assert_eq!(chat_messages[2]["content"], "Captured screenshot");
     assert_eq!(chat_messages[3]["role"], "user");
     let trailing_parts = chat_messages[3]["content"].as_array().unwrap();
-    assert_eq!(trailing_parts.len(), 1);
-    assert_eq!(trailing_parts[0]["type"], "image_url");
+    assert_eq!(trailing_parts.len(), 2);
+    assert_eq!(trailing_parts[0]["type"], "text");
+    assert_eq!(trailing_parts[1]["type"], "image_url");
     assert_eq!(
-        trailing_parts[0]["image_url"]["url"],
+        trailing_parts[1]["image_url"]["url"],
         "data:image/webp;base64,UklGRldFQlA="
     );
 }
@@ -1689,4 +1694,310 @@ async fn responses_chat_and_codex_stream_turn_map_http_and_stream_failures_to_pr
             ..
         }
     ));
+}
+
+/// A policy that allows one wait of the time that [`busy_response`] asks for, but not two.
+fn one_wait_policy() -> RetryPolicy {
+    RetryPolicy::default()
+        .with_base_delay(Duration::from_millis(200))
+        .with_max_delay(Duration::from_secs(5))
+        .with_max_total_wait(Duration::from_secs(1))
+}
+
+fn busy_response() -> QueuedStreamOutcome {
+    error_response(
+        503,
+        BTreeMap::from([("retry-after-ms".to_owned(), "1000".to_owned())]),
+        r#"{"error":{"code":"server_error","message":"busy"}}"#,
+    )
+}
+
+/// Run a turn whose server is busy, refuses a part of the request with `code`, and is busy again.
+async fn assert_one_wait(
+    code: &str,
+    plan: ProviderRequestPlan,
+    build: impl FnOnce(Arc<StreamingMockBroker>, Arc<RecordingSleeper>) -> Box<dyn ModelProvider>,
+) {
+    let refusal = json!({"error": {"code": code, "message": "refused"}}).to_string();
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        busy_response(),
+        error_response(400, BTreeMap::new(), &refusal),
+        busy_response(),
+        sse_response(&responses_text_sse("resp_late", "Too late")),
+    ]));
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let sleeper = Arc::new(RecordingSleeper::new(clock));
+    let provider = build(broker.clone(), sleeper.clone());
+
+    let (tx, _rx) = mpsc::channel(32);
+    let error = provider.stream_turn(plan, tx).await.unwrap_err();
+    assert!(
+        matches!(error, SdkError::ProviderRejected { status: 503, .. }),
+        "code={code} got={error:?}"
+    );
+    assert_eq!(broker.captured_requests().len(), 3, "code={code}");
+    assert_eq!(sleeper.recorded(), [Duration::from_secs(1)], "code={code}");
+}
+
+#[tokio::test]
+async fn a_responses_fallback_does_not_renew_the_retry_budget() {
+    let config = responses_config()
+        .with_reasoning_effort("medium")
+        .with_retry_policy(one_wait_policy());
+
+    for code in ["previous_response_not_found", "invalid_encrypted_content"] {
+        let plan = valid_continuation_plan(&config);
+        assert_one_wait(code, plan, |broker, sleeper| {
+            let provider = OpenAiResponsesProvider::new(config.clone(), broker)
+                .unwrap()
+                .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)))
+                .with_retry_sleeper(sleeper);
+            Box::new(provider)
+        })
+        .await;
+    }
+}
+
+fn codex_config() -> CodexResponsesConfig {
+    CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-codex").unwrap(),
+        SecretHandleId::new("openai-codex-oauth").unwrap(),
+    )
+    .with_retry_policy(one_wait_policy())
+}
+
+#[tokio::test]
+async fn a_codex_fallback_does_not_renew_the_retry_budget() {
+    assert_one_wait(
+        "invalid_encrypted_content",
+        simple_user_plan(),
+        |broker, sleeper| {
+            let provider = CodexResponsesProvider::new(codex_config(), broker)
+                .unwrap()
+                .with_retry_sleeper(sleeper);
+            Box::new(provider)
+        },
+    )
+    .await;
+}
+
+/// Epochs that change each time somebody reads them.
+#[derive(Default)]
+struct ChangingEpochs(AtomicU64);
+
+impl EpochProvider for ChangingEpochs {
+    fn current_epochs(&self) -> EpochSnapshot {
+        EpochSnapshot {
+            policy_epoch: PolicyEpoch::new(self.0.fetch_add(1, Ordering::Relaxed) + 1),
+            ..EpochSnapshot::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_codex_compaction_keeps_its_epochs() {
+    let compacted = json!({
+        "output": [{"type": "compaction", "id": "cmp_1", "encrypted_content": "enc"}]
+    });
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        busy_response(),
+        sse_response(&compacted.to_string()),
+    ]));
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let provider = CodexResponsesProvider::new(codex_config(), broker.clone())
+        .unwrap()
+        .with_epoch_provider(Arc::new(ChangingEpochs::default()))
+        .with_retry_sleeper(Arc::new(RecordingSleeper::new(clock)));
+
+    provider
+        .compact_remote(&simple_user_plan(), &CodexCompactionOptions::new())
+        .await
+        .unwrap();
+
+    let epochs: Vec<PolicyEpoch> = broker
+        .captured_requests()
+        .iter()
+        .map(|request| request.policy_epoch)
+        .collect();
+    assert_eq!(epochs, [PolicyEpoch::new(1), PolicyEpoch::new(1)]);
+}
+
+#[tokio::test]
+async fn an_exhausted_quota_is_not_retried() {
+    for (code, request_count) in [("insufficient_quota", 1), ("rate_limit_exceeded", 2)] {
+        let body = json!({"error": {"code": code, "message": "limit"}}).to_string();
+        let broker = Arc::new(StreamingMockBroker::new(vec![
+            error_response(429, BTreeMap::new(), &body),
+            sse_response(&responses_text_sse("resp_1", "Done")),
+        ]));
+        let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+        let provider = OpenAiResponsesProvider::new(responses_config(), broker.clone())
+            .unwrap()
+            .with_retry_sleeper(Arc::new(RecordingSleeper::new(clock)));
+
+        let (tx, _rx) = mpsc::channel(32);
+        let result = provider.stream_turn_typed(simple_user_plan(), tx).await;
+        assert_eq!(result.is_ok(), request_count == 2, "code={code}");
+        assert_eq!(
+            broker.captured_requests().len(),
+            request_count,
+            "code={code}"
+        );
+    }
+}
+
+fn text_block(text: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: text.to_owned(),
+    }
+}
+
+fn image_block(blob_ref: &BlobRef) -> ContentBlock {
+    ContentBlock::ImageRef {
+        blob_ref: blob_ref.clone(),
+        media_type: "image/png".to_owned(),
+    }
+}
+
+fn tool_call(number: u64, native_id: &str) -> ContentBlock {
+    ContentBlock::ToolCall(ToolCallSpec {
+        logical_call_id: LogicalCallId::new(number),
+        provider_call_id: Some(ProviderCallId::new(native_id).unwrap()),
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Host,
+        tool_name: "screenshot".to_owned(),
+        arguments_json: json!({}),
+    })
+}
+
+fn tool_result(number: u64, native_id: &str, content_blocks: Vec<ContentBlock>) -> ContentBlock {
+    ContentBlock::ToolResult(ToolResultBlock {
+        logical_call_id: LogicalCallId::new(number),
+        provider_call_id: Some(ProviderCallId::new(native_id).unwrap()),
+        provider_item_id: None,
+        tool_name: "screenshot".to_owned(),
+        outcome: ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks,
+                details_json: Value::Null,
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        },
+    })
+}
+
+/// The plan after a reply to `encoded`, which was the request of `plan`.
+fn next_plan(plan: &ProviderRequestPlan, encoded: &EncodedResponsesRequest) -> ProviderRequestPlan {
+    let mut next = plan.clone();
+    let reply_id = u64::try_from(plan.messages.len()).unwrap() + 1;
+    next.messages.extend([
+        sample_message(reply_id, MessageRole::Assistant, vec![text_block("Done")]),
+        sample_message(reply_id + 1, MessageRole::User, vec![text_block("Next")]),
+    ]);
+    next.continuation = Some(Continuation {
+        connection_epoch: ConnectionEpoch::initial(),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp_previous".to_owned()),
+        acknowledged_input: encoded.covered_entries.clone(),
+        projection_digest: encoded.next_projection_digest.clone(),
+        delivered_injection_ids: Some(BTreeSet::new()),
+        expires_at_unix_ms: None,
+    });
+    next
+}
+
+#[test]
+fn an_image_that_became_available_replaces_its_placeholder() {
+    let png = b"\x89PNG\r\n\x1a\nlate".to_vec();
+    let late_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png));
+    let lost_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"lost"));
+    let without_images = InMemoryImagePayloadResolver::new();
+    let mut with_image = InMemoryImagePayloadResolver::new();
+    with_image.insert(late_ref.clone(), png);
+
+    let images = vec![image_block(&late_ref), image_block(&lost_ref)];
+    let user_images = vec![sample_message(1, MessageRole::User, images.clone())];
+    let tool_images = vec![
+        sample_message(1, MessageRole::User, vec![text_block("Look")]),
+        sample_message(2, MessageRole::Assistant, vec![tool_call(1, "call_1")]),
+        sample_message(3, MessageRole::Tool, vec![tool_result(1, "call_1", images)]),
+    ];
+    let config = responses_config();
+    let encode = |plan: &ProviderRequestPlan, options: &EncodeOptions<'_>| {
+        encode_responses_request_with_options(&config, plan, options).unwrap()
+    };
+    let changed = RequestReplayStrategy::CanonicalFullHistoryFallback {
+        reason: FallbackReason::ProjectionDigestMismatch,
+    };
+
+    for messages in [user_images, tool_images] {
+        let first_plan = sample_plan(messages);
+        let first = encode(&first_plan, &EncodeOptions::new(1));
+        let second_plan = next_plan(&first_plan, &first);
+
+        let still_missing = EncodeOptions::new(1).with_image_resolver(&without_images);
+        let unchanged = encode(&second_plan, &still_missing);
+        assert_eq!(unchanged.strategy, RequestReplayStrategy::Continuation);
+
+        let available = EncodeOptions::new(1).with_image_resolver(&with_image);
+        let second = encode(&second_plan, &available);
+        assert_eq!(second.strategy, changed);
+        assert!(second.body.to_string().contains("data:image/png;base64,"));
+
+        let third_plan = next_plan(&second_plan, &second);
+        let third = encode(&third_plan, &available);
+        assert_eq!(third.strategy, RequestReplayStrategy::Continuation);
+        assert!(!third.body.to_string().contains("data:image/png;base64,"));
+
+        let other_detail = available.with_image_detail(ImageDetail::High);
+        assert_eq!(encode(&third_plan, &other_detail).strategy, changed);
+    }
+}
+
+#[test]
+fn chat_sends_tool_images_after_the_last_reply_with_their_call() {
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    let mut add_image = |bytes: &[u8]| {
+        let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(bytes));
+        resolver.insert(blob_ref.clone(), bytes.to_vec());
+        image_block(&blob_ref)
+    };
+    let first_result = tool_result(1, "call_a", vec![add_image(b"one"), add_image(b"two")]);
+    let second_result = tool_result(2, "call_b", vec![add_image(b"three")]);
+    let plan = sample_plan(vec![
+        sample_message(1, MessageRole::User, vec![text_block("Look")]),
+        sample_message(
+            2,
+            MessageRole::Assistant,
+            vec![tool_call(1, "call_a"), tool_call(2, "call_b")],
+        ),
+        sample_message(3, MessageRole::User, vec![first_result]),
+        sample_message(4, MessageRole::User, vec![second_result]),
+    ]);
+
+    let options = EncodeOptions::new(1).with_image_resolver(&resolver);
+    let encoded =
+        encode_chat_completions_request_with_options(&chat_config(), &plan, &options).unwrap();
+    let messages = encoded.body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "user"]);
+
+    let image_types: Vec<&str> = messages[4]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        image_types,
+        ["text", "image_url", "image_url", "text", "image_url"]
+    );
+    let label = |index: usize| messages[4]["content"][index]["text"].as_str().unwrap();
+    assert!(label(0).contains("call_a"));
+    assert!(label(3).contains("call_b"));
 }

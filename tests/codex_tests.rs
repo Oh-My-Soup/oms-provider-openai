@@ -15,10 +15,12 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    ContentBlock, ContentDigest, CredentialScope, HttpBrokerRequest, HttpBrokerResponse,
-    MessageRole, ModelRequestOptions, PromptCacheRoutingKey, ProviderAccountAffinity,
-    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId,
-    SamplingParams, SecretHandleId, ServiceTier, SessionId, TurnId,
+    ContentBlock, ContentDigest, CredentialScope, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, ModuleId,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayAttachment, ReplayMode, RunId,
+    SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput,
+    ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId,
@@ -28,11 +30,12 @@ use oms_provider_openai::{
     DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail,
     InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
     ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID, ReplayPayloadStore, RetryPolicy,
-    StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
+    SignedReasoningPayload, StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
     encode_codex_compaction_request, encode_codex_responses_request_with_options,
     is_official_codex_endpoint, normalize_codex_reasoning_effort, parse_codex_compaction_response,
     resolve_codex_compact_endpoint, resolve_codex_responses_endpoint, sanitize_codex_call_id,
 };
+use oms_provider_support::store_verified_payload;
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
 use tokio::{
@@ -533,7 +536,6 @@ fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_
     assert_eq!(normalize_codex_reasoning_effort("off"), None);
 
     assert_eq!(sanitize_codex_call_id("call_valid_01"), "call_valid_01");
-    assert_eq!(sanitize_codex_call_id("call_abc|fc_item_99"), "call_abc");
     let oversized = "x".repeat(90);
     let sanitized_long = sanitize_codex_call_id(&oversized);
     assert!(sanitized_long.len() <= 64);
@@ -1606,10 +1608,10 @@ fn openai_api_kind_parses_case_insensitively_infers_endpoints_and_resolves_urls(
         OpenAiApiKind::from_str("openai-completions").unwrap(),
         OpenAiApiKind::ChatCompletions
     );
-    assert!(matches!(
-        OpenAiApiKind::from_str("unknown-api"),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
+    // The value can be a key in the wrong field, so the error must not repeat it.
+    let error = OpenAiApiKind::from_str("0123456789abcdef").unwrap_err();
+    assert!(matches!(error, OpenAiError::InvalidConfig(_)));
+    assert!(!format!("{error} {error:?}").contains("0123456789abcdef"));
 
     assert_eq!(
         OpenAiApiKind::from_endpoint("https://chatgpt.com/backend-api"),
@@ -1648,4 +1650,150 @@ fn openai_api_kind_parses_case_insensitively_infers_endpoints_and_resolves_urls(
         OpenAiApiKind::CodexResponses.resolve_endpoint("https://chatgpt.com/backend-api"),
         DEFAULT_CODEX_RESPONSES_ENDPOINT
     );
+}
+
+#[test]
+fn a_query_stays_behind_the_endpoint_path() {
+    for (kind, base_url, endpoint_url) in [
+        (
+            OpenAiApiKind::CodexResponses,
+            "https://chatgpt.com/backend-api/?trace=1",
+            "https://chatgpt.com/backend-api/codex/responses?trace=1",
+        ),
+        (
+            OpenAiApiKind::Responses,
+            "https://llm.example.com/v1?key=a/b",
+            "https://llm.example.com/v1/responses?key=a/b",
+        ),
+        (
+            OpenAiApiKind::ChatCompletions,
+            "https://llm.example.com?version=2",
+            "https://llm.example.com/v1/chat/completions?version=2",
+        ),
+    ] {
+        assert_eq!(kind.resolve_endpoint(base_url), endpoint_url);
+        assert_eq!(kind.resolve_endpoint(endpoint_url), endpoint_url);
+        assert_eq!(OpenAiApiKind::from_endpoint(endpoint_url), Some(kind));
+    }
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://chatgpt.com/backend-api/codex/responses?trace=1"),
+        "https://chatgpt.com/backend-api/codex/responses/compact?trace=1"
+    );
+}
+
+fn codex_config() -> CodexResponsesConfig {
+    CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("codex-acct").unwrap(),
+        SecretHandleId::new("codex-oauth-handle").unwrap(),
+    )
+}
+
+#[test]
+fn different_calls_keep_different_codex_ids() {
+    let native_ids = ["call_a|item_1", "call_a|item_2", "call_a"];
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for (number, native_id) in (1..).zip(native_ids) {
+        let logical_call_id = LogicalCallId::new(number);
+        let provider_call_id = Some(ProviderCallId::new(native_id).unwrap());
+        calls.push(ContentBlock::ToolCall(ToolCallSpec {
+            logical_call_id,
+            provider_call_id: provider_call_id.clone(),
+            provider_item_id: None,
+            execution_owner: ExecutionOwner::Host,
+            tool_name: "read".to_owned(),
+            arguments_json: json!({}),
+        }));
+        results.push(ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id,
+            provider_call_id,
+            provider_item_id: None,
+            tool_name: "read".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text(native_id),
+            },
+        }));
+    }
+    let plan = sample_plan(vec![
+        user_message(1, "Read"),
+        CanonicalMessage {
+            role: MessageRole::Assistant,
+            content: calls,
+            ..user_message(2, "")
+        },
+        CanonicalMessage {
+            role: MessageRole::Tool,
+            content: results,
+            ..user_message(3, "")
+        },
+    ]);
+
+    let options = EncodeOptions::new(1);
+    let encoded =
+        encode_codex_responses_request_with_options(&codex_config(), &plan, &options).unwrap();
+    let wire_ids = |item_type: &str| -> Vec<String> {
+        encoded.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == item_type)
+            .map(|item| item["call_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let call_ids = wire_ids("function_call");
+    assert_eq!(call_ids, wire_ids("function_call_output"));
+    assert_eq!(call_ids[2], "call_a");
+    assert_ne!(call_ids[0], call_ids[1]);
+    assert_ne!(call_ids[0], call_ids[2]);
+    assert_ne!(call_ids[1], call_ids[2]);
+}
+
+#[test]
+fn compaction_sends_stored_reasoning_only_to_its_own_endpoint() {
+    let config = codex_config();
+    let store = InMemoryReplayPayloadStore::new();
+    let item = json!({
+        "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"
+    });
+    let payload = SignedReasoningPayload {
+        response_id: None,
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        items: vec![item.to_string()],
+    };
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+
+    let mut reply = user_message(2, "Answer");
+    reply.role = MessageRole::Assistant;
+    reply.content.insert(
+        0,
+        ContentBlock::Reasoning {
+            text: String::new(),
+            signature: Some("enc-1".to_owned()),
+        },
+    );
+    let mut plan = sample_plan(vec![user_message(1, "Ask"), reply, user_message(3, "Next")]);
+    plan.replay_attachments = vec![ReplayAttachment {
+        owner: ModuleId::new(PROVIDER_MODULE_ID).unwrap(),
+        format_version: semver::Version::new(0, 1, 0),
+        scope: "turn:1:signed_reasoning".to_owned(),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"projection"),
+        compatibility_key: config.compatibility_key(),
+        payload_ref: store_verified_payload(Some(&store), payload_bytes).unwrap(),
+        replay_mode: ReplayMode::SignedBlock,
+    }];
+
+    let options = EncodeOptions::new(1).with_replay_store(&store);
+    let has_reasoning = |config: &CodexResponsesConfig| {
+        let compaction_options = CodexCompactionOptions::new();
+        let encoded =
+            encode_codex_compaction_request(config, &plan, &options, &compaction_options).unwrap();
+        let body = String::from_utf8(encoded.body_bytes().unwrap()).unwrap();
+        body.contains("enc-1")
+    };
+    assert!(has_reasoning(&config));
+    let elsewhere = config.with_compact_endpoint_url("https://proxy.example/responses/compact");
+    assert!(!has_reasoning(&elsewhere));
 }

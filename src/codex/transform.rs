@@ -96,20 +96,15 @@ pub fn normalize_codex_reasoning_effort(effort: &str) -> Option<&'static str> {
 /// Sanitize a tool `call_id` to conform to the `OpenAI` Codex 64-character and `[a-zA-Z0-9_-]`
 /// constraints while preserving collision resistance deterministically.
 ///
-/// Composite IDs separated by `|` or `\n` keep their base call-ID segment so call and output
-/// items always correlate identically. Already-valid IDs `<= 64` chars are returned unchanged.
+/// Valid IDs of at most 64 characters are returned unchanged. Any other ID gets a hash of its
+/// whole text, because IDs such as `call_a|item_1` and `call_a|item_2` name different calls.
 pub fn sanitize_codex_call_id(raw_call_id: &str) -> String {
     if raw_call_id.is_empty() {
         let digest = ContentDigest::sha256_of(b"empty");
         let short_hash: String = digest.as_hex().chars().take(12).collect();
         return format!("call_{short_hash}");
     }
-    let base = match raw_call_id.find(['|', '\n']) {
-        Some(0) => raw_call_id.get(1..).unwrap_or_default(),
-        Some(sep_idx) => raw_call_id.get(..sep_idx).unwrap_or(raw_call_id),
-        None => raw_call_id,
-    };
-    let sanitized: String = base
+    let sanitized: String = raw_call_id
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
@@ -120,11 +115,10 @@ pub fn sanitize_codex_call_id(raw_call_id: &str) -> String {
         })
         .collect();
     let trimmed = sanitized.trim_end_matches('_');
-    if !trimmed.is_empty() && trimmed.len() <= MAX_CODEX_CALL_ID_LEN && trimmed == base {
+    if !trimmed.is_empty() && trimmed.len() <= MAX_CODEX_CALL_ID_LEN && trimmed == raw_call_id {
         return trimmed.to_owned();
     }
-    let hash_input = if base.is_empty() { raw_call_id } else { base };
-    let digest = ContentDigest::sha256_of(hash_input.as_bytes());
+    let digest = ContentDigest::sha256_of(raw_call_id.as_bytes());
     let hash_suffix: String = digest.as_hex().chars().take(12).collect();
     let effective_base = if trimmed.is_empty() { "call" } else { trimmed };
     let max_prefix = MAX_CODEX_CALL_ID_LEN

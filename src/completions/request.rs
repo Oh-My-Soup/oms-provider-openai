@@ -361,6 +361,8 @@ fn encode_chat_message_slice(
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
+    // Tool messages cannot have images, so a user message has them after the last tool reply.
+    let mut tool_images: Vec<Value> = Vec::new();
     let mut idx = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -455,6 +457,7 @@ fn encode_chat_message_slice(
                             .join("\n");
                         Value::String(joined)
                     };
+                    flush_tool_images(&mut tool_images, out_messages);
                     out_messages.push(json!({
                         "role": role_str,
                         "content": content_value,
@@ -467,6 +470,7 @@ fn encode_chat_message_slice(
                         call_id_by_logical,
                         &expected_call_order,
                         options,
+                        &mut tool_images,
                         out_messages,
                     )?;
                 }
@@ -474,6 +478,7 @@ fn encode_chat_message_slice(
             }
 
             MessageRole::Assistant => {
+                flush_tool_images(&mut tool_images, out_messages);
                 expected_call_order = extract_host_call_order(msg);
                 let mut text_segments: Vec<String> = Vec::new();
                 let mut reasoning_segments: Vec<String> = Vec::new();
@@ -601,6 +606,7 @@ fn encode_chat_message_slice(
                     call_id_by_logical,
                     &expected_call_order,
                     options,
+                    &mut tool_images,
                     out_messages,
                 )?;
                 expected_call_order.clear();
@@ -608,7 +614,18 @@ fn encode_chat_message_slice(
         }
     }
 
+    flush_tool_images(&mut tool_images, out_messages);
     Ok(())
+}
+
+fn flush_tool_images(tool_images: &mut Vec<Value>, out_messages: &mut Vec<Value>) {
+    if tool_images.is_empty() {
+        return;
+    }
+    out_messages.push(json!({
+        "role": "user",
+        "content": std::mem::take(tool_images),
+    }));
 }
 
 fn emit_ordered_chat_tool_results(
@@ -616,6 +633,7 @@ fn emit_ordered_chat_tool_results(
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
     options: &EncodeOptions<'_>,
+    tool_images: &mut Vec<Value>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
     let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
@@ -631,21 +649,19 @@ fn emit_ordered_chat_tool_results(
         },
     )?;
 
-    let mut trailing_image_blocks: Vec<Value> = Vec::new();
     for (native_id, result) in ordered {
-        let content =
-            encode_chat_tool_outcome(&result.outcome, options, &mut trailing_image_blocks)?;
+        let first_image = tool_images.len();
+        let content = encode_chat_tool_outcome(&result.outcome, options, tool_images)?;
+        // The images of several calls share one message, so the model needs to know whose they are.
+        if tool_images.len() > first_image {
+            let label =
+                json!({ "type": "text", "text": format!("Images of tool call {native_id}:") });
+            tool_images.insert(first_image, label);
+        }
         out_messages.push(json!({
             "role": "tool",
             "tool_call_id": native_id,
             "content": content,
-        }));
-    }
-
-    if !trailing_image_blocks.is_empty() {
-        out_messages.push(json!({
-            "role": "user",
-            "content": trailing_image_blocks,
         }));
     }
 

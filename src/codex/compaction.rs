@@ -22,6 +22,7 @@ use super::{
 use crate::{
     config::PROVIDER_MODULE_ID,
     encode::{EncodeOptions, input_items::serialize_body},
+    endpoint::resolve_codex_compact_endpoint,
     error::OpenAiError,
     parse::parse_token_usage,
     replay::ReplayPayloadStore,
@@ -166,8 +167,16 @@ pub fn encode_codex_compaction_request(
         .collect();
     let base_projection_digest = compute_codex_projection_digest(config, plan, &covered_entries);
 
+    // Stored reasoning goes only to the endpoint that returned it. A separate compaction endpoint
+    // can be another server, so its key matches no stored item.
+    let compact_endpoint = config.effective_compact_endpoint();
+    let mut replay_key = compat_key.clone();
+    if compact_endpoint != resolve_codex_compact_endpoint(&config.endpoint_url) {
+        replay_key.endpoint = compact_endpoint;
+    }
+
     let (base_instructions, mut input, _delivered) =
-        build_codex_input_and_instructions(config, plan, &compat_key, encode_options)?;
+        build_codex_input_and_instructions(config, plan, &replay_key, encode_options)?;
     sanitize_input_call_ids(&mut input.items);
 
     let extra_trimmed = compaction_options

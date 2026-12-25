@@ -1,16 +1,19 @@
 //! Input items of a Responses request.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     mem,
 };
 
-use oms_contracts::{LogicalCallId, ProviderCallId, ToolCallSpec};
+use oms_contracts::{BlobRef, LogicalCallId, ProviderCallId, ToolCallSpec};
 use oms_provider_support::scrub_error_label;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::error::{MalformedCorrelationKind, OpenAiError};
+
+/// Images by blob and declared media type.
+pub(crate) type ImageSet = BTreeSet<(BlobRef, String)>;
 
 /// The `input` of a request that is being built.
 #[derive(Debug, Default)]
@@ -18,6 +21,8 @@ pub(crate) struct InputItems {
     pub(crate) items: Vec<Value>,
     /// Exact JSON text of the items that must be sent as the API returned them, by index.
     pub(crate) verbatim: BTreeMap<usize, String>,
+    /// Images that the server has as data and not as placeholder text.
+    pub(crate) native_images: ImageSet,
 }
 
 impl InputItems {
