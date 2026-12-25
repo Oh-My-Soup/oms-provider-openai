@@ -19,10 +19,10 @@ use oms_contracts::{
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
     StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
-    retry::{PreDeltaAttemptOutcome, execute_pre_delta_with_retry},
+    retry::{PreDeltaAttemptOutcome, PreDeltaRetryError, execute_pre_delta_with_retry},
 };
 use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::{
     CodexAttestationProvider, codex_headers,
@@ -47,7 +47,7 @@ use crate::{
     quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
-        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, TurnAckTracker,
+        EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, Turn, TurnAckTracker,
         classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
         map_retry_error, run_pre_delta_turn,
     },
@@ -494,6 +494,9 @@ impl CodexResponsesProvider {
     /// Execute a streaming Codex Responses turn with additive [`ModelRequestOptions`] (honoring
     /// `ServiceTier` and `CacheRetention`; stripping unsupported sampling parameters), with
     /// bounded pre-delta retry via [`oms_provider_support::retry::execute_pre_delta_with_retry`].
+    ///
+    /// When the server refuses encrypted reasoning, the request is sent once more without it. All
+    /// requests of the turn share one retry budget.
     pub async fn stream_turn_with_options_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -501,79 +504,61 @@ impl CodexResponsesProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, OpenAiError> {
         request_options.validate()?;
-        let connection_epoch = self.connection_epoch();
-        let epochs = self.epoch_provider.current_epochs();
-        let ack_tracker = TurnAckTracker::new();
-        let mut omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
-        let mut include_was_rejected = false;
+        let turn = Turn {
+            plan: &plan,
+            request_options: &request_options,
+            connection_epoch: self.connection_epoch(),
+            epochs: self.epoch_provider.current_epochs(),
+            event_tx: &event_tx,
+        };
+        let omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
+        let request = AsyncMutex::new(TurnRequest {
+            encoded: self.encode_turn(&turn, omit_reasoning)?,
+            omit_reasoning,
+            include_was_rejected: false,
+        });
 
-        loop {
-            let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
-                .with_connection_epoch(connection_epoch)
-                .with_request_options(&request_options)
-                .with_replay_store(self.replay_store.as_ref())
-                .with_omit_encrypted_reasoning(omit_reasoning);
-            if let Some(ref resolver) = self.contribution_resolver {
-                encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
-            }
-            if let Some(ref resolver) = self.image_resolver {
-                encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
-            }
-            if let Some(detail) = self.image_detail {
-                encode_opts = encode_opts.with_image_detail(detail);
-            }
+        let result = run_pre_delta_turn(
+            &self.config.retry_policy,
+            &self.cancel_signal,
+            self.clock.as_ref(),
+            self.retry_sleeper.as_ref(),
+            &event_tx,
+            |_attempt_num, ack_tracker| self.send_turn_attempt(&turn, &request, ack_tracker),
+        )
+        .await?;
 
-            let encoded = encode_codex_responses_request_internal(
-                &self.config,
-                &plan,
-                &encode_opts,
-                omit_reasoning,
-            )?;
-            let policy = self.config.retry_policy;
-            let emitted_any_delta = AtomicBool::new(false);
-
-            match run_pre_delta_turn(
-                &policy,
-                &self.cancel_signal,
-                self.clock.as_ref(),
-                self.retry_sleeper.as_ref(),
-                &event_tx,
-                |_attempt_num, _inner_ack| {
-                    self.send_turn_attempt(
-                        &encoded,
-                        &plan,
-                        connection_epoch,
-                        epochs,
-                        &event_tx,
-                        ack_tracker.clone(),
-                        &emitted_any_delta,
-                    )
-                },
-            )
-            .await
-            {
-                Ok(result) => {
-                    if include_was_rejected {
-                        self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
-                    }
-                    return Ok(result);
-                }
-                Err(error) => {
-                    if emitted_any_delta.load(Ordering::Acquire) {
-                        return Err(error);
-                    }
-                    if !omit_reasoning
-                        && encoded.uses_encrypted_reasoning()
-                        && error.is_rejected_reasoning()
-                    {
-                        omit_reasoning = true;
-                        include_was_rejected = !encoded.has_encrypted_reasoning_input;
-                    } else {
-                        return Err(error);
-                    }
-                }
-            }
+        if request.into_inner().include_was_rejected {
+            self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
         }
+        Ok(result)
+    }
+
+    fn encode_turn(
+        &self,
+        turn: &Turn<'_>,
+        omit_reasoning: bool,
+    ) -> Result<EncodedCodexRequest, OpenAiError> {
+        let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(turn.connection_epoch)
+            .with_request_options(turn.request_options)
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(omit_reasoning);
+        if let Some(resolver) = &self.contribution_resolver {
+            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(resolver) = &self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            encode_opts = encode_opts.with_image_detail(detail);
+        }
+        encode_codex_responses_request_internal(
+            &self.config,
+            turn.plan,
+            &encode_opts,
+            omit_reasoning,
+        )
     }
 
     /// Execute a Codex remote compaction (`/responses/compact`) request through the brokered
@@ -585,6 +570,7 @@ impl CodexResponsesProvider {
         compaction_options: &CodexCompactionOptions,
     ) -> Result<CodexCompactionResult, OpenAiError> {
         let connection_epoch = self.connection_epoch();
+        // A retry with newer epochs would authorize a request that was encoded under the old ones.
         let epochs = self.epoch_provider.current_epochs();
         let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
             .with_connection_epoch(connection_epoch)
@@ -615,17 +601,63 @@ impl CodexResponsesProvider {
         .map_err(map_retry_error)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "single attempt forwards frozen plan, epochs, event sink, ack tracker, and delta latch"
-    )]
+    /// Run one attempt of the retry policy.
+    ///
+    /// When the server refuses encrypted reasoning, the request without it is sent inside the same
+    /// attempt. A second run of the retry policy would start with a new budget.
     async fn send_turn_attempt(
         &self,
+        turn: &Turn<'_>,
+        request: &AsyncMutex<TurnRequest>,
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
+        // Attempts run one after another, so nothing else waits for this lock.
+        let mut request = request.lock().await;
+        let emitted_any_delta = AtomicBool::new(false);
+
+        loop {
+            let outcome = self
+                .send_encoded_attempt(
+                    &request.encoded,
+                    turn,
+                    ack_tracker.clone(),
+                    &emitted_any_delta,
+                )
+                .await;
+            let (PreDeltaAttemptOutcome::FatalError(error)
+            | PreDeltaAttemptOutcome::RetryableError { error, .. }) = &outcome
+            else {
+                return outcome;
+            };
+
+            // RFC-0001 R9/R13: Never replay once any observable assistant delta has been emitted.
+            let can_omit_reasoning = !emitted_any_delta.load(Ordering::Acquire)
+                && !request.omit_reasoning
+                && request.encoded.uses_encrypted_reasoning()
+                && error.is_rejected_reasoning();
+            if !can_omit_reasoning {
+                return outcome;
+            }
+
+            if self.cancel_signal.is_cancelled() {
+                return PreDeltaAttemptOutcome::FatalError(map_retry_error(
+                    PreDeltaRetryError::Cancelled,
+                ));
+            }
+
+            request.omit_reasoning = true;
+            request.include_was_rejected = !request.encoded.has_encrypted_reasoning_input;
+            request.encoded = match self.encode_turn(turn, true) {
+                Ok(next) => next,
+                Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+            };
+        }
+    }
+
+    async fn send_encoded_attempt(
+        &self,
         encoded: &EncodedCodexRequest,
-        plan: &ProviderRequestPlan,
-        connection_epoch: ConnectionEpoch,
-        epochs: EpochSnapshot,
-        event_tx: &mpsc::Sender<ProviderEvent>,
+        turn: &Turn<'_>,
         ack_tracker: TurnAckTracker,
         emitted_any_delta: &AtomicBool,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
@@ -635,9 +667,9 @@ impl CodexResponsesProvider {
         };
         let http_req = match self.build_http_request_with_epochs(
             encoded,
-            plan,
+            turn.plan,
             attestation.as_deref(),
-            epochs,
+            turn.epochs,
         ) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
@@ -665,8 +697,8 @@ impl CodexResponsesProvider {
 
         let body = ResponseBody::new(stream_resp);
         let parse_ctx = ParseContext {
-            connection_epoch,
-            turn_id: plan.turn_id,
+            connection_epoch: turn.connection_epoch,
+            turn_id: turn.plan.turn_id,
             covered_entries: encoded.covered_entries.clone(),
             base_projection_digest: encoded.next_projection_digest.clone(),
             compatibility_key: encoded.compatibility_key.clone(),
@@ -675,7 +707,7 @@ impl CodexResponsesProvider {
             // Codex runs stateless (`store: false`), so continuations are never minted.
             continuation_ttl_ms: None,
         };
-        let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
+        let mut gate = EventGate::pre_delta_with_ack(turn.event_tx, ack_tracker);
         // Codex Responses is always stateless (`store: false`), so `allow_continuation` is `false`
         // to ensure neither `ContinuationUpdated` nor `Completed` ever emits a continuation even
         // when a server or proxy omits `"store": false` in the echoed response object.
@@ -757,6 +789,14 @@ impl CodexResponsesProvider {
             Err(error) => PreDeltaAttemptOutcome::FatalError(error),
         }
     }
+}
+
+/// The next request of a turn.
+struct TurnRequest {
+    encoded: EncodedCodexRequest,
+    omit_reasoning: bool,
+    /// The server refused to return encrypted reasoning, not only a stored item.
+    include_was_rejected: bool,
 }
 
 #[async_trait]

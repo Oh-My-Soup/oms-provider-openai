@@ -1,7 +1,7 @@
 //! Input items of a Responses request.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     mem,
 };
 
@@ -19,6 +19,9 @@ use serde_json::{Value, json, value::RawValue};
 use super::EncodeOptions;
 use crate::error::{MalformedCorrelationKind, OpenAiError};
 
+/// Images by blob and declared media type.
+pub(crate) type ImageSet = BTreeSet<(BlobRef, String)>;
+
 /// The `input` of a request that is being built.
 #[derive(Debug, Default)]
 pub(crate) struct InputItems {
@@ -27,6 +30,8 @@ pub(crate) struct InputItems {
     pub(crate) verbatim: BTreeMap<usize, String>,
     /// Whether at least one replayed encrypted reasoning item was pushed into `items`.
     pub(crate) has_encrypted_reasoning: bool,
+    /// Images that the server has as data and not as placeholder text.
+    pub(crate) native_images: ImageSet,
 }
 
 impl InputItems {
@@ -241,12 +246,29 @@ pub(crate) fn resolve_image_block(
     }
 }
 
+/// Encode an image as data and note it in `native_images`, or else as placeholder text.
+pub(super) fn encode_image_part(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    options: &EncodeOptions<'_>,
+    native_images: &mut ImageSet,
+) -> Result<Value, OpenAiError> {
+    let Some(encoded_img) = resolve_image_block(blob_ref, media_type, options)? else {
+        return Ok(json!({
+            "type": "input_text",
+            "text": format!("[image_ref: {media_type} {blob_ref}]"),
+        }));
+    };
+    native_images.insert((blob_ref.clone(), media_type.to_owned()));
+    Ok(encoded_img.to_openai_responses_input_image_block())
+}
+
 pub(super) fn emit_ordered_tool_results(
     results: &[&ToolResultBlock],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
     options: &EncodeOptions<'_>,
-    out_items: &mut Vec<Value>,
+    input: &mut InputItems,
 ) -> Result<(), OpenAiError> {
     let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
         |MissingNativeCallId { result }| OpenAiError::MalformedNativeCorrelation {
@@ -262,8 +284,9 @@ pub(super) fn emit_ordered_tool_results(
     )?;
 
     for (native_id, result) in ordered {
-        let output_value = encode_responses_tool_outcome(&result.outcome, options)?;
-        out_items.push(json!({
+        let output_value =
+            encode_responses_tool_outcome(&result.outcome, options, &mut input.native_images)?;
+        input.items.push(json!({
             "type": "function_call_output",
             "call_id": native_id,
             "output": output_value,
@@ -276,6 +299,7 @@ pub(super) fn emit_ordered_tool_results(
 fn encode_responses_tool_outcome(
     outcome: &ToolOutcome,
     options: &EncodeOptions<'_>,
+    native_images: &mut ImageSet,
 ) -> Result<Value, OpenAiError> {
     if let ToolOutcome::Completed { output } = outcome {
         if tool_output_has_images(output) && options.image_resolver.is_some() {
@@ -290,17 +314,10 @@ fn encode_responses_tool_outcome(
                         blob_ref,
                         media_type,
                     } => {
-                        if let Some(encoded_img) =
-                            resolve_image_block(blob_ref, media_type, options)?
-                        {
-                            parts.push(encoded_img.to_openai_responses_input_image_block());
-                            resolved_any_image = true;
-                        } else {
-                            parts.push(json!({
-                                "type": "input_text",
-                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
-                            }));
-                        }
+                        let part = encode_image_part(blob_ref, media_type, options, native_images)?;
+                        resolved_any_image |=
+                            part.get("type").and_then(Value::as_str) == Some("input_image");
+                        parts.push(part);
                     }
                     ContentBlock::ArtifactRef {
                         blob_ref,
