@@ -14,8 +14,8 @@ use oms_contracts::{
     ContentBlock, ContentDigest, Continuation, DeliveryState, ExecutionContextScope,
     ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId,
     MessageRole, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId, SecretHandleId, SessionId,
-    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, ReplayMode, RunId,
+    SecretHandleId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     DEFAULT_OPENAI_RESPONSES_ENDPOINT, FixedClock, InMemoryContributionResolver,
@@ -1236,4 +1236,720 @@ async fn a_chat_reply_without_a_finish_reason_runs_only_complete_calls() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments_json, json!({}));
     }
+}
+
+#[tokio::test]
+async fn responses_deltas_without_output_index_keep_reasoning_merged_and_preserve_text() {
+    // Reasoning deltas omitting `output_index` must resolve via `item_id` instead of allocating
+    // a new index per delta and colliding with the following assistant message.
+    let body = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"id": "rs_1", "type": "reasoning", "summary": []}
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_1", "delta": "Thinking..."
+        })),
+        frame(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_1", "delta": " done."
+        })),
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {"id": "msg_1", "type": "message", "content": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 1, "item_id": "msg_1", "delta": "Final answer"
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [
+                    {
+                        "id": "rs_1", "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "Thinking... done."}]
+                    },
+                    {
+                        "id": "msg_1", "type": "message",
+                        "content": [{"type": "output_text", "text": "Final answer"}]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let result = run_responses(&body).await.0.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Thinking... done.".to_owned(),
+                signature: None,
+            },
+            text("Final answer"),
+        ]
+    );
+
+    // `output_text.delta` omitting `output_index` after a reasoning item at index 0 must not
+    // default to index 0 and silently drop the text.
+    let text_after_reasoning = [
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"id": "rs_1", "type": "reasoning", "summary": []}
+        })),
+        frame(&json!({
+            "type": "response.reasoning_text.delta",
+            "item_id": "rs_1", "delta": "Plan"
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_1", "delta": "Hello "
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_1", "delta": "world"
+        })),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_2", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&text_after_reasoning).await.0.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Hello world"),
+        ]
+    );
+
+    // `output_text.done` omitting `output_index` after a function call at index 0 must also
+    // preserve the text instead of dropping it onto index 0.
+    let done_after_call = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"
+            }
+        })),
+        frame(&json!({
+            "type": "response.output_text.done",
+            "item_id": "msg_1", "text": "Checking file."
+        })),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_3", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&done_after_call).await.0.unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert!(result.assistant_content.contains(&text("Checking file.")));
+
+    // Multi-delta reasoning and text with neither `output_index` nor `item_id` merge cleanly.
+    let anonymous_deltas = [
+        frame(&json!({"type": "response.reasoning_text.delta", "delta": "Step "})),
+        frame(&json!({"type": "response.reasoning_text.delta", "delta": "one"})),
+        frame(&json!({"type": "response.output_text.delta", "delta": "Answer "})),
+        frame(&json!({"type": "response.output_text.delta", "delta": "here"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_4", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&anonymous_deltas).await.0.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Step one".to_owned(),
+                signature: None,
+            },
+            text("Answer here"),
+        ]
+    );
+
+    // Even if a server reuses an occupied index for a different item kind, neither item is lost.
+    let colliding_index = [
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "Plan"})),
+        frame(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"id": "msg_1", "type": "message", "content": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta",
+            "output_index": 0, "item_id": "msg_1", "delta": "Final answer"
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_5", "status": "completed",
+                "output": [{
+                    "id": "msg_1", "type": "message",
+                    "content": [{"type": "output_text", "text": "Final answer"}]
+                }]
+            }
+        })),
+    ]
+    .concat();
+    let result = run_responses(&colliding_index).await.0.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [
+            ContentBlock::Reasoning {
+                text: "Plan".to_owned(),
+                signature: None,
+            },
+            text("Final answer"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unsupported_output_item_done_does_not_fragment_or_close_text_or_reasoning() {
+    // An unsupported item finishing at index 0 while `items` is empty must not poison
+    // `done_indices` and split subsequent text deltas that omit `output_index`.
+    let text_after_unsupported = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "mcp_1", "type": "mcp_list_tools", "server_label": "docs", "tools": []}
+        })),
+        frame(&json!({"type": "response.output_text.delta", "delta": "Hello "})),
+        frame(&json!({"type": "response.output_text.delta", "delta": "world"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u1", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&text_after_unsupported).await.0.unwrap();
+    assert_eq!(result.assistant_content, [text("Hello world")]);
+
+    // Same for reasoning deltas omitting `output_index` after an unsupported item at index 0.
+    let reasoning_after_unsupported = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "shell_1", "type": "local_shell_call", "status": "completed"}
+        })),
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "Step "})),
+        frame(&json!({"type": "response.reasoning_summary_text.delta", "delta": "one"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u2", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&reasoning_after_unsupported).await.0.unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [ContentBlock::Reasoning {
+            text: "Step one".to_owned(),
+            signature: None,
+        }]
+    );
+
+    // An unsupported `output_item.done` reusing the index of an open text item must not close it.
+    let unsupported_reusing_text_index = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "First "
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "mcp_call_1", "type": "mcp_call", "name": "lookup"}
+        })),
+        frame(&json!({"type": "response.output_text.delta", "delta": "second"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u3", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&unsupported_reusing_text_index)
+        .await
+        .0
+        .unwrap();
+    assert_eq!(result.assistant_content, [text("First second")]);
+
+    // An unsupported `output_item.done` reusing the index of an open reasoning item must not
+    // close it either.
+    let unsupported_reusing_reasoning_index = [
+        frame(&json!({
+            "type": "response.reasoning_text.delta", "output_index": 0, "delta": "Think "
+        })),
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "future_1", "type": "future_server_item"}
+        })),
+        frame(&json!({"type": "response.reasoning_text.delta", "delta": "more"})),
+        frame(&json!({
+            "type": "response.completed", "response": {"id": "resp_u4", "status": "completed"}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&unsupported_reusing_reasoning_index)
+        .await
+        .0
+        .unwrap();
+    assert_eq!(
+        result.assistant_content,
+        [ContentBlock::Reasoning {
+            text: "Think more".to_owned(),
+            signature: None,
+        }]
+    );
+
+    // Unsupported items in `response.completed.output` alongside a streamed message must not
+    // claim indices or duplicate/drop the message.
+    let completed_with_unsupported = [
+        frame(&json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": {"id": "mcp_1", "type": "mcp_list_tools", "server_label": "docs", "tools": []}
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "Final "
+        })),
+        frame(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "delta": "answer"
+        })),
+        frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_u5", "status": "completed",
+                "output": [
+                    {"id": "mcp_1", "type": "mcp_list_tools", "server_label": "docs", "tools": []},
+                    {
+                        "id": "msg_1", "type": "message",
+                        "content": [{"type": "output_text", "text": "Final answer"}]
+                    }
+                ]
+            }
+        })),
+    ]
+    .concat();
+    let result = run_responses(&completed_with_unsupported).await.0.unwrap();
+    assert_eq!(result.assistant_content, [text("Final answer")]);
+}
+
+fn has_proposed_tool(events: &[ProviderEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+}
+
+#[tokio::test]
+async fn aborted_chat_turn_suppresses_tool_calls_and_reports_termination_reason() {
+    let stream_with = |arguments: &str, finish_reason: &str| {
+        let call = json!({
+            "tool_calls": [{
+                "index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "cleanup", "arguments": arguments}
+            }]
+        });
+        [
+            chat_frame(&call, None),
+            chat_frame(&json!({}), Some(finish_reason)),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat()
+    };
+
+    // Control: the same call with a normal finish reason is proposed and executed.
+    let (control, control_events) = run_chat(&stream_with("", "tool_calls")).await;
+    let control = control.unwrap();
+    assert_eq!(control.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&control_events));
+
+    for (raw_reason, expected_reason) in [
+        ("error", ProviderFinishReason::Error),
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("upstream_abort", ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_chat(&stream_with(arguments, raw_reason)).await;
+            let result = result.unwrap();
+            assert_eq!(
+                result.finish_reason, expected_reason,
+                "raw={raw_reason} args={arguments}"
+            );
+            assert!(
+                result.tool_calls.is_empty(),
+                "raw={raw_reason} args={arguments}"
+            );
+            assert!(
+                !result
+                    .assistant_content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_))),
+                "raw={raw_reason} args={arguments}"
+            );
+            assert!(
+                !has_proposed_tool(&events),
+                "raw={raw_reason} args={arguments}"
+            );
+        }
+
+        // Non-streaming JSON body with the same aborted finish reason also suppresses tool calls.
+        let json_body = json!({
+            "id": "chat_json_1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "cleanup", "arguments": ""}
+                    }]
+                },
+                "finish_reason": raw_reason
+            }]
+        });
+        let (result, events) = run_chat(&json_body.to_string()).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, expected_reason);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert!(!has_proposed_tool(&events));
+    }
+
+    // Partial text before cancellation survives while the aborted tool call is suppressed.
+    let partial_cancelled = [
+        chat_frame(&json!({"content": "Partial"}), None),
+        chat_frame(
+            &json!({
+                "tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": "cleanup", "arguments": ""}
+                }]
+            }),
+            Some("cancelled"),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    let (result, events) = run_chat(&partial_cancelled).await;
+    let result = result.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(result.assistant_content, [text("Partial")]);
+    assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+    assert!(!has_proposed_tool(&events));
+
+    // An unknown finish reason without tool calls maps to Error rather than Stop.
+    let unknown_text =
+        chat_frame(&json!({"content": "Partial"}), Some("unexpected_reason")) + "data: [DONE]\n\n";
+    let result = run_chat(&unknown_text).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Error);
+    assert_eq!(result.assistant_content, [text("Partial")]);
+}
+
+#[tokio::test]
+async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
+    let json_response = |status: &str, arguments: &str| {
+        json!({
+            "id": "resp_1",
+            "status": status,
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }]
+        })
+        .to_string()
+    };
+
+    // Control: a completed response proposes the host tool call.
+    let (control, control_events) = run_responses(&json_response("completed", "")).await;
+    let control = control.unwrap();
+    assert_eq!(control.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&control_events));
+
+    for (status, expected_reason) in [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("in_progress", ProviderFinishReason::Error),
+        ("aborted", ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let (result, events) = run_responses(&json_response(status, arguments)).await;
+            let result = result.unwrap();
+            assert_eq!(
+                result.finish_reason, expected_reason,
+                "status={status} args={arguments}"
+            );
+            assert!(
+                result.tool_calls.is_empty(),
+                "status={status} args={arguments}"
+            );
+            assert_eq!(result.continuation, None);
+            assert_eq!(
+                result.replay_attachments,
+                [] as [oms_contracts::ReplayAttachment; 0]
+            );
+            assert!(
+                !result
+                    .assistant_content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+            );
+            assert!(!has_proposed_tool(&events));
+        }
+    }
+
+    // `status: "incomplete"` with a non-token-limit abort reason also suppresses host tool calls.
+    for (reason, expected_reason) in [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("upstream_error", ProviderFinishReason::Error),
+    ] {
+        let body = json!({
+            "id": "resp_inc",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [{
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": "{\"force\":true}"
+            }]
+        })
+        .to_string();
+        let (result, events) = run_responses(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, expected_reason);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert_eq!(result.continuation, None);
+        assert!(!has_proposed_tool(&events));
+    }
+
+    // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
+    // suppresses host tool calls, and drops continuation.
+    for arguments in ["", "{\"force\":true}"] {
+        let partial = frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "Partial"
+        }));
+        let added = frame(&json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {
+                "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "cleanup", "arguments": arguments
+            }
+        }));
+        let cancelled = frame(&json!({
+            "type": "response.cancelled",
+            "response": {"id": "resp_1", "status": "cancelled"}
+        }));
+        for body in [
+            [partial.as_str(), &added, &cancelled].concat(),
+            [partial.as_str(), &added, &cancelled, "data: [DONE]\n\n"].concat(),
+        ] {
+            let (result, events) = run_responses(&body).await;
+            let result = result.unwrap();
+            assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+            assert_eq!(result.assistant_content, [text("Partial")]);
+            assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+            assert_eq!(result.continuation, None);
+            assert!(!has_proposed_tool(&events));
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_status_and_incomplete_reason_are_trimmed_and_blank_values_ignored() {
+    let call_output = || {
+        json!([{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": "{\"q\":\"status\"}"
+        }])
+    };
+
+    // Blank or whitespace-only `status` must not regress to Error or drop valid tool calls.
+    for blank in ["", "   "] {
+        let body = json!({
+            "id": "resp_blank_status",
+            "status": blank,
+            "output": call_output()
+        })
+        .to_string();
+        let (result, events) = run_responses(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(has_proposed_tool(&events));
+
+        // Blank `incomplete_details.reason` on a completed response must keep valid tool calls.
+        let body = json!({
+            "id": "resp_blank_reason",
+            "status": "completed",
+            "incomplete_details": {"reason": blank},
+            "output": call_output()
+        })
+        .to_string();
+        let (result, events) = run_responses(&body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(has_proposed_tool(&events));
+    }
+
+    // Streaming `response.incomplete` with a blank status string still falls back to `incomplete`.
+    let blank_incomplete_stream = [
+        frame(&json!({
+            "type": "response.output_text.delta", "output_index": 0, "delta": "Cut short"
+        })),
+        frame(&json!({
+            "type": "response.incomplete",
+            "response": {"id": "resp_inc_blank", "status": "   ", "incomplete_details": {"reason": ""}}
+        })),
+    ]
+    .concat();
+    let result = run_responses(&blank_incomplete_stream).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Length);
+    assert_eq!(result.assistant_content, [text("Cut short")]);
+
+    // Whitespace-padded `" failed "` must fail with ProviderResponseFailed in both JSON and SSE.
+    let failed_json = json!({
+        "id": "resp_failed",
+        "status": " failed ",
+        "error": {"code": "server_error", "message": "backend exploded"},
+        "output": call_output()
+    })
+    .to_string();
+    let (result, events) = run_responses(&failed_json).await;
+    assert!(matches!(
+        result,
+        Err(OpenAiError::ProviderResponseFailed { .. })
+    ));
+    assert!(!has_finished(&events));
+    assert!(!has_proposed_tool(&events));
+
+    let failed_sse = frame(&json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_failed_sse",
+            "status": " failed ",
+            "error": {"code": "server_error", "message": "backend exploded"},
+            "output": call_output()
+        }
+    }));
+    let (result, events) = run_responses(&failed_sse).await;
+    assert!(matches!(
+        result,
+        Err(OpenAiError::ProviderResponseFailed { .. })
+    ));
+    assert!(!has_finished(&events));
+    assert!(!has_proposed_tool(&events));
+
+    // Whitespace-padded `" content_filter "` in either `status` or `incomplete_details.reason`
+    // must enforce refusal isolation (no assistant text, no tool calls, RefusalDiagnostic emitted).
+    for filtered_body in [
+        json!({
+            "id": "resp_cf_status",
+            "status": " content_filter ",
+            "output": [
+                {
+                    "id": "msg_1", "type": "message",
+                    "content": [{"type": "output_text", "text": "Leaked text"}]
+                },
+                {
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "lookup", "arguments": "{}"
+                }
+            ]
+        })
+        .to_string(),
+        json!({
+            "id": "resp_cf_reason",
+            "status": " incomplete ",
+            "incomplete_details": {"reason": " content_filter "},
+            "output": [
+                {
+                    "id": "msg_1", "type": "message",
+                    "content": [{"type": "output_text", "text": "Leaked text"}]
+                },
+                {
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "lookup", "arguments": "{}"
+                }
+            ]
+        })
+        .to_string(),
+    ] {
+        let (result, events) = run_responses(&filtered_body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::ContentFilter);
+        assert_eq!(result.assistant_content, [] as [ContentBlock; 0]);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert_eq!(result.continuation, None);
+        assert!(!has_proposed_tool(&events));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::RefusalDiagnostic {
+                provider_code: Some(code),
+                ..
+            } if code == "content_filter"
+        )));
+    }
+
+    // Whitespace-padded `" completed "`, `" cancelled "`, and `" max_output_tokens "` classify
+    // identically to their trimmed forms.
+    let padded_completed = json!({
+        "id": "resp_padded_completed",
+        "status": " completed ",
+        "output": call_output()
+    })
+    .to_string();
+    let (result, events) = run_responses(&padded_completed).await;
+    let result = result.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(result.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&events));
+
+    for cancelled_body in [
+        json!({
+            "id": "resp_padded_cancelled_status",
+            "status": " cancelled ",
+            "output": call_output()
+        })
+        .to_string(),
+        json!({
+            "id": "resp_padded_cancelled_reason",
+            "status": " incomplete ",
+            "incomplete_details": {"reason": " cancelled "},
+            "output": call_output()
+        })
+        .to_string(),
+    ] {
+        let (result, events) = run_responses(&cancelled_body).await;
+        let result = result.unwrap();
+        assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert!(!has_proposed_tool(&events));
+    }
+
+    let padded_max_tokens = json!({
+        "id": "resp_padded_length",
+        "status": " incomplete ",
+        "incomplete_details": {"reason": " max_output_tokens "},
+        "output": [{
+            "id": "msg_1", "type": "message",
+            "content": [{"type": "output_text", "text": "Truncated text"}]
+        }]
+    })
+    .to_string();
+    let result = run_responses(&padded_max_tokens).await.0.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Length);
+    assert_eq!(result.assistant_content, [text("Truncated text")]);
+
+    let padded_cutoff_call = json!({
+        "id": "resp_padded_cutoff",
+        "status": " incomplete ",
+        "incomplete_details": {"reason": " max_output_tokens "},
+        "output": [{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": "{\"q\":"
+        }]
+    })
+    .to_string();
+    let (result, events) = run_responses(&padded_cutoff_call).await;
+    assert!(malformed(result).contains("inside the arguments"));
+    assert!(!has_finished(&events));
+    assert!(!has_proposed_tool(&events));
 }
