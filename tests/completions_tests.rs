@@ -1268,8 +1268,12 @@ async fn test_11_chat_completions_http_error_scrubbing_and_sse_bounds() {
             status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         } => {
             assert_eq!(status, 401);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
             assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));
             assert!(!body_excerpt.contains("sk-chat-secret999888"));
             assert!(!body_excerpt.contains("tok_secret_abc"));

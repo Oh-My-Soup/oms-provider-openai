@@ -1534,8 +1534,12 @@ async fn test_8_http_error_excerpt_credential_scrubbing() {
             status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         } => {
             assert_eq!(status, 401);
+            assert!(!retryable);
+            assert_eq!(retry_after, None);
             assert_eq!(provider_code.as_deref(), Some("invalid_api_key"));
             assert!(!body_excerpt.contains("sk-proj"));
             assert!(!body_excerpt.contains("supersecret987654321"));

@@ -345,12 +345,13 @@ impl OpenAiChatCompletionsProvider {
             let body = ResponseBody::new(stream_resp);
             let (provider_code, body_excerpt) =
                 CHAT_ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            let error = OpenAiError::HttpStatus {
+            return classify_http_error_outcome(
                 status,
+                &headers,
                 provider_code,
                 body_excerpt,
-            };
-            return classify_http_error_outcome(status, &headers, error, self.clock.now_unix_ms());
+                self.clock.now_unix_ms(),
+            );
         }
 
         let body = ResponseBody::new(stream_resp);
