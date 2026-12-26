@@ -1648,7 +1648,7 @@ async fn aborted_chat_turn_suppresses_tool_calls_and_reports_termination_reason(
 }
 
 #[tokio::test]
-async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
+async fn cancelled_responses_turn_suppresses_host_tool_calls() {
     let json_response = |status: &str, arguments: &str| {
         json!({
             "id": "resp_1",
@@ -1668,59 +1668,50 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
     assert_eq!(control.tool_calls.len(), 1);
     assert!(has_proposed_tool(&control_events));
 
-    for (status, expected_reason) in [
-        ("cancelled", ProviderFinishReason::Cancelled),
-        ("in_progress", ProviderFinishReason::Error),
-        ("aborted", ProviderFinishReason::Error),
-    ] {
-        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
-            let (result, events) = run_responses(&json_response(status, arguments)).await;
-            let result = result.unwrap();
-            assert_eq!(
-                result.finish_reason, expected_reason,
-                "status={status} args={arguments}"
-            );
-            assert!(
-                result.tool_calls.is_empty(),
-                "status={status} args={arguments}"
-            );
-            assert_eq!(result.continuation, None);
-            assert_eq!(
-                result.replay_attachments,
-                [] as [oms_contracts::ReplayAttachment; 0]
-            );
-            assert!(
-                !result
-                    .assistant_content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
-            );
-            assert!(!has_proposed_tool(&events));
-        }
-    }
-
-    // `status: "incomplete"` with a non-token-limit abort reason also suppresses host tool calls.
-    for (reason, expected_reason) in [
-        ("cancelled", ProviderFinishReason::Cancelled),
-        ("upstream_error", ProviderFinishReason::Error),
-    ] {
-        let body = json!({
-            "id": "resp_inc",
-            "status": "incomplete",
-            "incomplete_details": {"reason": reason},
-            "output": [{
-                "id": "fc_1", "type": "function_call", "call_id": "call_1",
-                "name": "cleanup", "arguments": "{\"force\":true}"
-            }]
-        })
-        .to_string();
-        let (result, events) = run_responses(&body).await;
+    for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+        let (result, events) = run_responses(&json_response("cancelled", arguments)).await;
         let result = result.unwrap();
-        assert_eq!(result.finish_reason, expected_reason);
-        assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+        assert_eq!(
+            result.finish_reason,
+            ProviderFinishReason::Cancelled,
+            "args={arguments}"
+        );
+        assert!(result.tool_calls.is_empty(), "args={arguments}");
         assert_eq!(result.continuation, None);
+        assert_eq!(
+            result.replay_attachments,
+            [] as [oms_contracts::ReplayAttachment; 0]
+        );
+        assert!(
+            !result
+                .assistant_content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        );
         assert!(!has_proposed_tool(&events));
     }
+
+    // `status: "incomplete"` with `reason: "cancelled"` also suppresses all host effects.
+    let incomplete_cancelled = json!({
+        "id": "resp_inc",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "cancelled"},
+        "output": [{
+            "id": "fc_1", "type": "function_call", "call_id": "call_1",
+            "name": "cleanup", "arguments": "{\"force\":true}"
+        }]
+    })
+    .to_string();
+    let (result, events) = run_responses(&incomplete_cancelled).await;
+    let result = result.unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
+    assert_eq!(result.continuation, None);
+    assert_eq!(
+        result.replay_attachments,
+        [] as [oms_contracts::ReplayAttachment; 0]
+    );
+    assert!(!has_proposed_tool(&events));
 
     // Streaming `response.cancelled` (with or without trailing `[DONE]`) keeps partial text,
     // suppresses host tool calls, and drops continuation.
@@ -1749,6 +1740,156 @@ async fn cancelled_or_aborted_responses_turn_suppresses_host_tool_calls() {
             assert_eq!(result.assistant_content, [text("Partial")]);
             assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
             assert_eq!(result.continuation, None);
+            assert_eq!(
+                result.replay_attachments,
+                [] as [oms_contracts::ReplayAttachment; 0]
+            );
+            assert!(!has_proposed_tool(&events));
+        }
+    }
+}
+
+#[tokio::test]
+async fn documented_incomplete_limits_preserve_output_and_complete_calls() {
+    for reason in [
+        "max_output_tokens",
+        "max_messages",
+        "reasoning_deadline_exceeded",
+    ] {
+        let streamed = [
+            frame(&json!({
+                "type": "response.output_text.delta", "output_index": 0, "delta": "Partial "
+            })),
+            frame(&json!({
+                "type": "response.output_text.delta", "output_index": 0, "delta": "answer"
+            })),
+            frame(&json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_limit",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": reason}
+                }
+            })),
+        ]
+        .concat();
+        let result = run_responses(&streamed)
+            .await
+            .0
+            .unwrap_or_else(|error| panic!("reason={reason} failed: {error:?}"));
+        assert_eq!(
+            result.finish_reason,
+            ProviderFinishReason::Length,
+            "reason={reason}"
+        );
+        assert_eq!(
+            result.assistant_content,
+            [text("Partial answer")],
+            "reason={reason}"
+        );
+
+        let with_complete_call = json!({
+            "id": "resp_limit_call",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [
+                {
+                    "id": "msg_1", "type": "message",
+                    "content": [{"type": "output_text", "text": "Before call"}]
+                },
+                {
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "cleanup", "arguments": "{\"force\":true}"
+                }
+            ]
+        })
+        .to_string();
+        let result = run_responses(&with_complete_call)
+            .await
+            .0
+            .unwrap_or_else(|error| panic!("complete call for reason={reason} failed: {error:?}"));
+        assert_eq!(result.assistant_content[0], text("Before call"));
+        assert_eq!(result.tool_calls.len(), 1, "reason={reason}");
+        assert_eq!(result.tool_calls[0].arguments_json, json!({"force": true}));
+    }
+}
+
+#[tokio::test]
+async fn non_terminal_and_unknown_responses_statuses_fail_closed() {
+    for status in ["queued", "in_progress", "aborted"] {
+        for arguments in ["", "{\"force\":", "{\"force\":true}"] {
+            let response = json!({
+                "id": "resp_1",
+                "status": status,
+                "output": [{
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "cleanup", "arguments": arguments
+                }]
+            });
+            let completed = json!({"type": "response.completed", "response": response});
+            for body in [response.to_string(), frame(&completed)] {
+                let (result, events) = run_responses(&body).await;
+                let message = malformed(result);
+                assert!(
+                    message.contains(status),
+                    "status={status} args={arguments} got={message}"
+                );
+                assert!(!has_finished(&events), "status={status} args={arguments}");
+                assert!(!has_proposed_tool(&events));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unexpected_incomplete_reasons_fail_closed_for_every_terminal_status_shape() {
+    for reason in ["upstream_error", "steered"] {
+        for status in [Some("incomplete"), Some("completed"), None] {
+            let mut response = json!({
+                "id": "resp_inc",
+                "incomplete_details": {"reason": reason},
+                "output": [{
+                    "id": "fc_1", "type": "function_call", "call_id": "call_1",
+                    "name": "cleanup", "arguments": "{\"force\":true}"
+                }]
+            });
+            if let Some(status) = status {
+                response["status"] = json!(status);
+            }
+            let terminal = json!({"type": "response.completed", "response": response});
+            for body in [response.to_string(), frame(&terminal)] {
+                let (result, events) = run_responses(&body).await;
+                let message = malformed(result);
+                assert!(
+                    message.contains(reason),
+                    "status={status:?} reason={reason} got={message}"
+                );
+                assert!(!has_finished(&events), "status={status:?} reason={reason}");
+                assert!(!has_proposed_tool(&events));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_terminal_metadata_of_the_wrong_type_fails_closed() {
+    let output = json!([{
+        "id": "fc_1", "type": "function_call", "call_id": "call_1",
+        "name": "cleanup", "arguments": "{\"force\":true}"
+    }]);
+    for (field, value) in [
+        ("status", json!(7)),
+        ("status", json!(["cancelled"])),
+        ("incomplete_details", json!("cancelled")),
+        ("incomplete_details", json!({"reason": ["cancelled"]})),
+    ] {
+        let mut response = json!({"id": "resp_1", "status": "completed", "output": output});
+        response[field] = value;
+        let terminal = json!({"type": "response.completed", "response": response});
+        for body in [response.to_string(), frame(&terminal)] {
+            let (result, events) = run_responses(&body).await;
+            malformed(result);
+            assert!(!has_finished(&events), "body={body}");
             assert!(!has_proposed_tool(&events));
         }
     }
