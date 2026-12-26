@@ -84,6 +84,59 @@ pub const fn map_openai_cache_retention(cache_retention: CacheRetention) -> Opti
         CacheRetention::Persistent => Some("24h"),
     }
 }
+/// Map cache retention to the wire value accepted by `model`.
+///
+/// GPT-5.5 and newer models reject the legacy `"in_memory"` value and only accept `"24h"`;
+/// ephemeral retention is therefore omitted for those models rather than sending an invalid
+/// request.
+pub fn map_openai_cache_retention_for_model(
+    cache_retention: CacheRetention,
+    model: &str,
+) -> Option<&'static str> {
+    match cache_retention {
+        CacheRetention::Ephemeral if !model_supports_in_memory_cache(model) => None,
+        other => map_openai_cache_retention(other),
+    }
+}
+
+fn model_supports_in_memory_cache(model: &str) -> bool {
+    let model = model.trim();
+    let Some(prefix) = model.get(..4) else {
+        return true;
+    };
+    if !prefix.eq_ignore_ascii_case("gpt-") {
+        return true;
+    }
+    let version = model.get(4..).unwrap_or_default();
+    let (major, rest) = parse_decimal_prefix(version);
+    if major != 5 {
+        return major < 5;
+    }
+    let Some(rest) = rest.strip_prefix('.') else {
+        return true;
+    };
+    let (minor, _) = parse_decimal_prefix(rest);
+    minor < 5
+}
+
+fn parse_decimal_prefix(raw: &str) -> (u32, &str) {
+    let digit_len = raw.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = raw.split_at_checked(digit_len).unwrap_or_default();
+    (digits.parse().unwrap_or(0), rest)
+}
+
+/// Whether `endpoint_url` targets the first-party `OpenAI` API.
+pub(crate) fn is_official_openai_endpoint(endpoint_url: &str) -> bool {
+    let trimmed = endpoint_url.trim();
+    let authority = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or_default()
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    authority == "api.openai.com" || authority.starts_with("api.openai.com:")
+}
 
 /// Parse a user-facing or wire cache retention label (`default`/`none`, `ephemeral`/`in_memory`,
 /// `persistent`/`24h`) into a canonical [`CacheRetention`], failing closed on unknown values.

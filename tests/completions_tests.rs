@@ -18,9 +18,9 @@ use oms_contracts::{
     ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
-    AnyOpenAiProvider, ChatCompletionsCompat, LogicalCallIdAllocator, MAX_SSE_BODY_BYTES,
-    MAX_SSE_LINE_BYTES, MalformedCorrelationKind, MaxTokensField, ModelProvider,
-    OPENAI_CHAT_COMPLETIONS_API_FAMILY, OpenAiApiKind, OpenAiChatCompletionsConfig,
+    AnyOpenAiProvider, ChatCompletionsCompat, ContinuationPolicy, LogicalCallIdAllocator,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, MaxTokensField,
+    ModelProvider, OPENAI_CHAT_COMPLETIONS_API_FAMILY, OpenAiApiKind, OpenAiChatCompletionsConfig,
     OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
     PROVIDER_MODULE_ID, ParseContext, ThinkTagStreamSplitter, encode_chat_completions_request,
     parse_chat_completions_body, parse_chat_completions_stream, resolve_chat_completions_endpoint,
@@ -1030,7 +1030,7 @@ async fn test_9_chat_completions_refusal_and_content_filter_suppress_tool_calls(
         compatibility_key: cfg.compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: None,
+        continuation_policy: ContinuationPolicy::Disabled,
     };
     let alloc = LogicalCallIdAllocator::default();
 
@@ -1150,7 +1150,7 @@ async fn test_10_chat_completions_conflicting_tool_call_id_and_fn_name_accumulat
         compatibility_key: cfg.compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: None,
+        continuation_policy: ContinuationPolicy::Disabled,
     };
     let alloc = LogicalCallIdAllocator::default();
 
@@ -1296,7 +1296,7 @@ async fn test_11_chat_completions_http_error_scrubbing_and_sse_bounds() {
         compatibility_key: cfg.compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: None,
+        continuation_policy: ContinuationPolicy::Disabled,
     };
     let alloc = LogicalCallIdAllocator::default();
 

@@ -4,18 +4,22 @@
 use std::{collections::BTreeMap, future::Future};
 
 use oms_contracts::{
-    ConnectionEpoch, ModelRequestOptions, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
+    ConnectionEpoch, HttpBrokerRequest, ModelRequestOptions, ProviderEvent, ProviderRequestPlan,
+    ProviderTurnResult,
 };
 pub(crate) use oms_provider_support::retry::{
     EventGate, PendingTurnCommit, TurnAckTracker, classify_turn_completion,
 };
-use oms_provider_support::retry::{
-    PreDeltaAttemptOutcome, PreDeltaRetryError, RetryPolicy, RetryableHttpOutcome,
-    classify_http_response, is_retryable_sdk_error,
-    run_pre_delta_turn as run_shared_pre_delta_turn,
-};
 pub use oms_provider_support::retry::{RetrySleeper, TokioRetrySleeper};
-use oms_sdk::{CancelSignal, Clock, SdkError};
+use oms_provider_support::{
+    JsonErrorFormat, ResponseBody,
+    retry::{
+        PreDeltaAttemptOutcome, PreDeltaRetryError, RetryPolicy, RetryableHttpOutcome,
+        classify_http_response, is_retryable_sdk_error,
+        run_pre_delta_turn as run_shared_pre_delta_turn,
+    },
+};
+use oms_sdk::{CancelSignal, Clock, HttpCredentialBroker, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -71,6 +75,36 @@ pub(crate) fn classify_http_error_outcome<T>(
             })
         }
     }
+}
+
+/// Execute one brokered HTTP request and apply the provider's common transport, body-reading, and
+/// status classification path. Successful responses retain their streaming body for the caller.
+pub(crate) async fn send_and_classify_http<T>(
+    broker: &dyn HttpCredentialBroker,
+    request: HttpBrokerRequest,
+    error_format: &JsonErrorFormat,
+    now_unix_ms: u64,
+    record_response: impl FnOnce(&BTreeMap<String, String>, u16),
+) -> Result<ResponseBody, PreDeltaAttemptOutcome<T, OpenAiError>> {
+    let response = broker
+        .execute_http_stream(request)
+        .await
+        .map_err(|error| classify_pre_response_error::<T>(error))?;
+    let status = response.status;
+    record_response(&response.headers, status);
+    if (200..300).contains(&status) {
+        return Ok(ResponseBody::new(response));
+    }
+    let headers = response.headers.clone();
+    let body = ResponseBody::new(response);
+    let (provider_code, body_excerpt) = error_format.read_http_error(&body.read_error_body().await);
+    Err(classify_http_error_outcome(
+        status,
+        &headers,
+        provider_code,
+        body_excerpt,
+        now_unix_ms,
+    ))
 }
 
 /// Classify a pre-response transport error into a [`PreDeltaAttemptOutcome`] using the shared

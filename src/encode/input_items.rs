@@ -6,12 +6,13 @@ use std::{
 };
 
 use oms_contracts::{
-    BlobRef, ContentBlock, LogicalCallId, ProviderCallId, ToolCallSpec, ToolOutcome, ToolOutput,
-    ToolResultBlock,
+    BlobRef, BlobVerificationError, ContentBlock, LogicalCallId, ProviderCallId, ToolCallSpec,
+    ToolOutcome, ToolOutput, ToolResultBlock,
 };
 use oms_provider_support::{
-    EncodedImageBlock, ImageEncodeError, MissingNativeCallId, encode_tool_outcome,
-    order_tool_results, resolve_and_encode_image_ref, scrub_error_label,
+    EncodedImageBlock, ImageEncodeError, ImagePayloadLookup, MAX_INLINE_IMAGE_BYTES,
+    MissingNativeCallId, encode_tool_outcome, order_tool_results, resolve_and_encode_image_ref,
+    scrub_error_label,
 };
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -218,11 +219,12 @@ pub(crate) fn serialize_body(
 
 /// Resolve and encode a canonical [`ContentBlock::ImageRef`].
 ///
-/// Returns `Ok(None)` when no [`oms_provider_support::ImagePayloadResolver`] is configured or
-/// when the image cannot be sent (`MissingPayload`, `UnsupportedMediaType`, `EmptyPayload`,
-/// `PayloadTooLarge`, or `NotContentAddressed`), allowing callers to preserve an explicit text
-/// placeholder instead of wedging a session on historical or imported images. Content-addressed
-/// SHA-256 digest mismatches (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
+/// Returns `Ok(None)` when no [`oms_provider_support::ImagePayloadResolver`] is configured,
+/// when a GIF contains multiple frames, or when the image cannot be sent (`MissingPayload`,
+/// `UnsupportedMediaType`, `EmptyPayload`, `PayloadTooLarge`, or `NotContentAddressed`), allowing
+/// callers to preserve an explicit text placeholder instead of wedging a session on historical or
+/// imported images. Content-addressed SHA-256 digest mismatches
+/// (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
 pub(crate) fn resolve_image_block(
     blob_ref: &BlobRef,
     media_type: &str,
@@ -231,11 +233,49 @@ pub(crate) fn resolve_image_block(
     let Some(resolver) = options.image_resolver else {
         return Ok(None);
     };
-    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, options.image_detail) {
+    if media_type.trim().eq_ignore_ascii_case("image/gif") {
+        let bytes =
+            match resolver.resolve_image_bytes(blob_ref, "image/gif", MAX_INLINE_IMAGE_BYTES) {
+                ImagePayloadLookup::Found(bytes) => bytes,
+                ImagePayloadLookup::Missing | ImagePayloadLookup::TooLarge { .. } => {
+                    return Ok(None);
+                }
+            };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        match blob_ref.verify_sha256_bytes(&bytes) {
+            Ok(()) => {}
+            Err(BlobVerificationError::NotContentAddressed { .. }) => return Ok(None),
+            Err(error @ BlobVerificationError::Mismatch(_)) => {
+                return Err(OpenAiError::ImageEncode(ImageEncodeError::DigestMismatch(
+                    error,
+                )));
+            }
+        }
+        if gif_has_multiple_frames(&bytes) {
+            return Ok(None);
+        }
+        return degradable_image_result(EncodedImageBlock::from_bytes(
+            media_type,
+            &bytes,
+            options.image_detail,
+        ));
+    }
+    degradable_image_result(resolve_and_encode_image_ref(
+        blob_ref,
+        media_type,
+        resolver,
+        options.image_detail,
+    ))
+}
+
+fn degradable_image_result(
+    result: Result<EncodedImageBlock, ImageEncodeError>,
+) -> Result<Option<EncodedImageBlock>, OpenAiError> {
+    match result {
         Ok(encoded) => Ok(Some(encoded)),
-        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(OpenAiError::ImageEncode(
-            ImageEncodeError::DigestMismatch(mismatch),
-        )),
+        Err(error @ ImageEncodeError::DigestMismatch(_)) => Err(OpenAiError::ImageEncode(error)),
         Err(
             ImageEncodeError::MissingPayload { .. }
             | ImageEncodeError::EmptyPayload { .. }
@@ -243,6 +283,68 @@ pub(crate) fn resolve_image_block(
             | ImageEncodeError::UnsupportedMediaType { .. }
             | ImageEncodeError::NotContentAddressed { .. },
         ) => Ok(None),
+    }
+}
+
+fn gif_has_multiple_frames(bytes: &[u8]) -> bool {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) || bytes.len() < 13 {
+        return false;
+    }
+    let packed = bytes.get(10).copied().unwrap_or_default();
+    let global_table_len = if packed & 0x80 == 0 {
+        0
+    } else {
+        6usize << usize::from(packed & 0x07)
+    };
+    let Some(mut offset) = 13usize.checked_add(global_table_len) else {
+        return false;
+    };
+    let mut frame_count = 0usize;
+    while let Some(marker) = bytes.get(offset).copied() {
+        match marker {
+            0x2C => {
+                frame_count = frame_count.saturating_add(1);
+                if frame_count > 1 {
+                    return true;
+                }
+                let Some(packed) = bytes.get(offset.saturating_add(9)).copied() else {
+                    return false;
+                };
+                offset = offset.saturating_add(10);
+                if packed & 0x80 != 0 {
+                    offset = offset.saturating_add(6usize << usize::from(packed & 0x07));
+                }
+                // LZW minimum code size precedes the image-data sub-block sequence.
+                offset = offset.saturating_add(1);
+                let Some(next) = skip_gif_sub_blocks(bytes, offset) else {
+                    return false;
+                };
+                offset = next;
+            }
+            0x21 => {
+                // Extension introducer and label precede a sub-block sequence.
+                let Some(next) = skip_gif_sub_blocks(bytes, offset.saturating_add(2)) else {
+                    return false;
+                };
+                offset = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*bytes.get(offset)?);
+        offset = offset.checked_add(1)?;
+        if len == 0 {
+            return Some(offset);
+        }
+        offset = offset.checked_add(len)?;
+        if offset > bytes.len() {
+            return None;
+        }
     }
 }
 

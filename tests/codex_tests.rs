@@ -19,16 +19,16 @@ use oms_contracts::{
     HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, ModuleId,
     PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
     ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayAttachment, ReplayMode, RunId,
-    SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput,
-    ToolResultBlock, TurnId,
+    SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId,
-    CodexAttestationProvider, CodexCompactionItem, CodexCompactionOptions,
-    CodexCompactionReplayPayload, CodexReasoningSummary, CodexResponsesConfig,
-    CodexResponsesProvider, CodexTextVerbosity, DEFAULT_CODEX_COMPACT_ENDPOINT,
-    DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail,
-    InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
+    CodexAttestationProvider, CodexAttestationValue, CodexCompactionItem, CodexCompactionOptions,
+    CodexCompactionReplayPayload, CodexHeaderValue, CodexModel, CodexReasoningSummary,
+    CodexResponsesConfig, CodexResponsesProvider, CodexTextVerbosity,
+    DEFAULT_CODEX_COMPACT_ENDPOINT, DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock,
+    ImageDetail, InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
     MAX_OPENAI_PROMPT_CACHE_KEY_LEN, ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID,
     ReplayPayloadStore, RetryPolicy, SignedReasoningPayload, StaticCodexAttestationProvider,
     codex_headers, codex_routing_hint, encode_codex_compaction_request,
@@ -507,6 +507,18 @@ fn codex_identities_and_attestation_reject_header_injection_and_redact_debug() {
     assert!(ChatGptAccountId::new("").is_err());
     assert!(ChatGptAccountId::new(" leading").is_err());
     assert!(ChatGptAccountId::new("acct\r\nX-Evil: 1").is_err());
+    assert!(CodexHeaderValue::new("bad\r\nheader").is_err());
+    assert!(CodexHeaderValue::new(" padded").is_err());
+    let invalid_effort = CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("codex-acct-validation").unwrap(),
+        SecretHandleId::new("codex-validation-handle").unwrap(),
+    )
+    .with_reasoning_effort("extreme");
+    assert!(matches!(
+        invalid_effort.validate(),
+        Err(OpenAiError::InvalidConfig(message)) if message.contains("reasoning_effort")
+    ));
 
     let attestation = StaticCodexAttestationProvider::new("attest-secret-envelope-xyz").unwrap();
     assert!(!format!("{attestation:?}").contains("attest-secret-envelope-xyz"));
@@ -519,9 +531,31 @@ fn codex_identities_and_attestation_reject_header_injection_and_redact_debug() {
         ProviderAccountAffinity::new("codex-acct-1").unwrap(),
         SecretHandleId::new("codex-oauth-handle").unwrap(),
     )
-    .with_residency("no_constraint");
+    .with_residency("no_constraint")
+    .unwrap();
     assert_eq!(cfg.residency, None);
     assert!(cfg.validate().is_ok());
+
+    let padded = CodexResponsesConfig::new(
+        "gpt-5.4",
+        ProviderAccountAffinity::new("codex-acct-padded").unwrap(),
+        SecretHandleId::new("codex-padded-handle").unwrap(),
+    )
+    .with_residency(" eu ")
+    .unwrap()
+    .with_originator(" oms-next ")
+    .unwrap()
+    .with_client_version(" 1.2.3 ")
+    .unwrap();
+    assert_eq!(
+        padded.residency.as_ref().map(CodexHeaderValue::as_str),
+        Some("eu")
+    );
+    assert_eq!(padded.originator.as_str(), "oms-next");
+    assert_eq!(padded.client_version.as_str(), "1.2.3");
+    assert!(padded.clone().with_residency("eu\n").is_err());
+    assert!(padded.clone().with_originator("oms\nnext").is_err());
+    assert!(padded.with_client_version("1.2.3\r").is_err());
 
     let bad_redirect = cfg.with_redirect_policy(RedirectPolicy::AllowListedOrigins {
         origins: vec!["https://evil.example".to_owned()],
@@ -534,7 +568,7 @@ fn codex_identities_and_attestation_reject_header_injection_and_redact_debug() {
 // ============================================================================
 
 #[test]
-fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_params() {
+fn codex_request_transformer_enforces_stateless_contract_and_multimodal_shape() {
     assert_eq!(normalize_codex_reasoning_effort("none"), Some("none"));
     assert_eq!(normalize_codex_reasoning_effort("high"), Some("high"));
     assert_eq!(normalize_codex_reasoning_effort("max"), Some("xhigh"));
@@ -601,20 +635,9 @@ fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_
         },
     ]);
 
-    let sampling = SamplingParams::new()
-        .with_temperature(0.7)
-        .unwrap()
-        .with_top_p(0.8)
-        .unwrap()
-        .with_max_output_tokens(4096)
-        .unwrap()
-        .with_stop_sequences(vec!["END".to_owned()])
-        .unwrap();
     let req_opts = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
-        .with_cache_retention(CacheRetention::Persistent)
-        .with_sampling(sampling)
-        .unwrap();
+        .with_cache_retention(CacheRetention::Persistent);
 
     let encode_opts = EncodeOptions::new(1_700_000_000_500)
         .with_image_resolver(&img_resolver)
@@ -645,13 +668,7 @@ fn codex_request_transformer_enforces_stateless_contract_and_strips_unsupported_
     assert_eq!(body["prompt_cache_retention"], "24h");
     assert_eq!(body["prompt_cache_key"], "codex-session-key");
 
-    // Unsupported Codex parameters are strictly stripped!
     assert!(body.get("previous_response_id").is_none());
-    assert!(body.get("max_output_tokens").is_none());
-    assert!(body.get("max_completion_tokens").is_none());
-    assert!(body.get("temperature").is_none());
-    assert!(body.get("top_p").is_none());
-    assert!(body.get("stop").is_none());
 
     // System message was hoisted out of `input`; only the user multimodal message remains.
     let input = body["input"].as_array().unwrap();
@@ -687,8 +704,8 @@ impl CodexAttestationProvider for FailingAttestationProvider {
     async fn attestation_header(
         &self,
         _account_id: &ChatGptAccountId,
-    ) -> Result<Option<String>, OpenAiError> {
-        Ok(Some("bad\r\nX-Injected: 1".to_owned()))
+    ) -> Result<Option<CodexAttestationValue>, OpenAiError> {
+        CodexAttestationValue::new("bad\r\nX-Injected: 1").map(Some)
     }
 }
 
@@ -748,6 +765,7 @@ data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_codex_live\
         CodexResponsesConfig::with_endpoint(&server.base_url, "gpt-5.4", affinity, secret_handle)
             .with_chatgpt_account_id(ChatGptAccountId::new("acct_live_987").unwrap())
             .with_residency("eu")
+            .unwrap()
             .with_instructions_override("Be concise.")
             .with_reasoning_effort("medium")
             .with_retry_policy(
@@ -947,7 +965,8 @@ async fn codex_remote_compaction_posts_to_compact_endpoint_and_persists_native_a
     ]);
     let compact_opts = CodexCompactionOptions::new()
         .with_extra_instructions("Preserve architectural decisions.")
-        .with_operation_id("op-compact-1");
+        .with_operation_id("op-compact-1")
+        .unwrap();
 
     let compacted = provider.compact_remote(&plan, &compact_opts).await.unwrap();
     let captured = server.captured();
@@ -1303,10 +1322,9 @@ fn codex_rejects_unsafe_model_values_in_config_plan_and_routing_hint_header() {
         ));
     }
 
-    // Valid config, malicious `plan.model` override must fail closed in transform, compaction, and
-    // direct `build_http_request`.
+    // Valid config, malicious `plan.model` override must fail closed in both turn and compaction
+    // transforms.
     let valid_cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
-    let provider = CodexResponsesProvider::new(valid_cfg.clone(), broker).unwrap();
     let encode_opts = EncodeOptions::new(1_700_000_000_000);
 
     for bad_plan_model in [
@@ -1354,16 +1372,9 @@ fn codex_rejects_unsafe_model_values_in_config_plan_and_routing_hint_header() {
         Err(OpenAiError::InvalidConfig(_))
     ));
 
-    // Mutating `EncodedCodexRequest::effective_model` after encoding still fails closed in
-    // `build_http_request`.
-    let clean_plan = sample_plan(vec![user_message(1, "Hi")]);
-    let mut encoded =
-        encode_codex_responses_request_with_options(&valid_cfg, &clean_plan, &encode_opts).unwrap();
-    encoded.effective_model = "gpt-5.4;tier=ultrafast".to_owned();
-    assert!(matches!(
-        provider.build_http_request(&encoded, &clean_plan, None),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
+    // Encoded requests expose only validated model values, so invalid routing delimiters cannot
+    // be introduced after encoding.
+    assert!(CodexModel::new("gpt-5.4;tier=ultrafast").is_err());
 }
 
 #[test]
@@ -1386,10 +1397,9 @@ fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when
         "op\x7f",
         oversized_op_id.as_str(),
     ] {
-        let opts = CodexCompactionOptions::new().with_operation_id(bad_op_id);
         assert!(
             matches!(
-                encode_codex_compaction_request(&cfg, &plan, &encode_opts, &opts),
+                CodexCompactionOptions::new().with_operation_id(bad_op_id),
                 Err(OpenAiError::InvalidConfig(_))
             ),
             "operation_id `{bad_op_id:?}` must fail closed"
@@ -1439,15 +1449,23 @@ fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when
     assert_eq!(unset_payload.operation_id, None);
 
     // Valid operation_id is trimmed, forwarded in `x-client-request-id`, and stored in replay
-    // payload; mutating it to an invalid value after encoding still fails closed in request build.
-    let mut set_encoded = encode_codex_compaction_request(
+    // payload as a validated header value.
+    let set_encoded = encode_codex_compaction_request(
         &cfg,
         &plan,
         &encode_opts,
-        &CodexCompactionOptions::new().with_operation_id("  op-compact-42  "),
+        &CodexCompactionOptions::new()
+            .with_operation_id("  op-compact-42  ")
+            .unwrap(),
     )
     .unwrap();
-    assert_eq!(set_encoded.operation_id.as_deref(), Some("op-compact-42"));
+    assert_eq!(
+        set_encoded
+            .operation_id
+            .as_ref()
+            .map(CodexHeaderValue::as_str),
+        Some("op-compact-42")
+    );
     let set_req = provider
         .build_compaction_http_request(&set_encoded, &plan, None)
         .unwrap();
@@ -1458,11 +1476,6 @@ fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when
             .map(String::as_str),
         Some("op-compact-42")
     );
-    set_encoded.operation_id = Some("bad\r\nX-Injected: 1".to_owned());
-    assert!(matches!(
-        provider.build_compaction_http_request(&set_encoded, &plan, None),
-        Err(OpenAiError::InvalidConfig(_))
-    ));
 }
 
 #[test]

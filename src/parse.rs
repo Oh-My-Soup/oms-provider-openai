@@ -31,6 +31,30 @@ pub use stream::{
 /// Error values of Responses API responses.
 pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::Code);
 
+/// Whether parsing may mint a server-side continuation and, when it may, its optional expiry.
+///
+/// This keeps permission and TTL in one state so stateless callers cannot accidentally supply a
+/// continuation TTL while disabling continuation creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuationPolicy {
+    Disabled,
+    Enabled { ttl_ms: Option<u64> },
+}
+
+impl ContinuationPolicy {
+    pub const fn expiry(self, now_unix_ms: u64) -> Option<u64> {
+        match self {
+            Self::Disabled | Self::Enabled { ttl_ms: None } => None,
+            Self::Enabled {
+                ttl_ms: Some(ttl_ms),
+            } => Some(now_unix_ms.saturating_add(ttl_ms)),
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled { .. })
+    }
+}
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s and ephemeral
 /// [`oms_contracts::Continuation`]s during response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +67,7 @@ pub struct ParseContext {
     /// Injection IDs of the contributions that the server has after the request.
     pub delivered_injection_ids: BTreeSet<String>,
     pub now_unix_ms: u64,
-    pub continuation_ttl_ms: Option<u64>,
+    pub continuation_policy: ContinuationPolicy,
 }
 
 /// Correlation record persisted inside a durable `ReplayMode::CorrelationMetadata` attachment.

@@ -335,6 +335,10 @@ async fn chat_events_do_not_depend_on_chunk_boundaries() {
             "function": {"name": "read_file", "arguments": "{\"path\":"}
         }]})),
         chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"a.rs\"}"}}]})),
+        frame(&json!({
+            "id": "chat_1",
+            "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+        })),
         "data: [DONE]\n\n".to_owned(),
     ]
     .concat();
@@ -379,7 +383,11 @@ async fn text_is_sent_before_the_response_ends() {
 
     for (is_chat, start, end) in [
         (false, responses_text, responses_end),
-        (true, chat_text, "data: [DONE]\n\n".to_owned()),
+        (
+            true,
+            chat_text,
+            chat_frame(&json!({}), Some("stop")) + "data: [DONE]\n\n",
+        ),
     ] {
         let broker = Arc::new(ChunkBroker::default());
         let (chunk_sender, chunks) = mpsc::channel(1);
@@ -946,14 +954,24 @@ async fn a_stream_that_ends_too_early_is_an_error() {
         }
     }));
     let (result, events) = run_responses(&call).await;
-    assert!(malformed(result).contains("ended before"));
+    let error = result.unwrap_err();
+    assert!(matches!(
+        &error,
+        OpenAiError::IncompleteStream(message) if message.contains("ended before")
+    ));
+    assert!(matches!(SdkError::from(error), SdkError::ConnectionLost(_)));
     assert!(!has_finished(&events));
 
     let chat_call = json!({"tool_calls": [{
         "index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": ""}
     }]});
     let (result, events) = run_chat(&chat_frame(&chat_call, None)).await;
-    assert!(malformed(result).contains("ended before"));
+    let error = result.unwrap_err();
+    assert!(matches!(
+        &error,
+        OpenAiError::IncompleteStream(message) if message.contains("ended before")
+    ));
+    assert!(matches!(SdkError::from(error), SdkError::ConnectionLost(_)));
     assert!(!has_finished(&events));
 
     // Some compatible servers send a finish reason but no `[DONE]`.
@@ -1055,6 +1073,7 @@ async fn chat_calls_without_an_index_are_told_apart_by_their_id() {
         call(Some("call_1"), None, "\"a.rs\"}"),
         call(Some("call_2"), Some("list_dir"), "{\"path\":"),
         call(None, None, "\"src\"}"),
+        chat_frame(&json!({}), Some("tool_calls")),
         "data: [DONE]\n\n".to_owned(),
     ]
     .concat();
@@ -1178,7 +1197,7 @@ async fn arguments_that_arrive_before_their_call_are_kept() {
 }
 
 #[tokio::test]
-async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
+async fn a_done_marker_without_the_final_response_is_connection_lost() {
     let call = |index: u64, arguments: &str| {
         frame(&json!({
             "type": "response.output_item.added", "output_index": index,
@@ -1189,32 +1208,31 @@ async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
         }))
     };
     let marker = "data: [DONE]\n\n";
-    for calls in [call(0, ""), [call(0, ""), call(1, "{}")].concat()] {
-        let (result, events) = run_responses(&[calls.as_str(), marker].concat()).await;
-        assert!(malformed(result).contains("inside the arguments"));
-        assert!(!has_finished(&events));
-    }
-
-    // A call without arguments is complete when the final response says so.
-    let completed = frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}}));
-    for body in [
-        [call(0, "{}").as_str(), marker].concat(),
-        [call(0, "").as_str(), &completed, marker].concat(),
-    ] {
-        let calls = run_responses(&body).await.0.unwrap().tool_calls;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments_json, json!({}));
-    }
-
     let hello = frame(&json!({
         "type": "response.output_text.delta", "output_index": 0, "delta": "Hello"
     }));
-    let (result, _) = run_responses(&[hello.as_str(), marker].concat()).await;
-    assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
+    for body in [
+        [call(0, "").as_str(), marker].concat(),
+        [call(0, "{}").as_str(), marker].concat(),
+        [hello.as_str(), marker].concat(),
+    ] {
+        let (result, events) = run_responses(&body).await;
+        let error = result.unwrap_err();
+        assert!(matches!(&error, OpenAiError::IncompleteStream(_)));
+        assert!(matches!(SdkError::from(error), SdkError::ConnectionLost(_)));
+        assert!(!has_finished(&events));
+    }
+
+    // A completed event remains authoritative; a trailing marker is never consumed.
+    let completed = frame(&json!({"type": "response.completed", "response": {"id": "resp_1"}}));
+    let body = [call(0, "").as_str(), &completed, marker].concat();
+    let calls = run_responses(&body).await.0.unwrap().tool_calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments_json, json!({}));
 }
 
 #[tokio::test]
-async fn a_chat_reply_without_a_finish_reason_runs_only_complete_calls() {
+async fn a_chat_reply_without_a_finish_reason_is_connection_lost() {
     let call = |index: u64, arguments: &str| {
         json!({
             "index": index, "id": format!("call_{index}"),
@@ -1224,21 +1242,26 @@ async fn a_chat_reply_without_a_finish_reason_runs_only_complete_calls() {
     let reply = |calls: &[Value], finish_reason: Option<&str>| {
         chat_frame(&json!({"tool_calls": calls}), finish_reason) + "data: [DONE]\n\n"
     };
-    for calls in [vec![call(0, "")], vec![call(0, ""), call(1, "{}")]] {
+    for calls in [
+        vec![call(0, "")],
+        vec![call(0, "{}")],
+        vec![call(0, ""), call(1, "{}")],
+    ] {
         let (result, events) = run_chat(&reply(&calls, None)).await;
-        assert!(malformed(result).contains("inside the arguments"));
+        let error = result.unwrap_err();
+        assert!(matches!(&error, OpenAiError::IncompleteStream(_)));
+        assert!(matches!(SdkError::from(error), SdkError::ConnectionLost(_)));
         assert!(!has_finished(&events));
     }
 
-    // Complete arguments need no finish reason, and empty ones count when there is one.
-    for body in [
-        reply(&[call(0, "{}")], None),
-        reply(&[call(0, "")], Some("tool_calls")),
-    ] {
-        let calls = run_chat(&body).await.0.unwrap().tool_calls;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments_json, json!({}));
-    }
+    // A finish reason makes an empty argument string an authoritative empty object.
+    let calls = run_chat(&reply(&[call(0, "")], Some("tool_calls")))
+        .await
+        .0
+        .unwrap()
+        .tool_calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments_json, json!({}));
 }
 
 #[tokio::test]

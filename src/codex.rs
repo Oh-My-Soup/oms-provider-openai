@@ -9,8 +9,8 @@
 //!   provider.
 //! - Dedicated Codex Responses request transformer (`instructions`, `store: false`, `stream: true`,
 //!   `reasoning.effort`, `include: ["reasoning.encrypted_content", ...]`, optional Responses Lite
-//!   shaping, encrypted reasoning verbatim replay, multimodal `input_image`, and unsupported
-//!   parameter stripping).
+//!   shaping, encrypted reasoning verbatim replay, multimodal `input_image`, and strict rejection
+//!   of unsupported sampling parameters).
 //! - Codex remote compaction helper (`/responses/compact`) with `ReplayMode::NativeCompaction`
 //!   attachment persistence.
 
@@ -30,9 +30,10 @@ pub use self::{
         parse_codex_compaction_response,
     },
     config::{
-        ChatGptAccountId, CodexReasoningSummary, CodexResponsesConfig, CodexTextVerbosity,
-        DEFAULT_CODEX_COMPAT_CLASS, DEFAULT_CODEX_ENCODING_REV, MAX_ATTESTATION_HEADER_BYTES,
-        MAX_CODEX_HEADER_BYTES, MAX_EXTRA_INCLUDE_ITEMS, OPENAI_CODEX_RESPONSES_API_FAMILY,
+        ChatGptAccountId, CodexHeaderValue, CodexModel, CodexReasoningSummary,
+        CodexResponsesConfig, CodexTextVerbosity, DEFAULT_CODEX_COMPAT_CLASS,
+        DEFAULT_CODEX_ENCODING_REV, MAX_ATTESTATION_HEADER_BYTES, MAX_CODEX_HEADER_BYTES,
+        MAX_EXTRA_INCLUDE_ITEMS, OPENAI_CODEX_RESPONSES_API_FAMILY,
     },
     provider::CodexResponsesProvider,
     transform::{
@@ -86,6 +87,31 @@ pub fn codex_routing_hint(model: &str, service_tier: Option<&str>) -> String {
     }
 }
 
+/// Validated, bounded `x-oai-attestation` envelope.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodexAttestationValue(String);
+
+impl CodexAttestationValue {
+    pub fn new(raw: impl Into<String>) -> Result<Self, OpenAiError> {
+        let mut value = raw.into();
+        validate_attestation_value(&value)?;
+        if value.trim() != value {
+            value = value.trim().to_owned();
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CodexAttestationValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CodexAttestationValue(\"<redacted>\")")
+    }
+}
+
 /// Host integration boundary supplying optional just-in-time `x-oai-attestation` header values
 /// for `ChatGPT` `OAuth` Codex requests (`CS-54`, `CS-56`).
 #[async_trait]
@@ -96,22 +122,21 @@ pub trait CodexAttestationProvider: Send + Sync {
     async fn attestation_header(
         &self,
         account_id: &ChatGptAccountId,
-    ) -> Result<Option<String>, OpenAiError>;
+    ) -> Result<Option<CodexAttestationValue>, OpenAiError>;
 }
 
 /// Static attestation provider storing an attestation envelope with redacted [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct StaticCodexAttestationProvider {
-    header_value: String,
+    header_value: CodexAttestationValue,
 }
 
 impl StaticCodexAttestationProvider {
     /// Construct a validated [`StaticCodexAttestationProvider`] failing closed on empty,
     /// oversized, or control-character values (`CS-34`, `CS-37`).
     pub fn new(header_value: impl Into<String>) -> Result<Self, OpenAiError> {
-        let value = validate_attestation_value(&header_value.into())?;
         Ok(Self {
-            header_value: value,
+            header_value: CodexAttestationValue::new(header_value)?,
         })
     }
 }
@@ -129,12 +154,12 @@ impl CodexAttestationProvider for StaticCodexAttestationProvider {
     async fn attestation_header(
         &self,
         _account_id: &ChatGptAccountId,
-    ) -> Result<Option<String>, OpenAiError> {
+    ) -> Result<Option<CodexAttestationValue>, OpenAiError> {
         Ok(Some(self.header_value.clone()))
     }
 }
 
-pub(crate) fn validate_attestation_value(raw: &str) -> Result<String, OpenAiError> {
+pub(crate) fn validate_attestation_value(raw: &str) -> Result<(), OpenAiError> {
     if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(OpenAiError::InvalidConfig(
             "x-oai-attestation value must not contain ASCII control characters".to_owned(),
@@ -151,5 +176,5 @@ pub(crate) fn validate_attestation_value(raw: &str) -> Result<String, OpenAiErro
             "x-oai-attestation value exceeds maximum length of {MAX_ATTESTATION_HEADER_BYTES} bytes"
         )));
     }
-    Ok(trimmed.to_owned())
+    Ok(())
 }

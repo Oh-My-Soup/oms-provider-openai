@@ -36,15 +36,6 @@ struct PendingChatToolCall {
     arguments_buf: String,
 }
 
-/// How a stream ended.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum ReplyEnd {
-    #[default]
-    Normal,
-    /// `[DONE]` came without a finish reason, so nothing says that the calls are complete.
-    OnlyDoneMarker,
-}
-
 #[derive(Debug, Default)]
 struct ChatStreamAccumulator {
     acknowledged: bool,
@@ -59,7 +50,6 @@ struct ChatStreamAccumulator {
     refusal_buf: String,
     had_refusal: bool,
     seen_any_frame: bool,
-    reply_end: ReplyEnd,
 }
 
 impl ChatStreamAccumulator {
@@ -98,7 +88,6 @@ pub(super) async fn parse_chat_response(
 
     let mut frames = body.into_frames();
     let mut acc = ChatStreamAccumulator::with_guard(guard_config);
-    let mut is_done = false;
     while let Some(frame) = frames.next_frame().await? {
         if process_chat_sse_frame(
             &frame.data,
@@ -110,19 +99,10 @@ pub(super) async fn parse_chat_response(
         )
         .await?
         {
-            is_done = true;
             break;
         }
     }
-    finalize_chat_stream(
-        acc,
-        is_done,
-        ctx,
-        event_gate,
-        thinking_cb,
-        Some(replay_store),
-    )
-    .await
+    finalize_chat_stream(acc, ctx, event_gate, thinking_cb, Some(replay_store)).await
 }
 
 /// Parse an `OpenAI` Chat Completions SSE (`text/event-stream`) byte payload, separating
@@ -178,7 +158,6 @@ pub async fn parse_chat_completions_stream_with_guard(
     let sse_error =
         |error: SseBodyError| OpenAiError::MalformedResponse(error.describe("Chat Completions"));
     let mut acc = ChatStreamAccumulator::with_guard(guard_config);
-    let mut is_done = false;
     for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
         let frame = frame.map_err(sse_error)?;
         if process_chat_sse_frame(
@@ -191,30 +170,28 @@ pub async fn parse_chat_completions_stream_with_guard(
         )
         .await?
         {
-            is_done = true;
             break;
         }
     }
 
-    finalize_chat_stream(acc, is_done, ctx, &mut event_gate, thinking_cb, None).await
+    finalize_chat_stream(acc, ctx, &mut event_gate, thinking_cb, None).await
 }
 
 async fn finalize_chat_stream(
     acc: ChatStreamAccumulator,
-    is_done: bool,
     ctx: &ParseContext,
     event_gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     if !acc.seen_any_frame {
-        return Err(OpenAiError::MalformedResponse(
-            "Chat Completions SSE stream contained zero data frames".to_owned(),
+        return Err(OpenAiError::IncompleteStream(
+            "Chat Completions SSE stream contained zero data frames before a finish reason"
+                .to_owned(),
         ));
     }
-    // Some compatible servers leave out `[DONE]` or the finish reason, but not both.
-    if !is_done && acc.finish_reason_raw.is_none() {
-        return Err(OpenAiError::MalformedResponse(
+    if acc.finish_reason_raw.is_none() {
+        return Err(OpenAiError::IncompleteStream(
             "Chat Completions SSE stream ended before a finish reason, so the reply is incomplete"
                 .to_owned(),
         ));
@@ -236,10 +213,6 @@ async fn process_chat_sse_frame(
     }
     if trimmed == "[DONE]" {
         acc.seen_any_frame = true;
-        // Some servers leave out the finish reason, and then only complete arguments count.
-        if acc.finish_reason_raw.is_none() {
-            acc.reply_end = ReplyEnd::OnlyDoneMarker;
-        }
         return Ok(true);
     }
 

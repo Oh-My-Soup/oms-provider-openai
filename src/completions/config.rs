@@ -110,6 +110,10 @@ pub struct ChatCompletionsCompat {
     /// Whether the server accepts `OpenAI`'s top-level `"store"` boolean.
     #[serde(default)]
     pub supports_store: bool,
+    /// Whether the server accepts OpenAI-specific request fields such as `service_tier` and
+    /// `prompt_cache_retention`.
+    #[serde(default)]
+    pub supports_openai_request_fields: bool,
     /// Tracks explicit opt-out via `with_supports_reasoning_effort(false)` or catalog
     /// `supportsReasoningEffort: false` so direct-endpoint `with_reasoning_effort(...)`
     /// never overrides an explicit disable.
@@ -137,6 +141,7 @@ impl Default for ChatCompletionsCompat {
             qwen_preserve_thinking: false,
             strip_thinking_history: true,
             supports_store: false,
+            supports_openai_request_fields: false,
             reasoning_effort_explicitly_disabled: false,
         }
     }
@@ -155,6 +160,7 @@ impl ChatCompletionsCompat {
             qwen_preserve_thinking: false,
             strip_thinking_history: true,
             supports_store: true,
+            supports_openai_request_fields: true,
             reasoning_effort_explicitly_disabled: false,
         }
     }
@@ -220,6 +226,11 @@ impl ChatCompletionsCompat {
 
     pub fn with_supports_store(mut self, supports: bool) -> Self {
         self.supports_store = supports;
+        self
+    }
+
+    pub fn with_supports_openai_request_fields(mut self, supports: bool) -> Self {
+        self.supports_openai_request_fields = supports;
         self
     }
 }

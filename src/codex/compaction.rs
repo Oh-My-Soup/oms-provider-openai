@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    config::{CodexResponsesConfig, validate_codex_routing_hint, validate_header_token},
+    config::{
+        CodexHeaderValue, CodexModel, CodexResponsesConfig, validate_codex_routing_hint,
+        validate_header_token,
+    },
     transform::{
         apply_codex_responses_lite_shape, build_codex_input_and_instructions,
         collect_codex_include, compute_codex_projection_digest, sanitize_input_call_ids,
@@ -34,9 +37,9 @@ pub struct CodexCompactionOptions {
     /// Optional additional compaction guidance appended to the request instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_instructions: Option<String>,
-    /// Optional logical compaction operation identifier for correlation diagnostics.
+    /// Optional validated logical compaction operation identifier for correlation diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
+    pub operation_id: Option<CodexHeaderValue>,
 }
 
 impl CodexCompactionOptions {
@@ -54,10 +57,15 @@ impl CodexCompactionOptions {
         self
     }
 
-    /// Attach a logical compaction operation identifier.
-    pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
-        self.operation_id = Some(operation_id.into());
-        self
+    /// Attach a validated logical compaction operation identifier.
+    pub fn with_operation_id(
+        mut self,
+        operation_id: impl Into<String>,
+    ) -> Result<Self, OpenAiError> {
+        let value = operation_id.into();
+        validate_header_token("operation_id", &value)?;
+        self.operation_id = Some(CodexHeaderValue::new(value.trim())?);
+        Ok(self)
     }
 }
 
@@ -68,11 +76,13 @@ pub struct EncodedCodexCompactionRequest {
     pub body: Value,
     /// Exact JSON text of encrypted reasoning items in `body["input"]`, by index.
     pub verbatim_input: BTreeMap<usize, String>,
-    /// Effective model identifier requested on the wire.
-    pub effective_model: String,
+    /// Whether input contains replayed encrypted reasoning (excluding native compaction items).
+    pub(crate) has_encrypted_reasoning_input: bool,
+    /// Effective validated model identifier requested on the wire.
+    pub effective_model: CodexModel,
     /// Optional validated logical compaction operation identifier forwarded via
     /// `x-client-request-id` and persisted in [`CodexCompactionReplayPayload`].
-    pub operation_id: Option<String>,
+    pub operation_id: Option<CodexHeaderValue>,
     /// Projection digest covering `plan.messages`.
     pub base_projection_digest: oms_contracts::ContentDigest,
     /// Ordered canonical entry IDs covered by `plan.messages`.
@@ -86,6 +96,19 @@ impl EncodedCodexCompactionRequest {
     pub fn body_bytes(&self) -> Result<Vec<u8>, OpenAiError> {
         serialize_body(&self.body, &self.verbatim_input)
             .map_err(|error| OpenAiError::Json(error.to_string()))
+    }
+
+    pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
+        self.has_encrypted_reasoning_input
+            || self
+                .body
+                .get("include")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.as_str() == Some(super::transform::INCLUDE_ENCRYPTED_REASONING)
+                    })
+                })
     }
 }
 
@@ -169,15 +192,9 @@ pub fn encode_codex_compaction_request(
     config.validate()?;
 
     let model = validated_effective_codex_model(config, plan)?;
-    validate_codex_routing_hint(&model, None)?;
-    let operation_id = match compaction_options.operation_id.as_deref() {
-        Some(raw) => {
-            validate_header_token("operation_id", raw)?;
-            Some(raw.trim().to_owned())
-        }
-        None => None,
-    };
-    let compat_key = config.compatibility_key_for(&model);
+    validate_codex_routing_hint(model.as_str(), None)?;
+    let operation_id = compaction_options.operation_id.clone();
+    let compat_key = config.compatibility_key_for(model.as_str());
     let covered_entries: Vec<u64> = plan
         .messages
         .iter()
@@ -210,7 +227,7 @@ pub fn encode_codex_compaction_request(
     };
 
     let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(model.clone()));
+    body.insert("model".to_owned(), Value::String(model.as_str().to_owned()));
     if let Some(prompt_cache_key) = plan
         .cache_routing_key
         .as_ref()
@@ -247,6 +264,7 @@ pub fn encode_codex_compaction_request(
     Ok(EncodedCodexCompactionRequest {
         body: Value::Object(body),
         verbatim_input: input.verbatim,
+        has_encrypted_reasoning_input: input.has_encrypted_reasoning,
         effective_model: model,
         operation_id,
         base_projection_digest,
@@ -335,8 +353,11 @@ pub fn parse_codex_compaction_response(
         let replay_payload = CodexCompactionReplayPayload {
             turn_id,
             covered_entries: encoded.covered_entries.clone(),
-            model: encoded.effective_model.clone(),
-            operation_id: encoded.operation_id.clone(),
+            model: encoded.effective_model.as_str().to_owned(),
+            operation_id: encoded
+                .operation_id
+                .as_ref()
+                .map(|operation_id| operation_id.as_str().to_owned()),
             replacement_history: replacement_history.clone(),
             verbatim_items: verbatim_items.clone(),
             compaction_item: compaction_item.clone(),

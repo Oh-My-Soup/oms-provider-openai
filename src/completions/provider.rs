@@ -15,9 +15,8 @@ use oms_contracts::{
     ProviderTurnResult,
 };
 use oms_provider_support::{
-    ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    StreamHealConfig, ThinkingCallback, ThinkingLoopConfig, estimate_plan_tokens,
-    retry::PreDeltaAttemptOutcome,
+    ImageDetail, ImagePayloadResolver, ProjectionOutline, RetryPolicy, StreamHealConfig,
+    ThinkingCallback, ThinkingLoopConfig, estimate_plan_tokens, retry::PreDeltaAttemptOutcome,
 };
 use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -34,13 +33,12 @@ use crate::{
     },
     encode::EncodeOptions,
     error::OpenAiError,
-    parse::ParseContext,
+    parse::{ContinuationPolicy, ParseContext},
     quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, TurnAckTracker,
-        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
-        run_pre_delta_turn,
+        classify_turn_completion, run_pre_delta_turn, send_and_classify_http,
     },
     stream_guard::StreamGuardConfig,
 };
@@ -381,28 +379,18 @@ impl OpenAiChatCompletionsProvider {
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
 
-        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
-            Ok(resp) => resp,
-            Err(sdk_err) => return classify_pre_response_error(sdk_err),
+        let body = match send_and_classify_http(
+            self.http_broker.as_ref(),
+            http_req,
+            &CHAT_ERROR_FORMAT,
+            self.clock.now_unix_ms(),
+            |headers, status| self.record_response_quota_headers(headers, status),
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(outcome) => return outcome,
         };
-
-        let status = stream_resp.status;
-        self.record_response_quota_headers(&stream_resp.headers, status);
-        if !(200..300).contains(&status) {
-            let headers = stream_resp.headers.clone();
-            let body = ResponseBody::new(stream_resp);
-            let (provider_code, body_excerpt) =
-                CHAT_ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                provider_code,
-                body_excerpt,
-                self.clock.now_unix_ms(),
-            );
-        }
-
-        let body = ResponseBody::new(stream_resp);
         let parse_ctx = ParseContext {
             connection_epoch: conn_epoch,
             turn_id: plan.turn_id,
@@ -412,7 +400,7 @@ impl OpenAiChatCompletionsProvider {
             // Chat Completions has no continuation.
             delivered_injection_ids: BTreeSet::new(),
             now_unix_ms: self.clock.now_unix_ms(),
-            continuation_ttl_ms: None,
+            continuation_policy: ContinuationPolicy::Disabled,
         };
 
         let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);

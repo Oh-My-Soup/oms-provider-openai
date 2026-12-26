@@ -18,10 +18,11 @@ use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
     ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner, HttpBrokerRequest,
-    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, PolicyEpoch,
+    HttpBrokerResponse, LogicalCallId, MessageRole, ModelRequestOptions, ModuleId, PolicyEpoch,
     PromptCacheRoutingKey, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RunId, SamplingParams, SecretHandleId, ServiceTier,
-    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderFinishReason, ProviderRequestPlan, ReplayAttachment, ReplayMode, RunId, SamplingParams,
+    SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, Clock, CodexCompactionOptions, CodexResponsesConfig,
@@ -30,10 +31,13 @@ use oms_provider_openai::{
     EpochSnapshot, FallbackReason, FixedClock, ImageDetail, ImageEncodeError,
     InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MaxTokensField, ModelProvider,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, RequestReplayStrategy, RetryPolicy, RetrySleeper,
-    compute_projection_digest, encode_chat_completions_request_with_options,
-    encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
+    OpenAiResponsesProvider, PROVIDER_MODULE_ID, RequestReplayStrategy, ResponsesCompactionOptions,
+    RetryPolicy, RetrySleeper, SignedReasoningPayload, compute_projection_digest,
+    encode_chat_completions_request_with_options, encode_codex_responses_request_with_options,
+    encode_responses_request_with_options, map_openai_cache_retention,
+    map_openai_cache_retention_for_model, map_openai_service_tier,
 };
+use oms_provider_support::store_verified_payload;
 use oms_sdk::{CancelSignal, HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -934,6 +938,60 @@ fn image_ref_degrades_unresolvable_images_to_placeholder_and_fails_closed_on_dig
     ));
 }
 
+#[test]
+fn animated_gifs_degrade_to_placeholders_on_both_apis() {
+    let frame = [
+        0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, // image descriptor
+        2, 1, 0, 0, // LZW data and terminator
+    ];
+    let mut static_gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+    static_gif.extend_from_slice(&frame);
+    static_gif.push(0x3B);
+    let mut animated_gif = static_gif.clone();
+    assert_eq!(animated_gif.pop(), Some(0x3B));
+    animated_gif.extend_from_slice(&frame);
+    animated_gif.push(0x3B);
+    let static_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&static_gif));
+    let animated_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&animated_gif));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(static_ref.clone(), static_gif);
+    resolver.insert(animated_ref.clone(), animated_gif);
+    let image_plan = |blob_ref: BlobRef| {
+        sample_plan(vec![sample_message(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::ImageRef {
+                blob_ref,
+                media_type: "image/gif".to_owned(),
+            }],
+        )])
+    };
+    let options = EncodeOptions::new(1_700_000_000_000).with_image_resolver(&resolver);
+
+    let static_encoded = encode_responses_request_with_options(
+        &responses_config(),
+        &image_plan(static_ref),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(
+        static_encoded.body["input"][0]["content"][0]["type"],
+        "input_image"
+    );
+
+    let expected = format!("[image_ref: image/gif {animated_ref}]");
+    let plan = image_plan(animated_ref);
+    let responses =
+        encode_responses_request_with_options(&responses_config(), &plan, &options).unwrap();
+    assert_eq!(
+        responses.body["input"][0]["content"][0],
+        json!({ "type": "input_text", "text": expected })
+    );
+    let chat =
+        encode_chat_completions_request_with_options(&chat_config(), &plan, &options).unwrap();
+    assert_eq!(chat.body["messages"][0]["content"], expected);
+}
+
 // ============================================================================
 // `Provider::stream_turn_with_options` (`ModelRequestOptions`)
 // ============================================================================
@@ -956,23 +1014,25 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         map_openai_cache_retention(CacheRetention::Persistent),
         Some("24h")
     );
+    assert_eq!(
+        map_openai_cache_retention_for_model(CacheRetention::Ephemeral, "gpt-5.5"),
+        None
+    );
+    assert_eq!(
+        map_openai_cache_retention_for_model(CacheRetention::Persistent, "gpt-5.5"),
+        Some("24h")
+    );
+    assert_eq!(
+        map_openai_cache_retention_for_model(CacheRetention::Ephemeral, "gpt-6"),
+        None
+    );
 
     let sampling = SamplingParams::new()
         .with_temperature(0.25)
         .unwrap()
         .with_top_p(0.9)
         .unwrap()
-        .with_top_k(40)
-        .unwrap()
         .with_max_output_tokens(2048)
-        .unwrap()
-        .with_stop_sequences(vec![
-            "STOP1".to_owned(),
-            "STOP2".to_owned(),
-            "STOP3".to_owned(),
-            "STOP4".to_owned(),
-            "STOP5_DROPPED".to_owned(),
-        ])
         .unwrap();
     let options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
@@ -1010,17 +1070,30 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         &chat_text_sse("chat_opts", "OK"),
     )]));
     let chat_cfg = chat_config().with_compat(
-        ChatCompletionsCompat::default().with_max_tokens_field(MaxTokensField::MaxCompletionTokens),
+        ChatCompletionsCompat::default()
+            .with_max_tokens_field(MaxTokensField::MaxCompletionTokens)
+            .with_supports_openai_request_fields(true),
     );
     let chat_provider = AnyOpenAiProvider::from(
         OpenAiChatCompletionsProvider::new(chat_cfg, chat_broker.clone()).unwrap(),
     )
     .into_arc_provider();
 
+    let chat_sampling = options
+        .sampling
+        .clone()
+        .unwrap()
+        .with_stop_sequences(vec![
+            "STOP1".to_owned(),
+            "STOP2".to_owned(),
+            "STOP3".to_owned(),
+            "STOP4".to_owned(),
+        ])
+        .unwrap();
     let slow_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Slow)
         .with_cache_retention(CacheRetention::Ephemeral)
-        .with_sampling(options.sampling.clone().unwrap())
+        .with_sampling(chat_sampling)
         .unwrap();
     let (tx_chat, _rx_chat) = mpsc::channel(16);
     let chat_result = chat_provider
@@ -1040,6 +1113,177 @@ async fn stream_turn_with_options_maps_service_tier_cache_retention_and_sampling
         chat_body["stop"],
         json!(["STOP1", "STOP2", "STOP3", "STOP4"])
     );
+}
+
+#[test]
+fn openai_specific_fields_are_gated_and_cache_retention_is_model_aware() {
+    let options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent);
+    let encode_options = EncodeOptions::new(1_700_000_000_000).with_request_options(&options);
+
+    let mut compatible_responses = responses_config();
+    compatible_responses.endpoint_url = "https://compatible.example/v1/responses".to_owned();
+    let encoded = encode_responses_request_with_options(
+        &compatible_responses,
+        &simple_user_plan(),
+        &encode_options,
+    )
+    .unwrap();
+    assert!(encoded.body.get("service_tier").is_none());
+    assert!(encoded.body.get("prompt_cache_retention").is_none());
+
+    let mut compatible_chat = chat_config();
+    compatible_chat.endpoint_url = "https://compatible.example/v1/chat/completions".to_owned();
+    let encoded = encode_chat_completions_request_with_options(
+        &compatible_chat,
+        &simple_user_plan(),
+        &encode_options,
+    )
+    .unwrap();
+    assert!(encoded.body.get("service_tier").is_none());
+    assert!(encoded.body.get("prompt_cache_retention").is_none());
+
+    let ephemeral = ModelRequestOptions::new().with_cache_retention(CacheRetention::Ephemeral);
+    let mut new_model = responses_config();
+    new_model.model = "gpt-5.5".to_owned();
+    let mut new_model_plan = simple_user_plan();
+    new_model_plan.model = "gpt-5.5".to_owned();
+    let encoded = encode_responses_request_with_options(
+        &new_model,
+        &new_model_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_request_options(&ephemeral),
+    )
+    .unwrap();
+    assert!(encoded.body.get("prompt_cache_retention").is_none());
+}
+
+#[tokio::test]
+async fn unsupported_sampling_parameters_are_rejected_before_sending() {
+    let cases = [
+        (
+            AnyOpenAiProvider::from(
+                OpenAiResponsesProvider::new(
+                    responses_config(),
+                    Arc::new(StreamingMockBroker::new(Vec::new())),
+                )
+                .unwrap(),
+            )
+            .into_arc_provider(),
+            SamplingParams::new()
+                .with_stop_sequences(vec!["STOP".to_owned()])
+                .unwrap(),
+            "stop_sequences",
+        ),
+        (
+            AnyOpenAiProvider::from(
+                OpenAiChatCompletionsProvider::new(
+                    chat_config(),
+                    Arc::new(StreamingMockBroker::new(Vec::new())),
+                )
+                .unwrap(),
+            )
+            .into_arc_provider(),
+            SamplingParams::new().with_top_k(4).unwrap(),
+            "top_k",
+        ),
+        (
+            AnyOpenAiProvider::from(
+                CodexResponsesProvider::new(
+                    codex_config(),
+                    Arc::new(StreamingMockBroker::new(Vec::new())),
+                )
+                .unwrap(),
+            )
+            .into_arc_provider(),
+            SamplingParams::new().with_temperature(0.5).unwrap(),
+            "temperature",
+        ),
+    ];
+    for (provider, sampling, expected_parameter) in cases {
+        let options = ModelRequestOptions::new().with_sampling(sampling).unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let error = provider
+            .stream_turn_with_options(simple_user_plan().with_options(options), tx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, SdkError::InvalidArgument(message) if message.contains(expected_parameter)),
+            "{error:?}"
+        );
+    }
+
+    let responses_top_k = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::new().with_top_k(8).unwrap())
+        .unwrap();
+    let error = encode_responses_request_with_options(
+        &responses_config(),
+        &simple_user_plan(),
+        &EncodeOptions::new(1).with_request_options(&responses_top_k),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &error,
+        OpenAiError::InvalidConfig(message) if message.contains("top_k")
+    ));
+
+    let codex_cases = [
+        (
+            SamplingParams::new().with_temperature(0.5).unwrap(),
+            "temperature",
+        ),
+        (SamplingParams::new().with_top_p(0.5).unwrap(), "top_p"),
+        (SamplingParams::new().with_top_k(8).unwrap(), "top_k"),
+        (
+            SamplingParams::new().with_max_output_tokens(64).unwrap(),
+            "max_output_tokens",
+        ),
+        (
+            SamplingParams::new()
+                .with_stop_sequences(vec!["STOP".to_owned()])
+                .unwrap(),
+            "stop_sequences",
+        ),
+    ];
+    for (sampling, parameter) in codex_cases {
+        let options = ModelRequestOptions::new().with_sampling(sampling).unwrap();
+        let error = encode_codex_responses_request_with_options(
+            &codex_config(),
+            &simple_user_plan(),
+            &EncodeOptions::new(1).with_request_options(&options),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, OpenAiError::InvalidConfig(message) if message.contains(parameter)),
+            "{error:?}"
+        );
+    }
+
+    let too_many_stops = SamplingParams::new()
+        .with_stop_sequences(
+            ["1", "2", "3", "4", "5"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+        .unwrap();
+    let options = ModelRequestOptions::new()
+        .with_sampling(too_many_stops)
+        .unwrap();
+    let provider = OpenAiChatCompletionsProvider::new(
+        chat_config(),
+        Arc::new(StreamingMockBroker::new(Vec::new())),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    let error = provider
+        .stream_turn_with_options_typed(simple_user_plan(), options, tx)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        OpenAiError::InvalidConfig(message) if message.contains("at most 4")
+    ));
 }
 
 #[tokio::test]
@@ -1756,6 +2000,126 @@ async fn a_responses_fallback_does_not_renew_the_retry_budget() {
         })
         .await;
     }
+}
+#[tokio::test]
+async fn codex_compaction_retries_without_rejected_encrypted_content() {
+    let compacted = json!({
+        "output": [{"type": "compaction", "id": "cmp_fallback", "encrypted_content": "enc"}]
+    });
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        error_response(
+            400,
+            BTreeMap::new(),
+            r#"{"error":{"code":"invalid_encrypted_content","message":"unsupported"}}"#,
+        ),
+        sse_response(&compacted.to_string()),
+    ]));
+    let provider = CodexResponsesProvider::new(
+        codex_config()
+            .with_responses_lite(true)
+            .with_retry_policy(RetryPolicy::no_retry()),
+        broker.clone(),
+    )
+    .unwrap();
+
+    provider
+        .compact_remote(&simple_user_plan(), &CodexCompactionOptions::new())
+        .await
+        .unwrap();
+
+    let bodies = broker.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(bodies[1]["include"], json!([]));
+}
+
+#[tokio::test]
+async fn responses_compaction_retries_without_rejected_encrypted_content() {
+    let config = responses_config()
+        .with_reasoning_effort("high")
+        .with_retry_policy(RetryPolicy::no_retry());
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let payload = SignedReasoningPayload {
+        response_id: None,
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        items: vec![
+            json!({
+                "type": "reasoning",
+                "id": "rs_compact",
+                "summary": [],
+                "encrypted_content": "enc-compact"
+            })
+            .to_string(),
+        ],
+    };
+    let payload_ref =
+        store_verified_payload(Some(store.as_ref()), serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+    let assistant = sample_message(
+        2,
+        MessageRole::Assistant,
+        vec![
+            ContentBlock::Reasoning {
+                text: String::new(),
+                signature: Some("enc-compact".to_owned()),
+            },
+            ContentBlock::Text {
+                text: "Prior answer".to_owned(),
+            },
+        ],
+    );
+    let mut plan = sample_plan(vec![
+        sample_message(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ask".to_owned(),
+            }],
+        ),
+        assistant,
+        sample_message(
+            3,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Continue".to_owned(),
+            }],
+        ),
+    ]);
+    plan.replay_attachments = vec![ReplayAttachment {
+        owner: ModuleId::new(PROVIDER_MODULE_ID).unwrap(),
+        format_version: semver::Version::new(0, 1, 0),
+        scope: "turn:1:signed_reasoning".to_owned(),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"projection"),
+        compatibility_key: config.compatibility_key(),
+        payload_ref,
+        replay_mode: ReplayMode::SignedBlock,
+    }];
+    let compacted = json!({
+        "output": [{"type": "compaction", "id": "cmp_fallback", "encrypted_content": "enc"}]
+    });
+    let broker = Arc::new(StreamingMockBroker::new(vec![
+        error_response(
+            400,
+            BTreeMap::new(),
+            r#"{"error":{"code":"invalid_encrypted_content","message":"unsupported"}}"#,
+        ),
+        sse_response(&compacted.to_string()),
+    ]));
+    let provider = OpenAiResponsesProvider::new(config, broker.clone())
+        .unwrap()
+        .with_replay_store(store);
+
+    provider
+        .compact_remote(&plan, &ResponsesCompactionOptions::new())
+        .await
+        .unwrap();
+
+    let bodies = broker.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].to_string().contains("enc-compact"));
+    assert!(!bodies[1].to_string().contains("enc-compact"));
 }
 
 fn codex_config() -> CodexResponsesConfig {

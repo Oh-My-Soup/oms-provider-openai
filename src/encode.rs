@@ -39,9 +39,10 @@ use self::input_items::{
 };
 use crate::{
     config::{
-        OpenAiResponsesConfig, PROVIDER_MODULE_ID, map_openai_cache_retention,
-        map_openai_service_tier, normalize_openai_prompt_cache_key,
-        resolve_effective_cache_retention, resolve_effective_service_tier,
+        OpenAiResponsesConfig, PROVIDER_MODULE_ID, is_official_openai_endpoint,
+        map_openai_cache_retention_for_model, map_openai_service_tier,
+        normalize_openai_prompt_cache_key, resolve_effective_cache_retention,
+        resolve_effective_service_tier,
     },
     error::OpenAiError,
     replay::{ReplayPayloadStore, load_native_compaction_prefix, load_reasoning_items},
@@ -213,6 +214,26 @@ pub fn normalize_responses_reasoning_effort(effort: &str) -> Option<&'static str
     }
 }
 
+fn validate_responses_sampling_options(options: &EncodeOptions<'_>) -> Result<(), OpenAiError> {
+    let Some(sampling) = options
+        .request_options
+        .and_then(|request_options| request_options.sampling.as_ref())
+    else {
+        return Ok(());
+    };
+    if sampling.top_k().is_some() {
+        return Err(OpenAiError::InvalidConfig(
+            "Responses API does not support sampling parameter `top_k`".to_owned(),
+        ));
+    }
+    if !sampling.stop_sequences().is_empty() {
+        return Err(OpenAiError::InvalidConfig(
+            "Responses API does not support sampling parameter `stop_sequences`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the effective model name for a request plan (`plan.model` falls back to `config.model`).
 pub fn effective_model<'a>(
     config: &'a OpenAiResponsesConfig,
@@ -300,6 +321,7 @@ pub fn encode_responses_request_with_options(
         request_options.validate()?;
     }
 
+    validate_responses_sampling_options(options)?;
     let compat_key = config.compatibility_key_for(effective_model(config, plan));
     let covered_entries: Vec<u64> = plan
         .messages
@@ -462,29 +484,34 @@ pub fn encode_responses_request_with_options(
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
     }
-    let effective_service_tier = resolve_effective_service_tier(
-        config.service_tier,
-        options
-            .request_options
-            .map(|request_opts| request_opts.service_tier),
-    );
-    if let Some(service_tier) = map_openai_service_tier(effective_service_tier) {
-        body.insert(
-            "service_tier".to_owned(),
-            Value::String(service_tier.to_owned()),
+    if is_official_openai_endpoint(&config.endpoint_url) {
+        let effective_service_tier = resolve_effective_service_tier(
+            config.service_tier,
+            options
+                .request_options
+                .map(|request_opts| request_opts.service_tier),
         );
-    }
-    let effective_cache_retention = resolve_effective_cache_retention(
-        config.cache_retention,
-        options
-            .request_options
-            .map(|request_opts| request_opts.cache_retention),
-    );
-    if let Some(cache_retention) = map_openai_cache_retention(effective_cache_retention) {
-        body.insert(
-            "prompt_cache_retention".to_owned(),
-            Value::String(cache_retention.to_owned()),
+        if let Some(service_tier) = map_openai_service_tier(effective_service_tier) {
+            body.insert(
+                "service_tier".to_owned(),
+                Value::String(service_tier.to_owned()),
+            );
+        }
+        let effective_cache_retention = resolve_effective_cache_retention(
+            config.cache_retention,
+            options
+                .request_options
+                .map(|request_opts| request_opts.cache_retention),
         );
+        if let Some(cache_retention) = map_openai_cache_retention_for_model(
+            effective_cache_retention,
+            effective_model(config, plan),
+        ) {
+            body.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(cache_retention.to_owned()),
+            );
+        }
     }
     if let Some(sampling) = options
         .request_options
@@ -577,7 +604,9 @@ pub(crate) fn build_responses_compaction_input_and_instructions(
         input.push_user_text(text);
     }
 
-    let consumed_prefix = if let Some((consumed, compaction)) = options
+    let consumed_prefix = if options.omit_encrypted_reasoning {
+        0usize
+    } else if let Some((consumed, compaction)) = options
         .replay_store
         .and_then(|store| load_native_compaction_prefix(plan, compat_key, store))
     {
