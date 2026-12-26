@@ -1,5 +1,5 @@
 //! `oms-provider-openai` — `OpenAI` Responses API Provider for OMS v2 (Slot 1,
-//! RFC-0001 v5 §§4.4 Slot 1, 7 Phase 1D, R9–R11, R19, B4, B5, Scenarios 2 & 12).
+//! RFC-0001 v5 §4.4 Slot 1, R9–R11, R19, B4, B5, Scenarios 2 & 12).
 //!
 //! # Key Guarantees
 //! - `#![forbid(unsafe_code)]`
@@ -25,6 +25,7 @@
 
 pub mod any_provider;
 pub mod codex;
+pub mod compaction;
 pub mod completions;
 pub mod config;
 pub mod encode;
@@ -32,8 +33,10 @@ pub mod endpoint;
 pub mod error;
 pub mod parse;
 pub mod provider;
+pub mod quota;
 pub mod replay;
 pub mod retry;
+pub mod stream_guard;
 
 pub use any_provider::AnyOpenAiProvider;
 pub use codex::{
@@ -48,6 +51,11 @@ pub use codex::{
     encode_codex_responses_request, encode_codex_responses_request_with_options,
     normalize_codex_reasoning_effort, parse_codex_compaction_response, sanitize_codex_call_id,
 };
+pub use compaction::{
+    EncodedResponsesCompactionRequest, ResponsesCompactionItem, ResponsesCompactionOptions,
+    ResponsesCompactionReplayPayload, ResponsesCompactionResult,
+    encode_responses_compaction_request, parse_responses_compaction_response,
+};
 pub use completions::{
     ChatCompletionsCompat, ChatCompletionsReplayPayload, CompatOptions, DEFAULT_CHAT_COMPAT_CLASS,
     DEFAULT_CHAT_ENCODING_REV, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
@@ -56,16 +64,18 @@ pub use completions::{
     ThinkTagStreamSplitter, ThinkingCallback, compute_chat_projection_digest, effective_chat_model,
     encode_chat_completions_request, encode_chat_completions_request_with_options,
     encode_chat_tool_descriptor, parse_chat_completions_body,
-    parse_chat_completions_body_with_callback, parse_chat_completions_stream,
-    parse_chat_completions_stream_with_callback, strip_leading_think_tags,
+    parse_chat_completions_body_with_callback, parse_chat_completions_body_with_guard,
+    parse_chat_completions_stream, parse_chat_completions_stream_with_callback,
+    parse_chat_completions_stream_with_guard, strip_leading_think_tags,
 };
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_COMPAT_CLASS,
     DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
-    OPENAI_RESPONSES_API_FAMILY, OpenAiResponsesConfig, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    RetryPolicy, StaticEpochProvider, SystemClock, map_openai_cache_retention,
-    map_openai_service_tier, model_family,
+    MAX_OPENAI_PROMPT_CACHE_KEY_LEN, OPENAI_RESPONSES_API_FAMILY, OpenAiResponsesConfig,
+    PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock,
+    map_openai_cache_retention, map_openai_service_tier, model_family,
+    normalize_openai_prompt_cache_key, parse_openai_cache_retention, parse_openai_service_tier,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
@@ -74,22 +84,37 @@ pub use encode::{
     encode_tool_descriptor, encode_tool_outcome, normalize_responses_reasoning_effort,
 };
 pub use endpoint::{
-    DEFAULT_CODEX_BASE_URL, DEFAULT_CODEX_COMPACT_ENDPOINT, OpenAiApiKind,
-    is_official_codex_endpoint, resolve_chat_completions_endpoint, resolve_codex_compact_endpoint,
-    resolve_codex_responses_endpoint, resolve_responses_endpoint,
+    DEFAULT_CODEX_BASE_URL, DEFAULT_CODEX_COMPACT_ENDPOINT,
+    DEFAULT_CODEX_RESET_CREDITS_CONSUME_ENDPOINT, DEFAULT_CODEX_RESET_CREDITS_ENDPOINT,
+    DEFAULT_CODEX_USAGE_ENDPOINT, DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT, OpenAiApiKind,
+    is_official_codex_endpoint, normalize_canonical_codex_usage_base_url,
+    resolve_chat_completions_endpoint, resolve_codex_compact_endpoint,
+    resolve_codex_reset_credits_consume_endpoint, resolve_codex_reset_credits_endpoint,
+    resolve_codex_responses_endpoint, resolve_codex_usage_endpoint,
+    resolve_responses_compact_endpoint, resolve_responses_endpoint,
 };
 pub use error::{MalformedCorrelationKind, OpenAiError};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_provider_support::{
-    EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver,
+    DsmlHealMode, EncodedImageBlock, HarmonyLeakDetection, HarmonySignal, HarmonySignalClass,
+    HarmonySurface, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, StreamHealChunk, StreamHealConfig, StreamMarkupHealer,
+    ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopDetector, ThinkingLoopKind,
 };
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation, OpenAiReplayPayload,
     ParseContext, build_replay_attachments, is_sse_response, parse_responses_body,
-    parse_responses_stream,
+    parse_responses_body_with_guard, parse_responses_stream, parse_responses_stream_with_guard,
 };
 pub use provider::OpenAiResponsesProvider;
+pub use quota::{
+    CodexResetConsumeResult, CodexResetCredit, CodexResetCreditList, MAX_QUOTA_RESPONSE_BYTES,
+    MAX_QUOTA_WINDOWS, MAX_RESET_CREDITS, OpenAiQuotaFetcher, OpenAiQuotaFetcherConfig,
+    ProviderQuotaSnapshot, QuotaCreditBalance, QuotaResetCredits, QuotaSource, QuotaStatus,
+    QuotaUnit, QuotaWindow, parse_codex_reset_credits_json, parse_codex_usage_json,
+    parse_openai_duration_ms, parse_rate_limit_headers, pick_soonest_expiring_credit,
+};
 pub use replay::{InMemoryReplayPayloadStore, ReplayPayloadStore, SignedReasoningPayload};
 pub use retry::{RetrySleeper, TokioRetrySleeper};
+pub use stream_guard::StreamGuardConfig;

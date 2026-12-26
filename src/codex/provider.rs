@@ -1,27 +1,28 @@
 //! [`CodexResponsesProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1) over
-//! [`oms_sdk::HttpCredentialBroker`] for the `OpenAI` Codex `ChatGPT` `OAuth` backend.
+//! [`oms_sdk::HttpCredentialBroker`] for the `OpenAI` Codex `ChatGPT` `OAuth` backend
+//! (RFC-0001 §4.3, §4.4 Slot 1, R19).
 
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
-    ProviderTurnResult, ReplayMode,
+    CacheRetention, ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    estimate_plan_tokens,
+    StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
     retry::{PreDeltaAttemptOutcome, PreDeltaRetryError, execute_pre_delta_with_retry},
 };
 use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::{
     CodexAttestationProvider, codex_headers,
@@ -43,12 +44,14 @@ use crate::{
     encode::EncodeOptions,
     error::OpenAiError,
     parse::{ERROR_FORMAT, ParseContext, parse_response},
+    quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, Turn, TurnAckTracker,
         classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
         map_retry_error, run_pre_delta_turn,
     },
+    stream_guard::StreamGuardConfig,
 };
 
 /// `OpenAI` Codex (`ChatGPT` `OAuth`) Responses API provider (OMS v2 Slot 1).
@@ -68,6 +71,8 @@ pub struct CodexResponsesProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
+    stream_guard: StreamGuardConfig,
+    last_quota: Mutex<Option<ProviderQuotaSnapshot>>,
     attestation_provider: Option<Arc<dyn CodexAttestationProvider>>,
     cancel_signal: CancelSignal,
     retry_sleeper: Arc<dyn RetrySleeper>,
@@ -93,6 +98,8 @@ impl CodexResponsesProvider {
             image_resolver: None,
             image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            stream_guard: StreamGuardConfig::default(),
+            last_quota: Mutex::new(None),
             attestation_provider: None,
             cancel_signal: CancelSignal::never(),
             retry_sleeper: Arc::new(TokioRetrySleeper),
@@ -137,6 +144,58 @@ impl CodexResponsesProvider {
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
         self
+    }
+
+    /// Configure the streaming markup healer and thinking-loop detector guard.
+    pub const fn with_stream_guard(mut self, guard: StreamGuardConfig) -> Self {
+        self.stream_guard = guard;
+        self
+    }
+
+    /// Override [`StreamHealConfig`] on the active stream guard (`None` disables markup healing).
+    pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
+        self.stream_guard.stream_heal = config;
+        self
+    }
+
+    /// Override [`ThinkingLoopConfig`] on the active stream guard (`None` disables loop detection).
+    pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
+        self.stream_guard.thinking_loop = config;
+        self
+    }
+
+    /// Override the default [`ServiceTier`] applied to Codex turns.
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.config.service_tier = service_tier;
+        self
+    }
+
+    /// Override the default [`CacheRetention`] applied to Codex turns.
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.config.cache_retention = cache_retention;
+        self
+    }
+
+    /// Return the latest [`ProviderQuotaSnapshot`] captured from Codex or `OpenAI` rate-limit
+    /// response headers, if any.
+    pub fn last_quota_snapshot(&self) -> Option<ProviderQuotaSnapshot> {
+        self.last_quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_response_quota_headers(&self, headers: &BTreeMap<String, String>, status: u16) {
+        if let Some(snapshot) = OpenAiQuotaFetcher::parse_rate_limit_headers(
+            headers,
+            self.clock.now_unix_ms(),
+            Some(status),
+        ) {
+            *self
+                .last_quota
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+        }
     }
 
     /// Supply an optional [`CodexAttestationProvider`] for just-in-time `x-oai-attestation`
@@ -257,12 +316,16 @@ impl CodexResponsesProvider {
             self.config.endpoint_url.clone(),
             headers,
             body_bytes,
+            self.config.redirect_policy.clone(),
             epochs,
         ))
     }
 
     /// Build the brokered [`HttpBrokerRequest`] for an encoded Codex remote compaction
     /// (`/responses/compact`) call.
+    ///
+    /// Strictly enforces [`RedirectPolicy::DenyAll`] and passes ONLY the opaque
+    /// [`CodexResponsesConfig::secret_handle`] to the host broker (`R19`, `B5`).
     pub fn build_compaction_http_request(
         &self,
         encoded: &EncodedCodexCompactionRequest,
@@ -284,6 +347,7 @@ impl CodexResponsesProvider {
         attestation: Option<&str>,
         epochs: EpochSnapshot,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
+        self.config.validate()?;
         let body_bytes = encoded.body_bytes()?;
         let mut headers =
             self.build_common_codex_headers(&encoded.effective_model, None, plan, attestation)?;
@@ -301,6 +365,7 @@ impl CodexResponsesProvider {
             self.config.effective_compact_endpoint(),
             headers,
             body_bytes,
+            RedirectPolicy::DenyAll,
             epochs,
         ))
     }
@@ -367,6 +432,7 @@ impl CodexResponsesProvider {
         url: String,
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
+        redirect_policy: RedirectPolicy,
         epochs: EpochSnapshot,
     ) -> HttpBrokerRequest {
         HttpBrokerRequest {
@@ -381,7 +447,7 @@ impl CodexResponsesProvider {
                 provider_instance: PROVIDER_MODULE_ID.to_owned(),
                 account: self.config.account_affinity.clone(),
             }),
-            redirect_policy: self.config.redirect_policy.clone(),
+            redirect_policy,
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
             policy_epoch: epochs.policy_epoch,
@@ -446,7 +512,7 @@ impl CodexResponsesProvider {
             event_tx: &event_tx,
         };
         let omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
-        let request = Mutex::new(TurnRequest {
+        let request = AsyncMutex::new(TurnRequest {
             encoded: self.encode_turn(&turn, omit_reasoning)?,
             omit_reasoning,
             include_was_rejected: false,
@@ -475,10 +541,9 @@ impl CodexResponsesProvider {
     ) -> Result<EncodedCodexRequest, OpenAiError> {
         let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
             .with_connection_epoch(turn.connection_epoch)
-            .with_request_options(turn.request_options);
-        if !omit_reasoning {
-            encode_opts = encode_opts.with_replay_store(self.replay_store.as_ref());
-        }
+            .with_request_options(turn.request_options)
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(omit_reasoning);
         if let Some(resolver) = &self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
@@ -509,7 +574,8 @@ impl CodexResponsesProvider {
         let epochs = self.epoch_provider.current_epochs();
         let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
             .with_connection_epoch(connection_epoch)
-            .with_replay_store(self.replay_store.as_ref());
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(self.no_encrypted_reasoning.load(Ordering::Relaxed));
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
@@ -542,7 +608,7 @@ impl CodexResponsesProvider {
     async fn send_turn_attempt(
         &self,
         turn: &Turn<'_>,
-        request: &Mutex<TurnRequest>,
+        request: &AsyncMutex<TurnRequest>,
         ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OpenAiError> {
         // Attempts run one after another, so nothing else waits for this lock.
@@ -580,7 +646,7 @@ impl CodexResponsesProvider {
             }
 
             request.omit_reasoning = true;
-            request.include_was_rejected = request.encoded.verbatim_input.is_empty();
+            request.include_was_rejected = !request.encoded.has_encrypted_reasoning_input;
             request.encoded = match self.encode_turn(turn, true) {
                 Ok(next) => next,
                 Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
@@ -614,6 +680,7 @@ impl CodexResponsesProvider {
         };
 
         let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
         if !(200..300).contains(&status) {
             let headers = stream_resp.headers.clone();
             let body = ResponseBody::new(stream_resp);
@@ -651,6 +718,7 @@ impl CodexResponsesProvider {
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
+            self.stream_guard,
         )
         .await;
         if gate.emitted_any_delta() {
@@ -688,6 +756,7 @@ impl CodexResponsesProvider {
         };
 
         let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
         if !(200..300).contains(&status) {
             let headers = stream_resp.headers.clone();
             let body = ResponseBody::new(stream_resp);

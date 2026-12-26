@@ -161,21 +161,32 @@ pub fn encode_chat_completions_request_with_options(
         .messages
         .split_at_checked(turn_local_position(&plan.messages))
         .unwrap_or((&plan.messages, &[]));
+    let mut expected_call_order = Vec::new();
+    // Tool messages cannot have images, so a user message has them after the last tool reply.
+    let mut tool_images: Vec<Value> = Vec::new();
     encode_chat_message_slice(
         earlier,
         &config.compat,
         &call_id_by_logical,
+        &mut expected_call_order,
         options,
+        &mut tool_images,
         &mut wire_messages,
     )?;
-    wire_messages.extend(contributions.turn_local.iter().map(user_message));
+    if !contributions.turn_local.is_empty() {
+        flush_tool_images(&mut tool_images, &mut wire_messages);
+        wire_messages.extend(contributions.turn_local.iter().map(user_message));
+    }
     encode_chat_message_slice(
         current,
         &config.compat,
         &call_id_by_logical,
+        &mut expected_call_order,
         options,
+        &mut tool_images,
         &mut wire_messages,
     )?;
+    flush_tool_images(&mut tool_images, &mut wire_messages);
 
     let mut body = Map::new();
     body.insert(
@@ -357,12 +368,11 @@ fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
     compat: &ChatCompletionsCompat,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     options: &EncodeOptions<'_>,
+    tool_images: &mut Vec<Value>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), OpenAiError> {
-    let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
-    // Tool messages cannot have images, so a user message has them after the last tool reply.
-    let mut tool_images: Vec<Value> = Vec::new();
     let mut idx = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -457,7 +467,7 @@ fn encode_chat_message_slice(
                             .join("\n");
                         Value::String(joined)
                     };
-                    flush_tool_images(&mut tool_images, out_messages);
+                    flush_tool_images(tool_images, out_messages);
                     out_messages.push(json!({
                         "role": role_str,
                         "content": content_value,
@@ -468,9 +478,9 @@ fn encode_chat_message_slice(
                     emit_ordered_chat_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         options,
-                        &mut tool_images,
+                        tool_images,
                         out_messages,
                     )?;
                 }
@@ -478,8 +488,8 @@ fn encode_chat_message_slice(
             }
 
             MessageRole::Assistant => {
-                flush_tool_images(&mut tool_images, out_messages);
-                expected_call_order = extract_host_call_order(msg);
+                flush_tool_images(tool_images, out_messages);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut text_segments: Vec<String> = Vec::new();
                 let mut reasoning_segments: Vec<String> = Vec::new();
                 let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
@@ -604,9 +614,9 @@ fn encode_chat_message_slice(
                 emit_ordered_chat_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     options,
-                    &mut tool_images,
+                    tool_images,
                     out_messages,
                 )?;
                 expected_call_order.clear();
@@ -614,7 +624,6 @@ fn encode_chat_message_slice(
         }
     }
 
-    flush_tool_images(&mut tool_images, out_messages);
     Ok(())
 }
 

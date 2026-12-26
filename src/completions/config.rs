@@ -386,6 +386,15 @@ impl OpenAiChatCompletionsConfig {
 
     /// Validate structural and security invariants of this configuration.
     pub fn validate(&self) -> Result<(), OpenAiError> {
+        if self
+            .endpoint_url
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == 0x7F)
+        {
+            return Err(OpenAiError::InvalidConfig(
+                "endpoint_url must not contain ASCII control characters".to_owned(),
+            ));
+        }
         let url = self.endpoint_url.trim();
         if url.is_empty() {
             return Err(OpenAiError::InvalidConfig(

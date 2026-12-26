@@ -25,7 +25,8 @@ pub use self::{
     },
     response::{
         ChatCompletionsReplayPayload, parse_chat_completions_body,
-        parse_chat_completions_body_with_callback, parse_chat_completions_stream,
-        parse_chat_completions_stream_with_callback,
+        parse_chat_completions_body_with_callback, parse_chat_completions_body_with_guard,
+        parse_chat_completions_stream, parse_chat_completions_stream_with_callback,
+        parse_chat_completions_stream_with_guard,
     },
 };

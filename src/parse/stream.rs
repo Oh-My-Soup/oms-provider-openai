@@ -8,7 +8,10 @@ use tokio::sync::mpsc;
 use super::{
     ERROR_FORMAT, MAX_SSE_BODY_BYTES, ParseContext,
     finish::finalize_turn,
-    output_items::{StreamAccumulator, ingest_output_item, ingest_response_object, reasoning_item},
+    output_items::{
+        OutputItemState, ResponseIngestMode, StreamAccumulator, ingest_message_refusals,
+        ingest_output_item, ingest_response_object, reasoning_item,
+    },
     wire_index,
 };
 use crate::{
@@ -16,6 +19,7 @@ use crate::{
     error::OpenAiError,
     replay::{ReplayPayloadStore, frame_item},
     retry::EventGate,
+    stream_guard::StreamGuardConfig,
 };
 
 /// Read a successful response, as a stream when it is one, and store its replay payloads in
@@ -31,15 +35,16 @@ pub(crate) async fn parse_response(
     id_alloc: &LogicalCallIdAllocator,
     event_gate: &mut EventGate<'_>,
     replay_store: &dyn ReplayPayloadStore,
+    guard_config: StreamGuardConfig,
 ) -> Result<ProviderTurnResult, OpenAiError> {
     if !body.is_sse().await? {
         let json_bytes = body.read_to_end().await?;
-        let acc = read_response_body(&json_bytes, ctx, id_alloc, event_gate).await?;
+        let acc = read_response_body(&json_bytes, ctx, id_alloc, event_gate, guard_config).await?;
         return finalize_turn(acc, ctx, allow_continuation, event_gate, Some(replay_store)).await;
     }
 
     let mut frames = body.into_frames();
-    let mut acc = StreamAccumulator::default();
+    let mut acc = StreamAccumulator::with_guard(guard_config);
     let mut is_complete = false;
     while let Some(frame) = frames.next_frame().await? {
         if process_sse_frame(
@@ -76,9 +81,29 @@ pub async fn parse_responses_stream(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    parse_responses_stream_with_guard(
+        sse_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        StreamGuardConfig::default(),
+    )
+    .await
+}
+
+/// Parse an `OpenAI` Responses SSE byte payload with an explicit [`StreamGuardConfig`]
+/// controlling [`oms_provider_support::StreamMarkupHealer`] and
+/// [`oms_provider_support::ThinkingLoopDetector`].
+pub async fn parse_responses_stream_with_guard(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    guard_config: StreamGuardConfig,
+) -> Result<ProviderTurnResult, OpenAiError> {
     let mut event_gate = EventGate::passthrough(event_tx);
     let sse_error = |error: SseBodyError| OpenAiError::MalformedResponse(error.to_string());
-    let mut acc = StreamAccumulator::default();
+    let mut acc = StreamAccumulator::with_guard(guard_config);
     let mut is_complete = false;
     for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
         let frame = frame.map_err(sse_error)?;
@@ -175,41 +200,122 @@ async fn process_sse_frame(
 
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
-            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let output_index = read_output_index(&payload)?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
-            if let Some(text) = acc.message_text(output_index, item_id, delta)? {
-                text.push_str(delta);
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
             }
-            if !delta.is_empty() {
-                send_event(
-                    event_gate,
-                    ProviderEvent::TextDelta {
-                        delta: delta.to_owned(),
-                    },
-                )
-                .await?;
+            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+            let raw_output_index = read_output_index(&payload)?;
+            let item_id = payload
+                .get("item_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if !delta.is_empty() || raw_output_index.is_some() || item_id.is_some() {
+                let output_index =
+                    acc.resolve_stream_index(raw_output_index, item_id, "message")?;
+                acc.record_item_id(item_id, output_index);
+                if acc
+                    .active_text_index
+                    .is_some_and(|prev| prev != output_index)
+                {
+                    flush_active_text(acc, event_gate).await?;
+                }
+                acc.active_text_index = Some(output_index);
+                acc.items
+                    .entry(output_index)
+                    .or_insert_with(|| OutputItemState::Text {
+                        text: String::new(),
+                    });
+                if !delta.is_empty() {
+                    acc.streamed_text_indices.insert(output_index);
+                    let healed = acc.stream_guard.push_text(delta)?;
+                    if !healed.thinking_delta.is_empty() {
+                        acc.healed_reasoning_buf.push_str(&healed.thinking_delta);
+                        send_event(
+                            event_gate,
+                            ProviderEvent::ReasoningDelta {
+                                delta: healed.thinking_delta,
+                            },
+                        )
+                        .await?;
+                    }
+                    if !healed.text_delta.is_empty() {
+                        if let Some(OutputItemState::Text { text }) =
+                            acc.items.get_mut(&output_index)
+                        {
+                            text.push_str(&healed.text_delta);
+                        }
+                        send_event(
+                            event_gate,
+                            ProviderEvent::TextDelta {
+                                delta: healed.text_delta,
+                            },
+                        )
+                        .await?;
+                    }
+                }
             }
         }
 
         "response.output_text.done" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             if let Some(full_text) = payload.get("text").and_then(Value::as_str) {
-                let output_index = read_output_index(&payload)?;
-                let item_id = payload.get("item_id").and_then(Value::as_str);
-                if let Some(text) = acc
-                    .message_text(output_index, item_id, full_text)?
-                    .filter(|text| text.is_empty())
-                {
-                    full_text.clone_into(text);
+                let raw_output_index = read_output_index(&payload)?;
+                let item_id = payload
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                if !full_text.is_empty() || raw_output_index.is_some() || item_id.is_some() {
+                    let output_index =
+                        acc.resolve_stream_index(raw_output_index, item_id, "message")?;
+                    acc.record_item_id(item_id, output_index);
+                    if acc.active_text_index == Some(output_index) {
+                        flush_active_text(acc, event_gate).await?;
+                    }
+                    if !acc.streamed_text_indices.contains(&output_index) && !full_text.is_empty() {
+                        acc.streamed_text_indices.insert(output_index);
+                        let healed = acc.stream_guard.heal_one_shot_text(full_text)?;
+                        if !healed.thinking_delta.is_empty() {
+                            acc.healed_reasoning_buf.push_str(&healed.thinking_delta);
+                            send_event(
+                                event_gate,
+                                ProviderEvent::ReasoningDelta {
+                                    delta: healed.thinking_delta,
+                                },
+                            )
+                            .await?;
+                        }
+                        match acc.items.entry(output_index) {
+                            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                                if let OutputItemState::Text { text } = occ.get_mut() {
+                                    if text.is_empty() && !healed.text_delta.is_empty() {
+                                        text.push_str(&healed.text_delta);
+                                    }
+                                }
+                            }
+                            std::collections::btree_map::Entry::Vacant(vac) => {
+                                vac.insert(OutputItemState::Text {
+                                    text: healed.text_delta,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
 
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             if !delta.is_empty() {
+                acc.stream_guard.push_reasoning(delta)?;
                 let item_id = payload.get("item_id").and_then(Value::as_str);
                 let output_index = read_output_index(&payload)?;
                 if let Some(text) = acc.reasoning_text(output_index, item_id)? {
@@ -256,12 +362,19 @@ async fn process_sse_frame(
             let item_id = payload.pointer("/item/id").and_then(Value::as_str);
             let output_index = acc.resolve_index(read_output_index(&payload)?, item_id)?;
             if let Some(item) = payload.get("item") {
-                ingest_output_item(acc, output_index, item, id_alloc, false)?;
+                ingest_message_refusals(acc, item, event_gate).await?;
+                if acc.is_isolated_or_aborted() {
+                    return Ok(false);
+                }
+                ingest_output_item(acc, output_index, item, id_alloc, false, event_gate).await?;
             }
         }
 
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
@@ -283,6 +396,9 @@ async fn process_sse_frame(
 
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
             let output_index = read_output_index(&payload)?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let done_args = payload
@@ -307,6 +423,10 @@ async fn process_sse_frame(
             let Some(item) = payload.get("item") else {
                 return Ok(false);
             };
+            ingest_message_refusals(acc, item, event_gate).await?;
+            if acc.is_isolated_or_aborted() {
+                return Ok(false);
+            }
 
             let item_id = item.get("id").and_then(Value::as_str);
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -316,8 +436,12 @@ async fn process_sse_frame(
             } else {
                 acc.resolve_index(raw_output_index, item_id)?
             };
+            if item_type == "message" && acc.active_text_index == Some(output_index) {
+                flush_active_text(acc, event_gate).await?;
+            }
 
-            let Some(stored_index) = ingest_output_item(acc, output_index, item, id_alloc, true)?
+            let Some(stored_index) =
+                ingest_output_item(acc, output_index, item, id_alloc, true, event_gate).await?
             else {
                 return Ok(false);
             };
@@ -330,13 +454,12 @@ async fn process_sse_frame(
 
         "response.completed" | "response.incomplete" | "response.cancelled" => {
             let response = payload.get("response").unwrap_or(&payload);
-            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_gate, false)
-                .await?;
-            if event_type == "response.incomplete" {
-                acc.status.get_or_insert_with(|| "incomplete".to_owned());
-            } else if event_type == "response.cancelled" {
-                acc.status = Some("cancelled".to_owned());
-            }
+            let mode = match event_type {
+                "response.incomplete" => ResponseIngestMode::StreamIncomplete,
+                "response.cancelled" => ResponseIngestMode::StreamCancelled,
+                _ => ResponseIngestMode::StreamCompleted,
+            };
+            ingest_response_object(acc, response, trimmed, ctx, id_alloc, event_gate, mode).await?;
             return Ok(true);
         }
 
@@ -370,8 +493,26 @@ pub async fn parse_responses_body(
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
+    parse_responses_body_with_guard(
+        json_bytes,
+        ctx,
+        id_alloc,
+        event_tx,
+        StreamGuardConfig::default(),
+    )
+    .await
+}
+
+/// Parse a non-streaming `OpenAI` Responses JSON body with an explicit [`StreamGuardConfig`].
+pub async fn parse_responses_body_with_guard(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+    guard_config: StreamGuardConfig,
+) -> Result<ProviderTurnResult, OpenAiError> {
     let mut event_gate = EventGate::passthrough(event_tx);
-    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut event_gate).await?;
+    let acc = read_response_body(json_bytes, ctx, id_alloc, &mut event_gate, guard_config).await?;
     finalize_turn(acc, ctx, true, &mut event_gate, None).await
 }
 
@@ -380,6 +521,7 @@ async fn read_response_body(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_gate: &mut EventGate<'_>,
+    guard_config: StreamGuardConfig,
 ) -> Result<StreamAccumulator, OpenAiError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(OpenAiError::MalformedResponse(format!(
@@ -405,11 +547,63 @@ async fn read_response_body(
         return Err(OpenAiError::ProviderResponseFailed { code, message });
     }
 
-    let mut acc = StreamAccumulator::for_response_body();
+    let mut acc = StreamAccumulator::for_response_body(guard_config);
 
     let json = std::str::from_utf8(json_bytes).unwrap_or_default();
-    ingest_response_object(&mut acc, &payload, json, ctx, id_alloc, event_gate, true).await?;
+    ingest_response_object(
+        &mut acc,
+        &payload,
+        json,
+        ctx,
+        id_alloc,
+        event_gate,
+        ResponseIngestMode::Body,
+    )
+    .await?;
     Ok(acc)
+}
+
+/// Flush any held-back bytes in the active text item's [`oms_provider_support::StreamMarkupHealer`].
+pub(super) async fn flush_active_text(
+    acc: &mut StreamAccumulator,
+    event_gate: &mut EventGate<'_>,
+) -> Result<(), OpenAiError> {
+    let Some(output_index) = acc.active_text_index.take() else {
+        return Ok(());
+    };
+    let flushed = acc.stream_guard.flush_text()?;
+    if !flushed.thinking_delta.is_empty() {
+        acc.healed_reasoning_buf.push_str(&flushed.thinking_delta);
+        send_event(
+            event_gate,
+            ProviderEvent::ReasoningDelta {
+                delta: flushed.thinking_delta,
+            },
+        )
+        .await?;
+    }
+    if !flushed.text_delta.is_empty() {
+        match acc.items.entry(output_index) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let OutputItemState::Text { text } = occ.get_mut() {
+                    text.push_str(&flushed.text_delta);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(OutputItemState::Text {
+                    text: flushed.text_delta.clone(),
+                });
+            }
+        }
+        send_event(
+            event_gate,
+            ProviderEvent::TextDelta {
+                delta: flushed.text_delta,
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn ensure_acknowledged(

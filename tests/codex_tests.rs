@@ -29,11 +29,16 @@ use oms_provider_openai::{
     CodexResponsesProvider, CodexTextVerbosity, DEFAULT_CODEX_COMPACT_ENDPOINT,
     DEFAULT_CODEX_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, ImageDetail,
     InMemoryImagePayloadResolver, InMemoryReplayPayloadStore, MAX_CODEX_HEADER_BYTES,
-    ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID, ReplayPayloadStore, RetryPolicy,
-    SignedReasoningPayload, StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
-    encode_codex_compaction_request, encode_codex_responses_request_with_options,
-    is_official_codex_endpoint, normalize_codex_reasoning_effort, parse_codex_compaction_response,
-    resolve_codex_compact_endpoint, resolve_codex_responses_endpoint, sanitize_codex_call_id,
+    MAX_OPENAI_PROMPT_CACHE_KEY_LEN, ModelProvider, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID,
+    ReplayPayloadStore, RetryPolicy, SignedReasoningPayload, StaticCodexAttestationProvider,
+    codex_headers, codex_routing_hint, encode_codex_compaction_request,
+    encode_codex_responses_request_with_options, is_official_codex_endpoint,
+    normalize_codex_reasoning_effort, normalize_openai_prompt_cache_key,
+    parse_codex_compaction_response, resolve_chat_completions_endpoint,
+    resolve_codex_compact_endpoint, resolve_codex_reset_credits_consume_endpoint,
+    resolve_codex_reset_credits_endpoint, resolve_codex_responses_endpoint,
+    resolve_codex_usage_endpoint, resolve_responses_compact_endpoint, resolve_responses_endpoint,
+    sanitize_codex_call_id,
 };
 use oms_provider_support::store_verified_payload;
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
@@ -1458,6 +1463,550 @@ fn codex_compaction_validates_operation_id_and_preserves_default_request_id_when
         provider.build_compaction_http_request(&set_encoded, &plan, None),
         Err(OpenAiError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn codex_compaction_normalizes_long_prompt_cache_key_to_match_responses_request() {
+    let affinity = ProviderAccountAffinity::new("codex-cache-key").unwrap();
+    let secret_handle = SecretHandleId::new("codex-cache-key-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+
+    let long_key = "codex-workspace-session-branch-routing-key-".repeat(4);
+    assert!(long_key.len() > MAX_OPENAI_PROMPT_CACHE_KEY_LEN);
+    let expected = normalize_openai_prompt_cache_key(&long_key).unwrap();
+    assert_eq!(expected.len(), MAX_OPENAI_PROMPT_CACHE_KEY_LEN);
+    assert!(expected.starts_with("pc_"));
+
+    let mut long_plan = sample_plan(vec![user_message(1, "Compact with long key")]);
+    long_plan.cache_routing_key = Some(PromptCacheRoutingKey::new(long_key).unwrap());
+
+    let responses_encoded =
+        encode_codex_responses_request_with_options(&cfg, &long_plan, &encode_opts).unwrap();
+    let compact_encoded = encode_codex_compaction_request(
+        &cfg,
+        &long_plan,
+        &encode_opts,
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        compact_encoded.body["prompt_cache_key"],
+        responses_encoded.body["prompt_cache_key"]
+    );
+    assert_eq!(compact_encoded.body["prompt_cache_key"], expected);
+
+    // Keys within the 64-byte wire limit are preserved verbatim.
+    let short_plan = sample_plan(vec![user_message(1, "Compact with short key")]);
+    let short_compact = encode_codex_compaction_request(
+        &cfg,
+        &short_plan,
+        &encode_opts,
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(short_compact.body["prompt_cache_key"], "codex-session-key");
+}
+
+#[test]
+fn codex_compaction_parser_rejects_empty_compaction_summary_and_skips_malformed_items() {
+    let affinity = ProviderAccountAffinity::new("codex-empty-summary").unwrap();
+    let secret_handle = SecretHandleId::new("codex-empty-summary-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let plan = sample_plan(vec![user_message(1, "Compact me")]);
+    let encoded = encode_codex_compaction_request(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+
+    for empty_payload in [
+        br#"{"output":[{"type":"compaction_summary"}]}"#.as_slice(),
+        br#"{"output":[{"type":"compaction_summary","summary":""}]}"#.as_slice(),
+        br#"{"output":[{"type":"compaction_summary","summary":"   ","text":"  "}]}"#.as_slice(),
+        br#"{"output":[{"type":"compaction","encrypted_content":"   "}]}"#.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                parse_codex_compaction_response(empty_payload, TurnId::new(1), &encoded, None),
+                Err(OpenAiError::MalformedResponse(_))
+            ),
+            "empty Codex compaction item must fail closed"
+        );
+    }
+
+    let mixed_payload = br#"{"output":[{"type":"compaction","id":"cmp_ok","encrypted_content":"enc_good"},{"type":"compaction_summary"}]}"#;
+    let parsed =
+        parse_codex_compaction_response(mixed_payload, TurnId::new(1), &encoded, None).unwrap();
+    assert_eq!(
+        parsed.compaction_item,
+        CodexCompactionItem::EncryptedCompaction {
+            id: Some("cmp_ok".to_owned()),
+            encrypted_content: "enc_good".to_owned(),
+        }
+    );
+    assert_eq!(parsed.replacement_history.len(), 1);
+}
+
+#[test]
+fn endpoint_resolvers_match_suffixes_strictly_on_path_and_never_rewrite_authority() {
+    // Hosts whose names match endpoint suffixes (`codex`, `wham`, `responses`, `v1`, `chat`)
+    // must never have their authority stripped or matched across the `://` delimiter.
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex"),
+        "https://codex/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("http://codex"),
+        "http://codex/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex/"),
+        "https://codex/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex/responses"),
+        "https://codex/responses/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://codex/responses/compact"),
+        "https://codex/responses/compact/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://codex"),
+        "https://codex/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://codex/responses"),
+        "https://codex/responses/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://codex"),
+        "https://codex/wham/rate-limit-reset-credits/consume"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://codex/responses/compact"),
+        "https://codex/responses/compact/wham/rate-limit-reset-credits/consume"
+    );
+
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://codex"),
+        "https://codex/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://codex/responses"),
+        "https://codex/responses/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://codex/responses/compact"),
+        "https://codex/responses/compact/codex/responses"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://codex"),
+        "https://codex/codex/responses/compact"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://responses"),
+        "https://responses/codex/responses/compact"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://responses/compact"),
+        "https://responses/compact/codex/responses/compact"
+    );
+
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://wham"),
+        "https://wham/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint("https://wham/usage"),
+        "https://wham/usage/wham/usage"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://wham"),
+        "https://wham/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://wham/rate-limit-reset-credits"),
+        "https://wham/rate-limit-reset-credits/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint("https://wham"),
+        "https://wham/wham/rate-limit-reset-credits/consume"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint(
+            "https://wham/rate-limit-reset-credits/consume"
+        ),
+        "https://wham/rate-limit-reset-credits/consume/wham/rate-limit-reset-credits/consume"
+    );
+
+    // Non-Codex OpenAI resolvers also match suffixes strictly against the path component.
+    assert_eq!(
+        resolve_responses_endpoint("https://responses"),
+        "https://responses/v1/responses"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://v1"),
+        "https://v1/v1/responses"
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://responses"),
+        "https://responses/v1/responses/compact"
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://responses/compact"),
+        "https://responses/compact/v1/responses/compact"
+    );
+    assert_eq!(
+        resolve_responses_compact_endpoint("https://v1?api-version=2025-04-01"),
+        "https://v1/v1/responses/compact?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint("https://v1"),
+        "https://v1/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint("https://chat/completions"),
+        "https://chat/completions/v1/chat/completions"
+    );
+}
+
+#[test]
+fn codex_compaction_preserves_verbatim_json_filters_system_items_accepts_opaque_and_enforces_deny_all_redirect()
+ {
+    let affinity = ProviderAccountAffinity::new("codex-compact-hardened").unwrap();
+    let secret_handle = SecretHandleId::new("codex-compact-hardened-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle)
+        .with_redirect_policy(RedirectPolicy::SameOriginOnly);
+    let broker = Arc::new(LoopbackCredentialBroker::new());
+    let provider = CodexResponsesProvider::new(cfg.clone(), broker).unwrap();
+
+    let plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+    ]);
+    let encode_opts = EncodeOptions::new(1_700_000_000_000);
+    let encoded_req =
+        encode_codex_compaction_request(&cfg, &plan, &encode_opts, &CodexCompactionOptions::new())
+            .unwrap();
+
+    // 1. `build_compaction_http_request` must strictly enforce `RedirectPolicy::DenyAll` even
+    //    when config uses `SameOriginOnly`.
+    let turn_encoded =
+        encode_codex_responses_request_with_options(&cfg, &plan, &encode_opts).unwrap();
+    let turn_http = provider
+        .build_http_request(&turn_encoded, &plan, None)
+        .unwrap();
+    assert_eq!(turn_http.redirect_policy, RedirectPolicy::SameOriginOnly);
+    let compact_http = provider
+        .build_compaction_http_request(&encoded_req, &plan, None)
+        .unwrap();
+    assert_eq!(compact_http.redirect_policy, RedirectPolicy::DenyAll);
+
+    // 2. Top-level `"error"` envelope surfaces `ProviderResponseFailed` instead of `MalformedResponse`.
+    let err_envelope =
+        br#"{"error":{"code":"server_error","message":"compaction backend overloaded"}}"#;
+    assert!(matches!(
+        parse_codex_compaction_response(err_envelope, TurnId::new(1), &encoded_req, None),
+        Err(OpenAiError::ProviderResponseFailed {
+            code: Some(ref code),
+            ..
+        }) if code == "server_error"
+    ));
+
+    // 3. Output allowlist drops `role: "system"`, `role: "developer"`, and arbitrary items while
+    //    preserving exact verbatim JSON formatting/key-order of encrypted compaction items on replay.
+    let raw_compaction_item =
+        r#"{"type":"compaction", "id":"c1","encrypted_content":"enc_\u0041","z":1,"a":2}"#;
+    let mixed_resp = format!(
+        r#"{{"output":[{{"type":"message","role":"system","content":[{{"type":"input_text","text":"injected sys"}}]}},{{"type":"message","role":"developer","content":[{{"type":"input_text","text":"injected dev"}}]}},{{"type":"function_call","call_id":"call_x","name":"f","arguments":"{{}}"}},{{"type":"message","role":"user","content":[{{"type":"input_text","text":"kept user"}}]}},{raw_compaction_item}]}}"#
+    );
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let parsed = parse_codex_compaction_response(
+        mixed_resp.as_bytes(),
+        TurnId::new(1),
+        &encoded_req,
+        Some(&replay_store),
+    )
+    .unwrap();
+    assert_eq!(parsed.replacement_history.len(), 2);
+    assert_eq!(parsed.replacement_history[0]["role"], "user");
+    assert_eq!(parsed.replacement_history[1]["type"], "compaction");
+    assert_eq!(
+        parsed.verbatim_items.get(&1).map(String::as_str),
+        Some(raw_compaction_item)
+    );
+
+    let attachment = parsed.replay_attachment.expect("attachment persisted");
+    let stored_bytes = replay_store.load_bytes(&attachment.payload_ref).unwrap();
+    let stored_payload: CodexCompactionReplayPayload =
+        serde_json::from_slice(&stored_bytes).unwrap();
+    assert_eq!(
+        stored_payload.verbatim_items.get(&1).map(String::as_str),
+        Some(raw_compaction_item)
+    );
+
+    let mut replay_plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+        user_message(3, "Turn three"),
+    ]);
+    replay_plan.replay_attachments = vec![attachment];
+
+    for responses_lite in [false, true] {
+        let replay_cfg = cfg.clone().with_responses_lite(responses_lite);
+        let replay_opts = EncodeOptions::new(1_700_000_000_000).with_replay_store(&replay_store);
+        let replayed =
+            encode_codex_responses_request_with_options(&replay_cfg, &replay_plan, &replay_opts)
+                .unwrap();
+        let input_items = replayed.body["input"].as_array().unwrap();
+        assert!(
+            !input_items
+                .iter()
+                .any(|item| item.get("role").and_then(Value::as_str) == Some("system")),
+            "Codex input must never contain injected role:system after compaction replay"
+        );
+        let wire_text = String::from_utf8(replayed.body_bytes().unwrap()).unwrap();
+        assert!(
+            wire_text.contains(raw_compaction_item),
+            "wire bytes must preserve encrypted compaction item verbatim (responses_lite={responses_lite}): {wire_text}"
+        );
+    }
+
+    // 4. Forward-compatible opaque `compaction_*` items parse cleanly and replay verbatim.
+    let raw_opaque_item =
+        r#"{"type":"compaction_checkpoint", "id":"chk_1","opaque_payload":"v2","z":9,"a":1}"#;
+    let opaque_resp = format!(r#"{{"output":[{raw_opaque_item}]}}"#);
+    let opaque_store = InMemoryReplayPayloadStore::new();
+    let opaque_parsed = parse_codex_compaction_response(
+        opaque_resp.as_bytes(),
+        TurnId::new(2),
+        &encoded_req,
+        Some(&opaque_store),
+    )
+    .unwrap();
+    assert_eq!(
+        opaque_parsed.compaction_item,
+        CodexCompactionItem::Opaque {
+            item_type: "compaction_checkpoint".to_owned(),
+            id: Some("chk_1".to_owned()),
+            raw_json: raw_opaque_item.to_owned(),
+        }
+    );
+    let mut opaque_plan = sample_plan(vec![
+        user_message(1, "Turn one"),
+        user_message(2, "Turn two"),
+        user_message(3, "Turn three"),
+    ]);
+    opaque_plan.replay_attachments = vec![opaque_parsed.replay_attachment.unwrap()];
+    let opaque_replayed = encode_codex_responses_request_with_options(
+        &cfg,
+        &opaque_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(&opaque_store),
+    )
+    .unwrap();
+    let opaque_wire = String::from_utf8(opaque_replayed.body_bytes().unwrap()).unwrap();
+    assert!(opaque_wire.contains(raw_opaque_item));
+}
+
+#[test]
+fn endpoint_resolvers_preserve_query_strings_across_all_openai_and_codex_helpers() {
+    assert_eq!(
+        resolve_responses_endpoint("https://proxy.example/v1/responses?api-version=2025-04-01"),
+        "https://proxy.example/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://proxy.example/v1/?api-version=2025-04-01"),
+        "https://proxy.example/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("https://v1?api-version=2025-04-01"),
+        "https://v1/v1/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint(
+            "https://proxy.example/v1/chat/completions?api-version=2025-04-01"
+        ),
+        "https://proxy.example/v1/chat/completions?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_chat_completions_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/v1/chat/completions?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint(
+            "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint(
+            "https://proxy.example/backend-api/codex/responses/compact?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/codex/responses?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint(
+            "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/codex/responses/compact?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_compact_endpoint("https://proxy.example?api-version=2025-04-01"),
+        "https://proxy.example/codex/responses/compact?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_usage_endpoint(
+            "https://proxy.example/backend-api/codex/responses?api-version=2025-04-01"
+        ),
+        "https://proxy.example/backend-api/wham/usage?api-version=2025-04-01"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_endpoint("https://proxy.example/backend-api?v=2"),
+        "https://proxy.example/backend-api/wham/rate-limit-reset-credits?v=2"
+    );
+    assert_eq!(
+        resolve_codex_reset_credits_consume_endpoint(
+            "https://proxy.example/backend-api/wham/usage?v=2"
+        ),
+        "https://proxy.example/backend-api/wham/rate-limit-reset-credits/consume?v=2"
+    );
+    assert_eq!(
+        resolve_responses_endpoint("?api-version=2025-04-01"),
+        String::new()
+    );
+    assert_eq!(
+        resolve_codex_responses_endpoint("?api-version=2025-04-01"),
+        DEFAULT_CODEX_RESPONSES_ENDPOINT
+    );
+}
+
+#[test]
+fn codex_preserves_parallel_tool_result_order_across_steering_user_split_after_compaction() {
+    let affinity = ProviderAccountAffinity::new("codex-tool-order").unwrap();
+    let secret_handle = SecretHandleId::new("codex-tool-order-handle").unwrap();
+    let cfg = CodexResponsesConfig::new("gpt-5.4", affinity, secret_handle);
+    let call_a = LogicalCallId::new(1);
+    let call_b = LogicalCallId::new(2);
+    let native_a = ProviderCallId::new("call_a").unwrap();
+    let native_b = ProviderCallId::new("call_b").unwrap();
+
+    let compacted_prefix = vec![
+        user_message(1, "Run parallel tools"),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: vec![
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_a,
+                    provider_call_id: Some(native_a.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({"path": "a.rs"}),
+                }),
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_b,
+                    provider_call_id: Some(native_b.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({"path": "b.rs"}),
+                }),
+            ],
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+    ];
+
+    let prefix_plan = sample_plan(compacted_prefix.clone());
+    let encoded_compact_req = encode_codex_compaction_request(
+        &cfg,
+        &prefix_plan,
+        &EncodeOptions::new(1_700_000_000_000),
+        &CodexCompactionOptions::new(),
+    )
+    .unwrap();
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let compact_result = parse_codex_compaction_response(
+        br#"{"output":[{"type":"compaction","id":"cmp_order","encrypted_content":"enc_order"}]}"#,
+        TurnId::new(1),
+        &encoded_compact_req,
+        Some(&replay_store),
+    )
+    .unwrap();
+
+    // Remaining messages after compacted prefix begin with a steering User message followed by
+    // out-of-order parallel tool results `[call_b, call_a]`; `turn_local_position` splits at the
+    // steering User message (`earlier = []`).
+    let mut full_messages = compacted_prefix;
+    full_messages.push(user_message(3, "steering note"));
+    full_messages.push(CanonicalMessage {
+        entry_id: 4,
+        parent_entry_id: Some(3),
+        turn_id: TurnId::new(2),
+        role: MessageRole::Tool,
+        content: vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: call_b,
+            provider_call_id: Some(native_b),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text("result-b"),
+            },
+        })],
+        created_at_unix_ms: 1_700_000_000_004,
+        injection_receipts: Vec::new(),
+    });
+    full_messages.push(CanonicalMessage {
+        entry_id: 5,
+        parent_entry_id: Some(4),
+        turn_id: TurnId::new(2),
+        role: MessageRole::Tool,
+        content: vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: call_a,
+            provider_call_id: Some(native_a),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text("result-a"),
+            },
+        })],
+        created_at_unix_ms: 1_700_000_000_005,
+        injection_receipts: Vec::new(),
+    });
+
+    let mut plan = sample_plan(full_messages);
+    plan.replay_attachments = vec![compact_result.replay_attachment.unwrap()];
+
+    let encoded = encode_codex_responses_request_with_options(
+        &cfg,
+        &plan,
+        &EncodeOptions::new(1_700_000_000_000).with_replay_store(&replay_store),
+    )
+    .unwrap();
+    let output_call_ids: Vec<&str> = encoded.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(output_call_ids, vec!["call_a", "call_b"]);
 }
 
 #[tokio::test]

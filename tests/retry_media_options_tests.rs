@@ -244,10 +244,10 @@ fn sample_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
         replay_attachments: Vec::new(),
         continuation: None,
         projection_constraints: None,
-        cache_routing_key: Some(PromptCacheRoutingKey::new("cache-key-p0-01").unwrap()),
+        cache_routing_key: Some(PromptCacheRoutingKey::new("cache-key-retry-options").unwrap()),
         prefix_fingerprint: None,
         authorization_domain: AuthorizationDomain::new("domain-test").unwrap(),
-        plan_digest: ContentDigest::sha256_of(b"plan-p0-01"),
+        plan_digest: ContentDigest::sha256_of(b"plan-retry-options"),
     }
 }
 

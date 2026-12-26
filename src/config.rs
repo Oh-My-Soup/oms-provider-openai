@@ -2,7 +2,7 @@
 //! epoch, clock and `LogicalCallId` items that both providers of this crate accept.
 
 use oms_contracts::{
-    CacheRetention, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
+    CacheRetention, ContentDigest, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
     SecretHandleId, ServiceTier,
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
@@ -12,7 +12,7 @@ pub use oms_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::OpenAiError;
+use crate::{endpoint::resolve_responses_compact_endpoint, error::OpenAiError};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-openai";
@@ -43,6 +43,9 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Default ephemeral continuation TTL in milliseconds (1 hour).
 pub const DEFAULT_CONTINUATION_TTL_MS: u64 = 3_600_000;
 
+/// Maximum wire length accepted by `OpenAI` for `prompt_cache_key` (`CS-37`).
+pub const MAX_OPENAI_PROMPT_CACHE_KEY_LEN: usize = 64;
+
 /// Map a canonical [`ServiceTier`] to the `OpenAI` wire `service_tier` value.
 ///
 /// [`ServiceTier::Default`] omits the wire field so the provider applies its default lane.
@@ -55,6 +58,22 @@ pub const fn map_openai_service_tier(service_tier: ServiceTier) -> Option<&'stat
     }
 }
 
+/// Parse a user-facing slash command or wire service-tier label (`/fast`, `priority`,
+/// `/ultrafast`, `ultra_fast`, `/slow`, `flex`, `default`, `auto`) into a canonical
+/// [`ServiceTier`], failing closed on unrecognized inputs (`CS-34`).
+pub fn parse_openai_service_tier(raw: &str) -> Result<ServiceTier, OpenAiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "auto" | "normal" | "standard" => Ok(ServiceTier::Default),
+        "fast" | "/fast" | "priority" => Ok(ServiceTier::Fast),
+        "ultrafast" | "ultra_fast" | "ultra-fast" | "/ultrafast" => Ok(ServiceTier::UltraFast),
+        "slow" | "/slow" | "flex" => Ok(ServiceTier::Slow),
+        _ => Err(OpenAiError::InvalidConfig(
+            "unsupported OpenAI service_tier (expected default, fast/priority, ultrafast, or slow/flex)"
+                .to_owned(),
+        )),
+    }
+}
+
 /// Map a canonical [`CacheRetention`] to the `OpenAI` wire `prompt_cache_retention` value.
 ///
 /// [`CacheRetention::Default`] omits the wire field so the provider applies its default retention.
@@ -63,6 +82,66 @@ pub const fn map_openai_cache_retention(cache_retention: CacheRetention) -> Opti
         CacheRetention::Default => None,
         CacheRetention::Ephemeral => Some("in_memory"),
         CacheRetention::Persistent => Some("24h"),
+    }
+}
+
+/// Parse a user-facing or wire cache retention label (`default`/`none`, `ephemeral`/`in_memory`,
+/// `persistent`/`24h`) into a canonical [`CacheRetention`], failing closed on unknown values.
+pub fn parse_openai_cache_retention(raw: &str) -> Result<CacheRetention, OpenAiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "auto" | "none" => Ok(CacheRetention::Default),
+        "ephemeral" | "short" | "in_memory" | "in-memory" => Ok(CacheRetention::Ephemeral),
+        "persistent" | "long" | "24h" => Ok(CacheRetention::Persistent),
+        _ => Err(OpenAiError::InvalidConfig(
+            "unsupported OpenAI cache_retention (expected default, ephemeral/in_memory, or persistent/24h)"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Normalize a prompt cache routing key to `OpenAI`'s 64-character `prompt_cache_key` wire limit.
+///
+/// Keys already within [`MAX_OPENAI_PROMPT_CACHE_KEY_LEN`] bytes are preserved verbatim; longer
+/// keys are hashed deterministically to `pc_<61-hex-chars>` (64 ASCII bytes). Returns `None` for
+/// blank inputs.
+pub fn normalize_openai_prompt_cache_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_OPENAI_PROMPT_CACHE_KEY_LEN {
+        return Some(trimmed.to_owned());
+    }
+    let digest = ContentDigest::sha256_of(trimmed.as_bytes());
+    let prefix_len = MAX_OPENAI_PROMPT_CACHE_KEY_LEN.saturating_sub(3);
+    let hex_slice = digest
+        .as_hex()
+        .get(..prefix_len)
+        .unwrap_or_else(|| digest.as_hex());
+    Some(format!("pc_{hex_slice}"))
+}
+
+/// Resolve the effective [`ServiceTier`] combining per-request [`oms_contracts::ModelRequestOptions`]
+/// over a configured default (a non-`Default` per-request tier wins).
+pub(crate) const fn resolve_effective_service_tier(
+    config_default: ServiceTier,
+    request_override: Option<ServiceTier>,
+) -> ServiceTier {
+    match request_override {
+        Some(ServiceTier::Default) | None => config_default,
+        Some(explicit) => explicit,
+    }
+}
+
+/// Resolve the effective [`CacheRetention`] combining per-request
+/// [`oms_contracts::ModelRequestOptions`] over a configured default.
+pub(crate) const fn resolve_effective_cache_retention(
+    config_default: CacheRetention,
+    request_override: Option<CacheRetention>,
+) -> CacheRetention {
+    match request_override {
+        Some(CacheRetention::Default) | None => config_default,
+        Some(explicit) => explicit,
     }
 }
 
@@ -103,6 +182,10 @@ pub fn model_family(model: &str) -> String {
 pub struct OpenAiResponsesConfig {
     /// Target `OpenAI` / Codex Responses endpoint URL.
     pub endpoint_url: String,
+    /// Optional explicit remote compaction endpoint override. When unset, resolved from
+    /// [`Self::endpoint_url`] via [`resolve_responses_compact_endpoint`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_endpoint_url: Option<String>,
     /// Default model identifier (used when `ProviderRequestPlan::model` is empty).
     pub model: String,
     /// Account affinity tag scoped into [`ReplayCompatibilityKey`].
@@ -141,6 +224,14 @@ pub struct OpenAiResponsesConfig {
     /// the `"reasoning"` field on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Default serving latency tier applied when per-request `ModelRequestOptions` leave
+    /// `service_tier` at [`ServiceTier::Default`].
+    #[serde(default)]
+    pub service_tier: ServiceTier,
+    /// Default prompt-cache retention policy applied when per-request `ModelRequestOptions` leave
+    /// `cache_retention` at [`CacheRetention::Default`].
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     /// Bounded pre-delta transient HTTP and empty-completion retry policy.
     #[serde(default)]
     pub retry_policy: RetryPolicy,
@@ -173,6 +264,7 @@ impl OpenAiResponsesConfig {
     ) -> Self {
         Self {
             endpoint_url: endpoint_url.into(),
+            compact_endpoint_url: None,
             model: model.into(),
             account_affinity,
             secret_handle,
@@ -186,7 +278,42 @@ impl OpenAiResponsesConfig {
             stream: true,
             store_responses: None,
             reasoning_effort: None,
+            service_tier: ServiceTier::Default,
+            cache_retention: CacheRetention::Default,
             retry_policy: RetryPolicy::default(),
+        }
+    }
+
+    /// Override the remote compaction endpoint URL (`/v1/responses/compact`).
+    pub fn with_compact_endpoint_url(mut self, endpoint_url: impl Into<String>) -> Self {
+        self.compact_endpoint_url = Some(endpoint_url.into());
+        self
+    }
+
+    /// Configure the default [`ServiceTier`] (`Fast` -> `"priority"`, `UltraFast` ->
+    /// `"ultrafast"`, `Slow` -> `"flex"`).
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.service_tier = service_tier;
+        self
+    }
+
+    /// Configure the default [`CacheRetention`] (`Ephemeral` -> `"in_memory"`, `Persistent` ->
+    /// `"24h"`).
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
+        self
+    }
+
+    /// Resolve the effective remote compaction endpoint URL (`/v1/responses/compact`).
+    pub fn effective_compact_endpoint(&self) -> String {
+        match self
+            .compact_endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => resolve_responses_compact_endpoint(&self.endpoint_url),
         }
     }
 
@@ -247,6 +374,15 @@ impl OpenAiResponsesConfig {
 
     /// Validate structural and security invariants of this configuration.
     pub fn validate(&self) -> Result<(), OpenAiError> {
+        if self
+            .endpoint_url
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == 0x7F)
+        {
+            return Err(OpenAiError::InvalidConfig(
+                "endpoint_url must not contain ASCII control characters".to_owned(),
+            ));
+        }
         let url = self.endpoint_url.trim();
         if url.is_empty() {
             return Err(OpenAiError::InvalidConfig(
@@ -258,6 +394,24 @@ impl OpenAiResponsesConfig {
             return Err(OpenAiError::InvalidConfig(
                 "endpoint_url must start with https:// or http://".to_owned(),
             ));
+        }
+        if let Some(compact_raw) = self.compact_endpoint_url.as_deref() {
+            if compact_raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+                return Err(OpenAiError::InvalidConfig(
+                    "compact_endpoint_url must not contain ASCII control characters".to_owned(),
+                ));
+            }
+            let compact_url = compact_raw.trim();
+            if compact_url.is_empty() {
+                return Err(OpenAiError::InvalidConfig(
+                    "compact_endpoint_url must not be empty".to_owned(),
+                ));
+            }
+            if !(compact_url.starts_with("https://") || compact_url.starts_with("http://")) {
+                return Err(OpenAiError::InvalidConfig(
+                    "compact_endpoint_url must start with https:// or http://".to_owned(),
+                ));
+            }
         }
         if self.model.trim().is_empty() {
             return Err(OpenAiError::InvalidConfig(

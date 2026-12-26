@@ -14,8 +14,8 @@ use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
     LogicalCallId, MessageRole, MountMode, PromptCacheRoutingKey, ProviderAccountAffinity,
     ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RunId,
-    SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome,
-    ToolOutput, ToolResultBlock, TurnId,
+    SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolCallSpec, ToolDescriptor,
+    ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, LogicalCallIdAllocator, MAX_SSE_BODY_BYTES,
@@ -1122,7 +1122,7 @@ async fn test_9_chat_completions_refusal_and_content_filter_suppress_tool_calls(
     drop(tx3);
     let ev3 = drain_events(rx3).await;
     assert_eq!(res3.finish_reason, ProviderFinishReason::Refusal);
-    assert_eq!(res3.tool_calls, [] as [oms_contracts::ToolCallSpec; 0]);
+    assert_eq!(res3.tool_calls, [] as [ToolCallSpec; 0]);
     assert_eq!(res3.assistant_content, [] as [ContentBlock; 0]);
     assert!(
         !ev3.iter()
@@ -1410,4 +1410,129 @@ fn test_12_chat_completions_reasoning_effort_and_opt_out() {
         opt_out_encoded.body.get("reasoning_effort").is_none(),
         "explicit with_supports_reasoning_effort(false) must suppress reasoning_effort"
     );
+}
+
+#[test]
+fn chat_completions_preserves_parallel_tool_result_order_across_steering_user_turn_local_split() {
+    let call_a = LogicalCallId::new(1);
+    let call_b = LogicalCallId::new(2);
+    let native_a = ProviderCallId::new("call_a").unwrap();
+    let native_b = ProviderCallId::new("call_b").unwrap();
+
+    let plan = mk_plan(
+        2,
+        "gpt-5.4",
+        vec![
+            mk_msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Run both tools".to_owned(),
+                }],
+            ),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                vec![
+                    ContentBlock::ToolCall(ToolCallSpec {
+                        logical_call_id: call_a,
+                        provider_call_id: Some(native_a.clone()),
+                        provider_item_id: None,
+                        execution_owner: ExecutionOwner::Host,
+                        tool_name: "read_file".to_owned(),
+                        arguments_json: json!({"path": "a.rs"}),
+                    }),
+                    ContentBlock::ToolCall(ToolCallSpec {
+                        logical_call_id: call_b,
+                        provider_call_id: Some(native_b.clone()),
+                        provider_item_id: None,
+                        execution_owner: ExecutionOwner::Host,
+                        tool_name: "list_dir".to_owned(),
+                        arguments_json: json!({"dir": "."}),
+                    }),
+                ],
+            ),
+            // Steering user message splits `earlier` ([1, 2]) from `current` ([3, 4, 5]).
+            mk_msg(
+                3,
+                Some(2),
+                2,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "steering instruction".to_owned(),
+                }],
+            ),
+            mk_msg(
+                4,
+                Some(3),
+                2,
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult(ToolResultBlock {
+                    logical_call_id: call_b,
+                    provider_call_id: Some(native_b),
+                    provider_item_id: None,
+                    tool_name: "list_dir".to_owned(),
+                    outcome: ToolOutcome::Completed {
+                        output: ToolOutput::text("b-result"),
+                    },
+                })],
+            ),
+            mk_msg(
+                5,
+                Some(4),
+                2,
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult(ToolResultBlock {
+                    logical_call_id: call_a,
+                    provider_call_id: Some(native_a),
+                    provider_item_id: None,
+                    tool_name: "read_file".to_owned(),
+                    outcome: ToolOutcome::Completed {
+                        output: ToolOutput::text("a-result"),
+                    },
+                })],
+            ),
+        ],
+        vec![sample_read_file_tool(), sample_list_dir_tool()],
+    );
+
+    let cfg = OpenAiChatCompletionsConfig::new(
+        "https://api.openai.com/v1/chat/completions",
+        "gpt-5.4",
+        ProviderAccountAffinity::new("acct-order").unwrap(),
+        SecretHandleId::new("key-order").unwrap(),
+    );
+    let encoded = encode_chat_completions_request(&cfg, &plan, 1_700_100_050_000).unwrap();
+    let tool_call_ids: Vec<&str> = encoded.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|msg| msg.get("tool_call_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(tool_call_ids, vec!["call_a", "call_b"]);
+}
+
+#[test]
+fn chat_completions_config_rejects_ascii_control_characters_in_endpoint_url() {
+    let affinity = ProviderAccountAffinity::new("acct-ctrl").unwrap();
+    let secret = SecretHandleId::new("key-ctrl").unwrap();
+
+    for bad_url in [
+        "https://api.openai.com/v1/\r\nchat/completions",
+        "https://api.openai.com/v1/chat/completions\nX-Injected: 1",
+        "https://api.openai.com/v1/chat\x00/completions",
+        "https://api.openai.com/v1/chat\x7f/completions",
+    ] {
+        let cfg =
+            OpenAiChatCompletionsConfig::new(bad_url, "gpt-5.4", affinity.clone(), secret.clone());
+        assert!(
+            matches!(cfg.validate(), Err(OpenAiError::InvalidConfig(_))),
+            "expected control characters in endpoint_url to fail closed: {bad_url:?}"
+        );
+    }
 }

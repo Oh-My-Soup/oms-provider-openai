@@ -19,29 +19,32 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, Continuation,
-    ExecutionOwner, LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId,
-    ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor, ToolOutcome, ToolOutput,
-    ToolResultBlock,
+    CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
+    LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan,
+    ReplayCompatibilityKey, ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
 pub use oms_provider_support::encode_tool_outcome;
 use oms_provider_support::{
-    EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadResolver, MissingNativeCallId,
-    extract_host_call_order, full_history_call_ids, has_native_call_ids, join_instructions,
-    native_call_ids, order_tool_results, resolve_and_encode_image_ref,
-    resolve_request_contributions, scrub_error_label, turn_local_position,
+    ImageDetail, ImagePayloadResolver, extract_host_call_order, full_history_call_ids,
+    has_native_call_ids, join_instructions, native_call_ids, resolve_request_contributions,
+    turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::input_items::{AssistantSegment, ImageSet, InputItems, serialize_body};
+pub(crate) use self::input_items::resolve_image_block;
+use self::input_items::{
+    AssistantSegment, ImageSet, InputItems, emit_ordered_tool_results, encode_image_part,
+    serialize_body,
+};
 use crate::{
     config::{
         OpenAiResponsesConfig, PROVIDER_MODULE_ID, map_openai_cache_retention,
-        map_openai_service_tier,
+        map_openai_service_tier, normalize_openai_prompt_cache_key,
+        resolve_effective_cache_retention, resolve_effective_service_tier,
     },
-    error::{MalformedCorrelationKind, OpenAiError},
-    replay::{ReplayPayloadStore, load_reasoning_items},
+    error::OpenAiError,
+    replay::{ReplayPayloadStore, load_native_compaction_prefix, load_reasoning_items},
 };
 
 pub(crate) mod input_items;
@@ -51,6 +54,7 @@ const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 
 /// Options controlling request encoding (time, connection epoch fencing, contribution lookup,
 /// multimodal image resolution, additive model request options, and replay of encrypted reasoning).
+#[derive(Clone, Copy)]
 pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
@@ -61,9 +65,12 @@ pub struct EncodeOptions<'a> {
     pub image_detail: Option<ImageDetail>,
     /// Optional additive request options (`ServiceTier`, `CacheRetention`, `SamplingParams`).
     pub request_options: Option<&'a ModelRequestOptions>,
-    /// Store with the encrypted reasoning items. Without it, the request neither asks for them nor
-    /// has any.
+    /// Store with replay payloads (encrypted reasoning and native compaction attachments).
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    /// Omit `include: ["reasoning.encrypted_content"]` and replayed encrypted reasoning items
+    /// while preserving [`oms_contracts::ReplayMode::NativeCompaction`] replay from
+    /// `replay_store`.
+    pub omit_encrypted_reasoning: bool,
     /// Send the full history even when the continuation is valid, because the server lost the
     /// response.
     pub force_full_history_fallback: bool,
@@ -79,6 +86,7 @@ impl<'a> EncodeOptions<'a> {
             image_detail: None,
             request_options: None,
             replay_store: None,
+            omit_encrypted_reasoning: false,
             force_full_history_fallback: false,
         }
     }
@@ -116,57 +124,15 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
+    pub const fn with_omit_encrypted_reasoning(mut self, omit: bool) -> Self {
+        self.omit_encrypted_reasoning = omit;
+        self
+    }
+
     pub const fn with_force_full_history_fallback(mut self, force: bool) -> Self {
         self.force_full_history_fallback = force;
         self
     }
-}
-
-/// Resolve and encode a canonical [`ContentBlock::ImageRef`].
-///
-/// Returns `Ok(None)` when no [`ImagePayloadResolver`] is configured or when the image cannot be
-/// sent (`MissingPayload`, `UnsupportedMediaType`, `EmptyPayload`, `PayloadTooLarge`, or
-/// `NotContentAddressed`), allowing callers to preserve an explicit text placeholder instead of
-/// wedging a session on historical or imported images. Content-addressed SHA-256 digest
-/// mismatches (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
-pub(crate) fn resolve_image_block(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    options: &EncodeOptions<'_>,
-) -> Result<Option<EncodedImageBlock>, OpenAiError> {
-    let Some(resolver) = options.image_resolver else {
-        return Ok(None);
-    };
-    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, options.image_detail) {
-        Ok(encoded) => Ok(Some(encoded)),
-        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(OpenAiError::ImageEncode(
-            ImageEncodeError::DigestMismatch(mismatch),
-        )),
-        Err(
-            ImageEncodeError::MissingPayload { .. }
-            | ImageEncodeError::EmptyPayload { .. }
-            | ImageEncodeError::PayloadTooLarge { .. }
-            | ImageEncodeError::UnsupportedMediaType { .. }
-            | ImageEncodeError::NotContentAddressed { .. },
-        ) => Ok(None),
-    }
-}
-
-/// Encode an image as data and note it in `native_images`, or else as placeholder text.
-fn encode_image_part(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    options: &EncodeOptions<'_>,
-    native_images: &mut ImageSet,
-) -> Result<Value, OpenAiError> {
-    let Some(encoded_img) = resolve_image_block(blob_ref, media_type, options)? else {
-        return Ok(json!({
-            "type": "input_text",
-            "text": format!("[image_ref: {media_type} {blob_ref}]"),
-        }));
-    };
-    native_images.insert((blob_ref.clone(), media_type.to_owned()));
-    Ok(encoded_img.to_openai_responses_input_image_block())
 }
 
 /// Selected replay strategy for an encoded `OpenAI` Responses request.
@@ -201,8 +167,11 @@ pub enum FallbackReason {
 pub struct EncodedResponsesRequest {
     /// Serialized `OpenAI` Responses JSON request body.
     pub body: Value,
-    /// Exact JSON text of the encrypted reasoning items in `body["input"]`, by index.
+    /// Exact JSON text of verbatim items (encrypted reasoning or native compaction) in
+    /// `body["input"]`, by index.
     pub verbatim_input: BTreeMap<usize, String>,
+    /// Whether `body["input"]` contains at least one replayed encrypted reasoning item.
+    pub(crate) has_encrypted_reasoning_input: bool,
     /// Whether incremental continuation or full canonical fallback was selected.
     pub strategy: RequestReplayStrategy,
     /// Projection digest covering ALL messages currently in `plan.messages`, used
@@ -224,9 +193,9 @@ impl EncodedResponsesRequest {
             .map_err(|error| OpenAiError::Json(error.to_string()))
     }
 
-    /// Whether the request asks for encrypted reasoning or contains some.
+    /// Whether the request asks for encrypted reasoning or contains replayed encrypted reasoning.
     pub(crate) fn uses_encrypted_reasoning(&self) -> bool {
-        self.body.get("include").is_some() || !self.verbatim_input.is_empty()
+        self.body.get("include").is_some() || self.has_encrypted_reasoning_input
     }
 }
 
@@ -397,7 +366,10 @@ pub fn encode_responses_request_with_options(
 
     // The server has the reasoning of the turns before a continuation.
     let reasoning_items = match options.replay_store {
-        Some(store) if strategy != RequestReplayStrategy::Continuation => {
+        Some(store)
+            if strategy != RequestReplayStrategy::Continuation
+                && !options.omit_encrypted_reasoning =>
+        {
             load_reasoning_items(plan, &compat_key, store)
         }
         _ => HashMap::new(),
@@ -414,18 +386,33 @@ pub fn encode_responses_request_with_options(
         input.push_user_text(text);
     }
 
-    // Only the delta in Continuation Mode, and the full history in Fallback Mode.
+    // In Full-History Mode, replace any compatible NativeCompaction prefix verbatim before
+    // encoding the remaining uncompacted suffix. In Continuation Mode, send only the delta slice.
+    let effective_delta_start = if strategy == RequestReplayStrategy::Continuation {
+        delta_start
+    } else if let Some((consumed_prefix, compaction)) = options
+        .replay_store
+        .and_then(|store| load_native_compaction_prefix(plan, &compat_key, store))
+    {
+        input
+            .push_compaction_history(&compaction.replacement_history, &compaction.verbatim_items)?;
+        consumed_prefix
+    } else {
+        0usize
+    };
+
     let (known, new) = plan
         .messages
-        .split_at_checked(delta_start)
+        .split_at_checked(effective_delta_start)
         .unwrap_or((&[], &plan.messages));
     let (earlier, current) = new
         .split_at_checked(turn_local_position(new))
         .unwrap_or((new, &[]));
+    let mut expected_call_order = last_call_order(known);
     encode_message_slice(
         earlier,
         &call_id_by_logical,
-        last_call_order(known),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -436,7 +423,7 @@ pub fn encode_responses_request_with_options(
     encode_message_slice(
         current,
         &call_id_by_logical,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &reasoning_items,
         options,
         &mut input,
@@ -475,26 +462,39 @@ pub fn encode_responses_request_with_options(
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
     }
-    if let Some(request_opts) = options.request_options {
-        if let Some(service_tier) = map_openai_service_tier(request_opts.service_tier) {
-            body.insert(
-                "service_tier".to_owned(),
-                Value::String(service_tier.to_owned()),
-            );
+    let effective_service_tier = resolve_effective_service_tier(
+        config.service_tier,
+        options
+            .request_options
+            .map(|request_opts| request_opts.service_tier),
+    );
+    if let Some(service_tier) = map_openai_service_tier(effective_service_tier) {
+        body.insert(
+            "service_tier".to_owned(),
+            Value::String(service_tier.to_owned()),
+        );
+    }
+    let effective_cache_retention = resolve_effective_cache_retention(
+        config.cache_retention,
+        options
+            .request_options
+            .map(|request_opts| request_opts.cache_retention),
+    );
+    if let Some(cache_retention) = map_openai_cache_retention(effective_cache_retention) {
+        body.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String(cache_retention.to_owned()),
+        );
+    }
+    if let Some(sampling) = options
+        .request_options
+        .and_then(|request_opts| request_opts.sampling.as_ref())
+    {
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
         }
-        if let Some(cache_retention) = map_openai_cache_retention(request_opts.cache_retention) {
-            body.insert(
-                "prompt_cache_retention".to_owned(),
-                Value::String(cache_retention.to_owned()),
-            );
-        }
-        if let Some(sampling) = &request_opts.sampling {
-            if let Some(temperature) = sampling.temperature() {
-                body.insert("temperature".to_owned(), json!(temperature));
-            }
-            if let Some(top_p) = sampling.top_p() {
-                body.insert("top_p".to_owned(), json!(top_p));
-            }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
         }
     }
     if let Some(effort) = config
@@ -504,14 +504,18 @@ pub fn encode_responses_request_with_options(
     {
         body.insert("reasoning".to_owned(), json!({ "effort": effort }));
         // Models without reasoning reject this field.
-        if options.replay_store.is_some() {
+        if options.replay_store.is_some() && !options.omit_encrypted_reasoning {
             body.insert("include".to_owned(), json!([INCLUDE_ENCRYPTED_REASONING]));
         }
     }
-    if let Some(ref routing_key) = plan.cache_routing_key {
+    if let Some(prompt_cache_key) = plan
+        .cache_routing_key
+        .as_ref()
+        .and_then(|routing_key| normalize_openai_prompt_cache_key(routing_key.as_str()))
+    {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(routing_key.as_str().to_owned()),
+            Value::String(prompt_cache_key),
         );
     }
     if !plan.tools.is_empty() {
@@ -522,12 +526,97 @@ pub fn encode_responses_request_with_options(
     Ok(EncodedResponsesRequest {
         body: Value::Object(body),
         verbatim_input: input.verbatim,
+        has_encrypted_reasoning_input: input.has_encrypted_reasoning,
         strategy,
         next_projection_digest,
         covered_entries,
         compatibility_key: compat_key,
         delivered_injection_ids: contributions.delivered_injection_ids,
     })
+}
+
+/// Shared full-history input and instructions builder used by `/v1/responses/compact` so remote
+/// compaction preserves prefix alignment, encrypted reasoning items, and prior native compaction
+/// checkpoints identically to full-history Responses turns.
+pub(crate) fn build_responses_compaction_input_and_instructions(
+    config: &OpenAiResponsesConfig,
+    plan: &ProviderRequestPlan,
+    compat_key: &ReplayCompatibilityKey,
+    options: &EncodeOptions<'_>,
+) -> Result<(Option<String>, InputItems), OpenAiError> {
+    let call_id_by_logical = full_history_call_ids(&plan.messages)?;
+
+    let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
+    for msg in &plan.messages {
+        for receipt in &msg.injection_receipts {
+            embedded_injection_ids.insert(receipt.injection_id.as_str());
+        }
+    }
+
+    let contributions = resolve_request_contributions(
+        plan,
+        &embedded_injection_ids,
+        options.contribution_resolver,
+        None,
+    )?;
+
+    let instructions = join_instructions(
+        config.instructions_override.as_deref(),
+        &contributions.system,
+    );
+
+    let reasoning_items = match options.replay_store {
+        Some(store) if !options.omit_encrypted_reasoning => {
+            load_reasoning_items(plan, compat_key, store)
+        }
+        _ => HashMap::new(),
+    };
+
+    let mut input = InputItems::default();
+    for text in &contributions.prefix {
+        input.push_user_text(text);
+    }
+
+    let consumed_prefix = if let Some((consumed, compaction)) = options
+        .replay_store
+        .and_then(|store| load_native_compaction_prefix(plan, compat_key, store))
+    {
+        input
+            .push_compaction_history(&compaction.replacement_history, &compaction.verbatim_items)?;
+        consumed
+    } else {
+        0usize
+    };
+
+    let (known, new) = plan
+        .messages
+        .split_at_checked(consumed_prefix)
+        .unwrap_or((&[], &plan.messages));
+    let (earlier, current) = new
+        .split_at_checked(turn_local_position(new))
+        .unwrap_or((new, &[]));
+    let mut expected_call_order = last_call_order(known);
+    encode_message_slice(
+        earlier,
+        &call_id_by_logical,
+        &mut expected_call_order,
+        &reasoning_items,
+        options,
+        &mut input,
+    )?;
+    for text in &contributions.turn_local {
+        input.push_user_text(text);
+    }
+    encode_message_slice(
+        current,
+        &call_id_by_logical,
+        &mut expected_call_order,
+        &reasoning_items,
+        options,
+        &mut input,
+    )?;
+
+    Ok((instructions, input))
 }
 
 /// A valid continuation: what the server has, and where the new messages start.
@@ -732,7 +821,7 @@ pub(crate) fn last_call_order(
 pub(crate) fn encode_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     reasoning_items: &HashMap<String, String>,
     options: &EncodeOptions<'_>,
     input: &mut InputItems,
@@ -808,7 +897,7 @@ pub(crate) fn encode_message_slice(
                     emit_ordered_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         options,
                         input,
                     )?;
@@ -817,7 +906,7 @@ pub(crate) fn encode_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut segment = AssistantSegment::default();
 
                 for block in &msg.content {
@@ -881,7 +970,7 @@ pub(crate) fn encode_message_slice(
                 emit_ordered_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     options,
                     input,
                 )?;
@@ -891,97 +980,4 @@ pub(crate) fn encode_message_slice(
     }
 
     Ok(())
-}
-
-fn emit_ordered_tool_results(
-    results: &[&ToolResultBlock],
-    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
-    options: &EncodeOptions<'_>,
-    input: &mut InputItems,
-) -> Result<(), OpenAiError> {
-    let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
-        |MissingNativeCallId { result }| OpenAiError::MalformedNativeCorrelation {
-            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
-            logical_call_ids: vec![result.logical_call_id],
-            native_call_id: None,
-            detail: format!(
-                "cannot encode function_call_output for `{}` ({}) without native ProviderCallId",
-                scrub_error_label(&result.tool_name),
-                result.logical_call_id
-            ),
-        },
-    )?;
-
-    for (native_id, result) in ordered {
-        let output_value =
-            encode_responses_tool_outcome(&result.outcome, options, &mut input.native_images)?;
-        input.items.push(json!({
-            "type": "function_call_output",
-            "call_id": native_id,
-            "output": output_value,
-        }));
-    }
-
-    Ok(())
-}
-
-fn encode_responses_tool_outcome(
-    outcome: &ToolOutcome,
-    options: &EncodeOptions<'_>,
-    native_images: &mut ImageSet,
-) -> Result<Value, OpenAiError> {
-    if let ToolOutcome::Completed { output } = outcome {
-        if tool_output_has_images(output) && options.image_resolver.is_some() {
-            let mut parts: Vec<Value> = Vec::with_capacity(output.content_blocks.len());
-            let mut resolved_any_image = false;
-            for block in &output.content_blocks {
-                match block {
-                    ContentBlock::Text { text } => {
-                        parts.push(json!({ "type": "input_text", "text": text }));
-                    }
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        let part = encode_image_part(blob_ref, media_type, options, native_images)?;
-                        resolved_any_image |=
-                            part.get("type").and_then(Value::as_str) == Some("input_image");
-                        parts.push(part);
-                    }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                        parts.push(json!({
-                            "type": "input_text",
-                            "text": format!("[artifact: {display} ({media_type})]"),
-                        }));
-                    }
-                    ContentBlock::Redacted { reason, .. } => {
-                        parts.push(json!({
-                            "type": "input_text",
-                            "text": format!("[redacted: {reason}]"),
-                        }));
-                    }
-                    ContentBlock::Reasoning { .. }
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ToolResult(_) => {}
-                }
-            }
-            if resolved_any_image {
-                return Ok(Value::Array(parts));
-            }
-        }
-    }
-    Ok(Value::String(encode_tool_outcome(outcome)))
-}
-
-fn tool_output_has_images(output: &ToolOutput) -> bool {
-    output
-        .content_blocks
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ImageRef { .. }))
 }

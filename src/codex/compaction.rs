@@ -20,12 +20,12 @@ use super::{
     },
 };
 use crate::{
-    config::PROVIDER_MODULE_ID,
+    config::{PROVIDER_MODULE_ID, normalize_openai_prompt_cache_key},
     encode::{EncodeOptions, input_items::serialize_body},
     endpoint::resolve_codex_compact_endpoint,
     error::OpenAiError,
-    parse::parse_token_usage,
-    replay::ReplayPayloadStore,
+    parse::{ERROR_FORMAT, parse_token_usage},
+    replay::{ReplayPayloadStore, response_output_items},
 };
 
 /// Options controlling a Codex remote compaction (`/responses/compact`) request.
@@ -110,6 +110,16 @@ pub enum CodexCompactionItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// Forward-compatible opaque compaction item (`type: "compaction_*"` with opaque payload).
+    Opaque {
+        /// Wire item `type` string returned by the server.
+        item_type: String,
+        /// Optional server item ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Exact raw `JSON` representation preserved for verbatim replay.
+        raw_json: String,
+    },
 }
 
 /// Durable payload persisted in [`ReplayPayloadStore`] for a [`ReplayMode::NativeCompaction`]
@@ -123,15 +133,23 @@ pub struct CodexCompactionReplayPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     pub replacement_history: Vec<Value>,
+    /// Exact raw `JSON` text of kept items by index in `replacement_history`, preserving
+    /// encrypted/opaque compaction items byte-for-byte on subsequent replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verbatim_items: BTreeMap<usize, String>,
     pub compaction_item: CodexCompactionItem,
 }
 
 /// Parsed result of a Codex remote compaction (`/responses/compact`) call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodexCompactionResult {
-    /// Filtered replacement history items returned by `/responses/compact`.
+    /// Filtered replacement history items (`compaction`, `compaction_summary`, opaque compaction
+    /// items, and kept `user`/`assistant` messages).
     pub replacement_history: Vec<Value>,
-    /// Extracted authoritative compaction item (`compaction` or `compaction_summary`).
+    /// Exact raw `JSON` text of kept items by index in `replacement_history`.
+    pub verbatim_items: BTreeMap<usize, String>,
+    /// Extracted authoritative compaction item (`compaction`, `compaction_summary`, or opaque
+    /// `compaction_*`).
     pub compaction_item: CodexCompactionItem,
     /// Optional token usage reported by `/responses/compact`.
     pub usage: Option<TokenUsage>,
@@ -193,10 +211,14 @@ pub fn encode_codex_compaction_request(
 
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(model.clone()));
-    if let Some(ref routing_key) = plan.cache_routing_key {
+    if let Some(prompt_cache_key) = plan
+        .cache_routing_key
+        .as_ref()
+        .and_then(|routing_key| normalize_openai_prompt_cache_key(routing_key.as_str()))
+    {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(routing_key.as_str().to_owned()),
+            Value::String(prompt_cache_key),
         );
     }
 
@@ -205,10 +227,13 @@ pub fn encode_codex_compaction_request(
         body.insert(
             "include".to_owned(),
             Value::Array(
-                collect_codex_include(&config.extra_include, true)
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
+                collect_codex_include(
+                    &config.extra_include,
+                    !encode_options.omit_encrypted_reasoning,
+                )
+                .into_iter()
+                .map(Value::String)
+                .collect(),
             ),
         );
         apply_codex_responses_lite_shape(&mut body, &mut input, instructions.as_deref());
@@ -253,6 +278,12 @@ pub fn parse_codex_compaction_response(
             "expected top-level JSON object for Codex compaction response".to_owned(),
         ));
     }
+    if payload.get("error").is_some_and(|value| !value.is_null()) && payload.get("output").is_none()
+    {
+        let (code, message) =
+            ERROR_FORMAT.read_error(payload.get("error"), "Codex compaction error");
+        return Err(OpenAiError::ProviderResponseFailed { code, message });
+    }
 
     let raw_output = payload
         .get("output")
@@ -263,22 +294,37 @@ pub fn parse_codex_compaction_response(
             )
         })?;
 
-    let replacement_history: Vec<Value> = raw_output
-        .iter()
-        .filter(|item| item.is_object())
-        .cloned()
-        .collect();
+    let raw_item_texts = std::str::from_utf8(json_bytes).map_or_default(response_output_items);
 
-    let compaction_item = replacement_history
-        .iter()
-        .rev()
-        .find_map(extract_compaction_item)
-        .ok_or_else(|| {
-            OpenAiError::MalformedResponse(
-                "Codex compaction response missing `compaction` or `compaction_summary` item"
-                    .to_owned(),
-            )
-        })?;
+    let mut replacement_history: Vec<Value> = Vec::new();
+    let mut verbatim_items: BTreeMap<usize, String> = BTreeMap::new();
+    let mut latest_compaction: Option<CodexCompactionItem> = None;
+
+    for (raw_idx, item) in raw_output.iter().enumerate() {
+        if !item.is_object() || !should_keep_compact_output_item(item) {
+            continue;
+        }
+        let raw_text = raw_item_texts.get(raw_idx).copied();
+        let kept_idx = replacement_history.len();
+        if let Some(compaction_item) = extract_compaction_item(item, raw_text) {
+            latest_compaction = Some(compaction_item);
+            if let Some(exact_json) = raw_text {
+                verbatim_items.insert(kept_idx, exact_json.to_owned());
+            }
+        } else if is_compaction_type(item) {
+            // Malformed compaction item (for example `type: "compaction"` with empty
+            // `encrypted_content`) must never be silently forwarded into replacement history.
+            continue;
+        }
+        replacement_history.push(item.clone());
+    }
+
+    let compaction_item = latest_compaction.ok_or_else(|| {
+        OpenAiError::MalformedResponse(
+            "Codex compaction response missing valid `compaction` or `compaction_summary` item"
+                .to_owned(),
+        )
+    })?;
 
     let usage = payload.get("usage").and_then(parse_token_usage);
 
@@ -292,6 +338,7 @@ pub fn parse_codex_compaction_response(
             model: encoded.effective_model.clone(),
             operation_id: encoded.operation_id.clone(),
             replacement_history: replacement_history.clone(),
+            verbatim_items: verbatim_items.clone(),
             compaction_item: compaction_item.clone(),
         };
         let bytes = serde_json::to_vec(&replay_payload)
@@ -313,13 +360,40 @@ pub fn parse_codex_compaction_response(
 
     Ok(CodexCompactionResult {
         replacement_history,
+        verbatim_items,
         compaction_item,
         usage,
         replay_attachment,
     })
 }
 
-fn extract_compaction_item(item: &Value) -> Option<CodexCompactionItem> {
+fn is_compaction_type(item: &Value) -> bool {
+    item.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|item_type| {
+            item_type == "compaction"
+                || item_type == "compaction_summary"
+                || item_type.starts_with("compaction_")
+        })
+}
+
+fn should_keep_compact_output_item(item: &Value) -> bool {
+    let Some(item_type) = item.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if is_compaction_type(item) {
+        return true;
+    }
+    if item_type == "message" {
+        return matches!(
+            item.get("role").and_then(Value::as_str),
+            Some("user" | "assistant")
+        );
+    }
+    false
+}
+
+fn extract_compaction_item(item: &Value, raw_json: Option<&str>) -> Option<CodexCompactionItem> {
     let item_type = item.get("type").and_then(Value::as_str)?;
     let id = item
         .get("id")
@@ -332,7 +406,7 @@ fn extract_compaction_item(item: &Value) -> Option<CodexCompactionItem> {
             let encrypted_content = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())?
+                .filter(|value| !value.trim().is_empty())?
                 .to_owned();
             Some(CodexCompactionItem::EncryptedCompaction {
                 id,
@@ -342,10 +416,44 @@ fn extract_compaction_item(item: &Value) -> Option<CodexCompactionItem> {
         "compaction_summary" => {
             let summary = item
                 .get("summary")
-                .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                })
                 .map(ToOwned::to_owned);
+            let has_encrypted_content = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty());
+            if summary.is_none() && !has_encrypted_content {
+                return None;
+            }
             Some(CodexCompactionItem::CompactionSummary { id, summary })
+        }
+        other if other.starts_with("compaction_") => {
+            let has_opaque_payload = ["encrypted_content", "opaque_payload", "data"]
+                .into_iter()
+                .any(|field| {
+                    item.get(field).is_some_and(|val| match val {
+                        Value::String(text) => !text.trim().is_empty(),
+                        Value::Object(map) => !map.is_empty(),
+                        _ => false,
+                    })
+                });
+            if !has_opaque_payload {
+                return None;
+            }
+            let exact_json = raw_json
+                .map(ToOwned::to_owned)
+                .or_else(|| serde_json::to_string(item).ok())?;
+            Some(CodexCompactionItem::Opaque {
+                item_type: other.to_owned(),
+                id,
+                raw_json: exact_json,
+            })
         }
         _ => None,
     }

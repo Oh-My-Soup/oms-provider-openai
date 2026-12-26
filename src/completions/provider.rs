@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -16,7 +16,8 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    ThinkingCallback, estimate_plan_tokens, retry::PreDeltaAttemptOutcome,
+    StreamHealConfig, ThinkingCallback, ThinkingLoopConfig, estimate_plan_tokens,
+    retry::PreDeltaAttemptOutcome,
 };
 use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -34,12 +35,14 @@ use crate::{
     encode::EncodeOptions,
     error::OpenAiError,
     parse::ParseContext,
+    quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, TurnAckTracker,
         classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
         run_pre_delta_turn,
     },
+    stream_guard::StreamGuardConfig,
 };
 
 /// `OpenAI` Chat Completions (`/v1/chat/completions`, `api: openai-completions`) provider
@@ -59,6 +62,8 @@ pub struct OpenAiChatCompletionsProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     image_detail: Option<ImageDetail>,
     replay_store: Arc<dyn ReplayPayloadStore>,
+    stream_guard: StreamGuardConfig,
+    last_quota: Mutex<Option<ProviderQuotaSnapshot>>,
     thinking_callback: Option<ThinkingCallback>,
     cancel_signal: CancelSignal,
     retry_sleeper: Arc<dyn RetrySleeper>,
@@ -83,6 +88,8 @@ impl OpenAiChatCompletionsProvider {
             image_resolver: None,
             image_detail: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
+            stream_guard: StreamGuardConfig::default(),
+            last_quota: Mutex::new(None),
             thinking_callback: None,
             cancel_signal: CancelSignal::never(),
             retry_sleeper: Arc::new(TokioRetrySleeper),
@@ -144,6 +151,46 @@ impl OpenAiChatCompletionsProvider {
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
         self
+    }
+
+    /// Configure the streaming markup healer and thinking-loop detector guard.
+    pub const fn with_stream_guard(mut self, guard: StreamGuardConfig) -> Self {
+        self.stream_guard = guard;
+        self
+    }
+
+    /// Override [`StreamHealConfig`] on the active stream guard (`None` disables markup healing).
+    pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
+        self.stream_guard.stream_heal = config;
+        self
+    }
+
+    /// Override [`ThinkingLoopConfig`] on the active stream guard (`None` disables loop detection).
+    pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
+        self.stream_guard.thinking_loop = config;
+        self
+    }
+
+    /// Return the latest [`ProviderQuotaSnapshot`] captured from HTTP `x-ratelimit-*` response
+    /// headers, if any.
+    pub fn last_quota_snapshot(&self) -> Option<ProviderQuotaSnapshot> {
+        self.last_quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_response_quota_headers(&self, headers: &BTreeMap<String, String>, status: u16) {
+        if let Some(snapshot) = OpenAiQuotaFetcher::parse_rate_limit_headers(
+            headers,
+            self.clock.now_unix_ms(),
+            Some(status),
+        ) {
+            *self
+                .last_quota
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+        }
     }
 
     /// Attach an optional live [`ThinkingCallback`] invoked on every extracted thinking delta
@@ -340,6 +387,7 @@ impl OpenAiChatCompletionsProvider {
         };
 
         let status = stream_resp.status;
+        self.record_response_quota_headers(&stream_resp.headers, status);
         if !(200..300).contains(&status) {
             let headers = stream_resp.headers.clone();
             let body = ResponseBody::new(stream_resp);
@@ -375,6 +423,7 @@ impl OpenAiChatCompletionsProvider {
             &mut gate,
             self.thinking_callback.as_ref(),
             self.replay_store.as_ref(),
+            self.stream_guard,
         )
         .await
         {

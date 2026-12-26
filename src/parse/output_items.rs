@@ -8,14 +8,17 @@ use oms_provider_support::scrub_error_label;
 use serde_json::Value;
 
 use super::{
-    ERROR_FORMAT, ParseContext, index_after,
-    stream::{ensure_acknowledged, send_event},
+    ERROR_FORMAT, ParseContext,
+    finish::aborted_responses_finish_reason,
+    index_after,
+    stream::{ensure_acknowledged, flush_active_text, send_event},
 };
 use crate::{
     config::LogicalCallIdAllocator,
     error::{MalformedCorrelationKind, OpenAiError},
     replay::{encrypted_content, response_output_items},
     retry::EventGate,
+    stream_guard::{StreamGuard, StreamGuardConfig},
 };
 
 #[derive(Debug, Clone)]
@@ -110,12 +113,30 @@ pub(super) struct StreamAccumulator {
     pub(super) lacks_final_response: bool,
     /// The server did not store the response, so no request can continue it.
     pub(super) is_unstored: bool,
+    /// Streaming markup healer and thinking-loop detector guard.
+    pub(super) stream_guard: StreamGuard,
+    /// Active text output item currently owning the streaming healer holdback buffer.
+    pub(super) active_text_index: Option<usize>,
+    /// Output item indices whose text has already been processed through [`StreamGuard`].
+    pub(super) streamed_text_indices: HashSet<usize>,
+    /// Output item indices whose reasoning has already been checked by [`ThinkingLoopDetector`].
+    pub(super) streamed_reasoning_indices: HashSet<usize>,
+    /// Reasoning text healed out of leaked markup inside visible text deltas.
+    pub(super) healed_reasoning_buf: String,
 }
 
 impl StreamAccumulator {
-    pub(super) fn for_response_body() -> Self {
+    pub(super) fn with_guard(guard_config: StreamGuardConfig) -> Self {
+        Self {
+            stream_guard: StreamGuard::new(guard_config),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn for_response_body(guard_config: StreamGuardConfig) -> Self {
         Self {
             seen_any_event: true,
+            stream_guard: StreamGuard::new(guard_config),
             ..Self::default()
         }
     }
@@ -124,7 +145,7 @@ impl StreamAccumulator {
         index_after(&self.items)
     }
 
-    fn record_item_id(&mut self, item_id: Option<&str>, index: usize) {
+    pub(super) fn record_item_id(&mut self, item_id: Option<&str>, index: usize) {
         if let Some(id) = normalize_item_id(item_id) {
             self.item_id_to_index.insert(id.to_owned(), index);
             self.identified_indices.insert(index);
@@ -198,33 +219,6 @@ impl StreamAccumulator {
         self.next_free_index()
     }
 
-    /// Text of the message that a text event with `piece` names. A new message starts empty.
-    ///
-    /// `None` when the event has no text and names no message, so that it starts none.
-    pub(super) fn message_text(
-        &mut self,
-        output_index: Option<usize>,
-        item_id: Option<&str>,
-        piece: &str,
-    ) -> Result<Option<&mut String>, OpenAiError> {
-        if piece.is_empty() && output_index.is_none() && normalize_item_id(item_id).is_none() {
-            return Ok(None);
-        }
-
-        let index = self.resolve_stream_index(output_index, item_id, "message")?;
-        self.record_item_id(item_id, index);
-        let item = self
-            .items
-            .entry(index)
-            .or_insert_with(|| OutputItemState::Text {
-                text: String::new(),
-            });
-        Ok(match item {
-            OutputItemState::Text { text } => Some(text),
-            _ => None,
-        })
-    }
-
     /// Text of the reasoning item that a reasoning event names. A new item starts empty.
     pub(super) fn reasoning_text(
         &mut self,
@@ -233,6 +227,7 @@ impl StreamAccumulator {
     ) -> Result<Option<&mut String>, OpenAiError> {
         let index = self.resolve_stream_index(output_index, item_id, "reasoning")?;
         self.record_item_id(item_id, index);
+        self.streamed_reasoning_indices.insert(index);
         let item = self
             .items
             .entry(index)
@@ -342,6 +337,72 @@ impl StreamAccumulator {
             }
         }
     }
+
+    pub(super) fn is_content_filter(&self) -> bool {
+        self.incomplete_reason.as_deref() == Some("content_filter")
+            || self.status.as_deref() == Some("content_filter")
+    }
+
+    pub(super) fn is_isolated_or_aborted(&self) -> bool {
+        self.is_content_filter()
+            || self.had_refusal
+            || aborted_responses_finish_reason(
+                self.status.as_deref(),
+                self.incomplete_reason.as_deref(),
+            )
+            .is_some()
+    }
+}
+
+/// Mode controlling how [`ingest_response_object`] applies terminal event status and emits
+/// unstreamed text deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResponseIngestMode {
+    /// Non-streaming JSON response body (emit `TextDelta` for finalized unstreamed message items).
+    Body,
+    /// `response.completed` SSE frame.
+    StreamCompleted,
+    /// `response.incomplete` SSE frame (defaults blank/missing status to `"incomplete"`).
+    StreamIncomplete,
+    /// `response.cancelled` SSE frame (forces status to `"cancelled"` unless response failed).
+    StreamCancelled,
+}
+
+/// Record any `refusal` parts inside a `message` item and emit a single `RefusalDiagnostic`.
+pub(super) async fn ingest_message_refusals(
+    acc: &mut StreamAccumulator,
+    item: &Value,
+    event_gate: &mut EventGate<'_>,
+) -> Result<(), OpenAiError> {
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return Ok(());
+    }
+    let Some(content_arr) = item.get("content").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for part in content_arr {
+        if part.get("type").and_then(Value::as_str) == Some("refusal") {
+            let refusal_msg = part
+                .get("refusal")
+                .or_else(|| part.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("model refused request")
+                .to_owned();
+            acc.had_refusal = true;
+            if !acc.refusal_emitted {
+                acc.refusal_emitted = true;
+                send_event(
+                    event_gate,
+                    ProviderEvent::RefusalDiagnostic {
+                        message: refusal_msg,
+                        provider_code: None,
+                    },
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The item itself when it is a reasoning item.
@@ -357,8 +418,9 @@ pub(super) async fn ingest_response_object(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_gate: &mut EventGate<'_>,
-    emit_text_deltas: bool,
+    mode: ResponseIngestMode,
 ) -> Result<(), OpenAiError> {
+    let emit_text_deltas = mode == ResponseIngestMode::Body;
     if let Some(id) = response
         .get("id")
         .and_then(Value::as_str)
@@ -381,6 +443,15 @@ pub(super) async fn ingest_response_object(
             return Err(OpenAiError::ProviderResponseFailed { code, message });
         }
     }
+    match mode {
+        ResponseIngestMode::StreamIncomplete => {
+            acc.status.get_or_insert_with(|| "incomplete".to_owned());
+        }
+        ResponseIngestMode::StreamCancelled => {
+            acc.status = Some("cancelled".to_owned());
+        }
+        ResponseIngestMode::Body | ResponseIngestMode::StreamCompleted => {}
+    }
 
     if let Some(reason) = response
         .pointer("/incomplete_details/reason")
@@ -399,6 +470,18 @@ pub(super) async fn ingest_response_object(
     }
 
     if let Some(output_arr) = response.get("output").and_then(Value::as_array) {
+        // Pre-scan all output items for refusal parts before flushing held-back markup or
+        // healing/emitting any text or reasoning deltas.
+        for item in output_arr {
+            ingest_message_refusals(acc, item, event_gate).await?;
+        }
+
+        // Refused, content-filtered, and aborted/cancelled responses must never flush held-back
+        // StreamMarkupHealer bytes, run one-shot healing / loop checks, or emit deltas.
+        if acc.is_isolated_or_aborted() {
+            return Ok(());
+        }
+
         let item_texts = if output_arr.iter().any(|item| reasoning_item(item).is_some()) {
             response_output_items(json)
         } else {
@@ -421,35 +504,6 @@ pub(super) async fn ingest_response_object(
         let mut claimed_indices: HashSet<usize> = HashSet::new();
 
         for (idx, item) in output_arr.iter().enumerate() {
-            // Check refusal items inside message content so they emit RefusalDiagnostic
-            // and never enter ordinary assistant text.
-            if item.get("type").and_then(Value::as_str) == Some("message") {
-                if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
-                    for part in content_arr {
-                        if part.get("type").and_then(Value::as_str) == Some("refusal") {
-                            let refusal_msg = part
-                                .get("refusal")
-                                .or_else(|| part.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("model refused request")
-                                .to_owned();
-                            acc.had_refusal = true;
-                            if !acc.refusal_emitted {
-                                acc.refusal_emitted = true;
-                                send_event(
-                                    event_gate,
-                                    ProviderEvent::RefusalDiagnostic {
-                                        message: refusal_msg,
-                                        provider_code: None,
-                                    },
-                                )
-                                .await?;
-                            }
-                        }
-                    }
-                }
-            }
-
             let item_id_opt = item
                 .get("id")
                 .and_then(Value::as_str)
@@ -487,7 +541,11 @@ pub(super) async fn ingest_response_object(
             };
 
             let existed_before = acc.items.contains_key(&target_idx);
-            let Some(stored_idx) = ingest_output_item(acc, target_idx, item, id_alloc, true)?
+            if item_type == "message" && acc.active_text_index == Some(target_idx) {
+                flush_active_text(acc, event_gate).await?;
+            }
+            let Some(stored_idx) =
+                ingest_output_item(acc, target_idx, item, id_alloc, true, event_gate).await?
             else {
                 continue;
             };
@@ -527,12 +585,13 @@ async fn send_message_text(
     .await
 }
 
-pub(super) fn ingest_output_item(
+pub(super) async fn ingest_output_item(
     acc: &mut StreamAccumulator,
     output_index: usize,
     item: &Value,
     id_alloc: &LogicalCallIdAllocator,
     is_final: bool,
+    event_gate: &mut EventGate<'_>,
 ) -> Result<Option<usize>, OpenAiError> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     if !is_supported_output_item_type(item_type) {
@@ -654,18 +713,41 @@ pub(super) fn ingest_output_item(
                     }
                 }
             }
-            match acc.items.entry(target_index) {
-                std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    if let OutputItemState::Text { text } = occ.get_mut() {
-                        if text.is_empty() && !extracted_text.is_empty() {
-                            *text = extracted_text;
+            if acc.streamed_text_indices.contains(&target_index) {
+                acc.items
+                    .entry(target_index)
+                    .or_insert_with(|| OutputItemState::Text {
+                        text: String::new(),
+                    });
+            } else {
+                let healed_text = if extracted_text.is_empty() {
+                    String::new()
+                } else {
+                    acc.streamed_text_indices.insert(target_index);
+                    let healed = acc.stream_guard.heal_one_shot_text(&extracted_text)?;
+                    if !healed.thinking_delta.is_empty() {
+                        acc.healed_reasoning_buf.push_str(&healed.thinking_delta);
+                        send_event(
+                            event_gate,
+                            ProviderEvent::ReasoningDelta {
+                                delta: healed.thinking_delta,
+                            },
+                        )
+                        .await?;
+                    }
+                    healed.text_delta
+                };
+                match acc.items.entry(target_index) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        if let OutputItemState::Text { text } = occ.get_mut() {
+                            if text.is_empty() && !healed_text.is_empty() {
+                                *text = healed_text;
+                            }
                         }
                     }
-                }
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    vac.insert(OutputItemState::Text {
-                        text: extracted_text,
-                    });
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(OutputItemState::Text { text: healed_text });
+                    }
                 }
             }
         }
@@ -681,6 +763,11 @@ pub(super) fn ingest_output_item(
                         reasoning_text.push_str(text);
                     }
                 }
+            }
+            if !reasoning_text.is_empty() && !acc.streamed_reasoning_indices.contains(&target_index)
+            {
+                acc.stream_guard.push_reasoning(&reasoning_text)?;
+                acc.streamed_reasoning_indices.insert(target_index);
             }
             let signature = item
                 .get("encrypted_content")
