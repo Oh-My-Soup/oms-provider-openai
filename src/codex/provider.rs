@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -17,24 +17,23 @@ use oms_contracts::{
     ProviderRequestPlan, ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
-    ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
+    ImageDetail, ImagePayloadResolver, ProjectionOutline, RetryPolicy, StreamHealConfig,
+    ThinkingLoopConfig, estimate_plan_tokens,
     retry::{PreDeltaAttemptOutcome, PreDeltaRetryError, execute_pre_delta_with_retry},
 };
 use oms_sdk::{CancelSignal, ContributionResolver, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::{
-    CodexAttestationProvider, codex_headers,
+    CodexAttestationProvider, CodexAttestationValue, codex_headers,
     compaction::{
         CodexCompactionOptions, CodexCompactionResult, EncodedCodexCompactionRequest,
         encode_codex_compaction_request, parse_codex_compaction_response,
     },
-    config::{CodexResponsesConfig, validate_codex_routing_hint, validate_header_token},
+    config::{CodexModel, CodexResponsesConfig, validate_codex_routing_hint},
     transform::{
         EncodedCodexRequest, effective_codex_model, encode_codex_responses_request_internal,
     },
-    validate_attestation_value,
 };
 use crate::{
     config::{
@@ -43,13 +42,12 @@ use crate::{
     },
     encode::EncodeOptions,
     error::OpenAiError,
-    parse::{ERROR_FORMAT, ParseContext, parse_response},
+    parse::{ContinuationPolicy, ERROR_FORMAT, ParseContext, parse_response},
     quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, Turn, TurnAckTracker,
-        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
-        map_retry_error, run_pre_delta_turn,
+        classify_turn_completion, map_retry_error, run_pre_delta_turn, send_and_classify_http,
     },
     stream_guard::StreamGuardConfig,
 };
@@ -76,7 +74,6 @@ pub struct CodexResponsesProvider {
     attestation_provider: Option<Arc<dyn CodexAttestationProvider>>,
     cancel_signal: CancelSignal,
     retry_sleeper: Arc<dyn RetrySleeper>,
-    connection_epoch: AtomicU64,
     no_encrypted_reasoning: AtomicBool,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -103,10 +100,20 @@ impl CodexResponsesProvider {
             attestation_provider: None,
             cancel_signal: CancelSignal::never(),
             retry_sleeper: Arc::new(TokioRetrySleeper),
-            connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             no_encrypted_reasoning: AtomicBool::new(false),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
+    }
+
+    /// Start internal [`LogicalCallId`] allocation from a specific checked ID.
+    pub fn with_initial_logical_call_id(mut self, first_id: LogicalCallId) -> Self {
+        self.logical_call_ids = LogicalCallIdAllocator::new(first_id);
+        self
+    }
+
+    /// Return the validated immutable Codex provider configuration.
+    pub const fn config(&self) -> &CodexResponsesConfig {
+        &self.config
     }
 
     /// Supply a live runtime [`EpochProvider`] stamped on every [`HttpBrokerRequest`].
@@ -226,52 +233,18 @@ impl CodexResponsesProvider {
         self
     }
 
-    /// Override the initial [`ConnectionEpoch`].
-    pub fn with_connection_epoch(self, epoch: ConnectionEpoch) -> Self {
-        self.connection_epoch
-            .store(epoch.as_u64(), Ordering::Release);
-        self
-    }
-
-    /// Start internal [`LogicalCallId`] allocation from a specific checked ID.
-    pub fn with_initial_logical_call_id(mut self, first_id: LogicalCallId) -> Self {
-        self.logical_call_ids = LogicalCallIdAllocator::new(first_id);
-        self
-    }
-
-    /// Borrow the provider's immutable configuration.
-    pub const fn config(&self) -> &CodexResponsesConfig {
-        &self.config
-    }
-
-    /// Return the provider's active [`ConnectionEpoch`].
-    pub fn connection_epoch(&self) -> ConnectionEpoch {
-        ConnectionEpoch::new(self.connection_epoch.load(Ordering::Acquire))
-    }
-
     /// Resolve an optional just-in-time `x-oai-attestation` header value.
     ///
     /// Only invokes the configured [`CodexAttestationProvider`] when `chatgpt_account_id` is set,
-    /// and validates the returned value fail-closed against control characters and byte limits.
-    async fn resolve_attestation(&self) -> Result<Option<String>, OpenAiError> {
+    /// and receives an already validated, bounded value.
+    async fn resolve_attestation(&self) -> Result<Option<CodexAttestationValue>, OpenAiError> {
         let (Some(account_id), Some(provider)) = (
             self.config.chatgpt_account_id.as_ref(),
             self.attestation_provider.as_ref(),
         ) else {
             return Ok(None);
         };
-        let Some(raw_value) = provider.attestation_header(account_id).await? else {
-            return Ok(None);
-        };
-        if raw_value.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
-            return Err(OpenAiError::InvalidConfig(
-                "x-oai-attestation value must not contain ASCII control characters".to_owned(),
-            ));
-        }
-        if raw_value.trim().is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(validate_attestation_value(&raw_value)?))
+        provider.attestation_header(account_id).await
     }
 
     /// Build the brokered [`HttpBrokerRequest`] for an encoded Codex Responses turn.
@@ -282,7 +255,7 @@ impl CodexResponsesProvider {
         &self,
         encoded: &EncodedCodexRequest,
         plan: &ProviderRequestPlan,
-        attestation: Option<&str>,
+        attestation: Option<&CodexAttestationValue>,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
         self.build_http_request_with_epochs(
             encoded,
@@ -296,7 +269,7 @@ impl CodexResponsesProvider {
         &self,
         encoded: &EncodedCodexRequest,
         plan: &ProviderRequestPlan,
-        attestation: Option<&str>,
+        attestation: Option<&CodexAttestationValue>,
         epochs: EpochSnapshot,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
         let body_bytes = encoded.body_bytes()?;
@@ -330,7 +303,7 @@ impl CodexResponsesProvider {
         &self,
         encoded: &EncodedCodexCompactionRequest,
         plan: &ProviderRequestPlan,
-        attestation: Option<&str>,
+        attestation: Option<&CodexAttestationValue>,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
         self.build_compaction_http_request_with_epochs(
             encoded,
@@ -344,18 +317,17 @@ impl CodexResponsesProvider {
         &self,
         encoded: &EncodedCodexCompactionRequest,
         plan: &ProviderRequestPlan,
-        attestation: Option<&str>,
+        attestation: Option<&CodexAttestationValue>,
         epochs: EpochSnapshot,
     ) -> Result<HttpBrokerRequest, OpenAiError> {
         self.config.validate()?;
         let body_bytes = encoded.body_bytes()?;
         let mut headers =
             self.build_common_codex_headers(&encoded.effective_model, None, plan, attestation)?;
-        if let Some(ref operation_id) = encoded.operation_id {
-            validate_header_token("operation_id", operation_id)?;
+        if let Some(operation_id) = &encoded.operation_id {
             headers.insert(
                 codex_headers::CLIENT_REQUEST_ID.to_owned(),
-                operation_id.trim().to_owned(),
+                operation_id.as_str().to_owned(),
             );
         }
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -372,23 +344,23 @@ impl CodexResponsesProvider {
 
     fn build_common_codex_headers(
         &self,
-        model: &str,
+        model: &CodexModel,
         service_tier: Option<&str>,
         plan: &ProviderRequestPlan,
-        attestation: Option<&str>,
+        attestation: Option<&CodexAttestationValue>,
     ) -> Result<BTreeMap<String, String>, OpenAiError> {
         let mut headers = BTreeMap::new();
         headers.insert(
             codex_headers::ORIGINATOR.to_owned(),
-            self.config.originator.trim().to_owned(),
+            self.config.originator.as_str().to_owned(),
         );
         headers.insert(
             codex_headers::VERSION.to_owned(),
-            self.config.client_version.trim().to_owned(),
+            self.config.client_version.as_str().to_owned(),
         );
         headers.insert(
             codex_headers::ROUTING_HINT.to_owned(),
-            validate_codex_routing_hint(model, service_tier)?,
+            validate_codex_routing_hint(model.as_str(), service_tier)?,
         );
         if let Some(ref account_id) = self.config.chatgpt_account_id {
             headers.insert(
@@ -399,19 +371,11 @@ impl CodexResponsesProvider {
         if let Some(residency) = self.config.effective_residency() {
             headers.insert(codex_headers::RESIDENCY.to_owned(), residency.to_owned());
         }
-        if let Some(raw_attestation) = attestation {
-            if raw_attestation
-                .bytes()
-                .any(|byte| byte < 0x20 || byte == 0x7F)
-            {
-                return Err(OpenAiError::InvalidConfig(
-                    "x-oai-attestation value must not contain ASCII control characters".to_owned(),
-                ));
-            }
-            if !raw_attestation.trim().is_empty() {
-                let validated = validate_attestation_value(raw_attestation)?;
-                headers.insert(codex_headers::ATTESTATION.to_owned(), validated);
-            }
+        if let Some(attestation) = attestation {
+            headers.insert(
+                codex_headers::ATTESTATION.to_owned(),
+                attestation.as_str().to_owned(),
+            );
         }
         if self.config.responses_lite {
             headers.insert(codex_headers::RESPONSES_LITE.to_owned(), "true".to_owned());
@@ -492,7 +456,7 @@ impl CodexResponsesProvider {
     }
 
     /// Execute a streaming Codex Responses turn with additive [`ModelRequestOptions`] (honoring
-    /// `ServiceTier` and `CacheRetention`; stripping unsupported sampling parameters), with
+    /// `ServiceTier` and `CacheRetention` and rejecting unsupported sampling parameters), with
     /// bounded pre-delta retry via [`oms_provider_support::retry::execute_pre_delta_with_retry`].
     ///
     /// When the server refuses encrypted reasoning, the request is sent once more without it. All
@@ -507,7 +471,7 @@ impl CodexResponsesProvider {
         let turn = Turn {
             plan: &plan,
             request_options: &request_options,
-            connection_epoch: self.connection_epoch(),
+            connection_epoch: ConnectionEpoch::initial(),
             epochs: self.epoch_provider.current_epochs(),
             event_tx: &event_tx,
         };
@@ -569,36 +533,31 @@ impl CodexResponsesProvider {
         plan: &ProviderRequestPlan,
         compaction_options: &CodexCompactionOptions,
     ) -> Result<CodexCompactionResult, OpenAiError> {
-        let connection_epoch = self.connection_epoch();
         // A retry with newer epochs would authorize a request that was encoded under the old ones.
         let epochs = self.epoch_provider.current_epochs();
-        let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
-            .with_connection_epoch(connection_epoch)
-            .with_replay_store(self.replay_store.as_ref())
-            .with_omit_encrypted_reasoning(self.no_encrypted_reasoning.load(Ordering::Relaxed));
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
-        }
-        if let Some(ref resolver) = self.image_resolver {
-            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
-        }
-        if let Some(detail) = self.image_detail {
-            encode_opts = encode_opts.with_image_detail(detail);
-        }
-
-        let encoded =
-            encode_codex_compaction_request(&self.config, plan, &encode_opts, compaction_options)?;
+        let omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
+        let request = AsyncMutex::new(CompactionRequest {
+            encoded: self.encode_compaction(plan, compaction_options, omit_reasoning)?,
+            omit_reasoning,
+            include_was_rejected: false,
+        });
         let policy = self.config.retry_policy;
 
-        execute_pre_delta_with_retry(
+        let result = execute_pre_delta_with_retry(
             &policy,
             &self.cancel_signal,
             self.clock.as_ref(),
             |delay| self.retry_sleeper.sleep(delay),
-            |_attempt_num| self.send_compaction_attempt(&encoded, plan, epochs),
+            |_attempt_num| {
+                self.send_compaction_fallback_attempt(&request, plan, compaction_options, epochs)
+            },
         )
         .await
-        .map_err(map_retry_error)
+        .map_err(map_retry_error)?;
+        if request.into_inner().include_was_rejected {
+            self.no_encrypted_reasoning.store(true, Ordering::Relaxed);
+        }
+        Ok(result)
     }
 
     /// Run one attempt of the retry policy.
@@ -668,34 +627,24 @@ impl CodexResponsesProvider {
         let http_req = match self.build_http_request_with_epochs(
             encoded,
             turn.plan,
-            attestation.as_deref(),
+            attestation.as_ref(),
             turn.epochs,
         ) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
-        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
-            Ok(resp) => resp,
-            Err(sdk_err) => return classify_pre_response_error(sdk_err),
+        let body = match send_and_classify_http(
+            self.http_broker.as_ref(),
+            http_req,
+            &ERROR_FORMAT,
+            self.clock.now_unix_ms(),
+            |headers, status| self.record_response_quota_headers(headers, status),
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(outcome) => return outcome,
         };
-
-        let status = stream_resp.status;
-        self.record_response_quota_headers(&stream_resp.headers, status);
-        if !(200..300).contains(&status) {
-            let headers = stream_resp.headers.clone();
-            let body = ResponseBody::new(stream_resp);
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                provider_code,
-                body_excerpt,
-                self.clock.now_unix_ms(),
-            );
-        }
-
-        let body = ResponseBody::new(stream_resp);
         let parse_ctx = ParseContext {
             connection_epoch: turn.connection_epoch,
             turn_id: turn.plan.turn_id,
@@ -704,17 +653,12 @@ impl CodexResponsesProvider {
             compatibility_key: encoded.compatibility_key.clone(),
             delivered_injection_ids: encoded.delivered_injection_ids.clone(),
             now_unix_ms: self.clock.now_unix_ms(),
-            // Codex runs stateless (`store: false`), so continuations are never minted.
-            continuation_ttl_ms: None,
+            continuation_policy: ContinuationPolicy::Disabled,
         };
         let mut gate = EventGate::pre_delta_with_ack(turn.event_tx, ack_tracker);
-        // Codex Responses is always stateless (`store: false`), so `allow_continuation` is `false`
-        // to ensure neither `ContinuationUpdated` nor `Completed` ever emits a continuation even
-        // when a server or proxy omits `"store": false` in the echoed response object.
         let parsed = parse_response(
             body,
             &parse_ctx,
-            false,
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
@@ -731,6 +675,64 @@ impl CodexResponsesProvider {
         }
     }
 
+    fn encode_compaction(
+        &self,
+        plan: &ProviderRequestPlan,
+        compaction_options: &CodexCompactionOptions,
+        omit_reasoning: bool,
+    ) -> Result<EncodedCodexCompactionRequest, OpenAiError> {
+        let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(omit_reasoning);
+        if let Some(resolver) = &self.contribution_resolver {
+            options = options.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(resolver) = &self.image_resolver {
+            options = options.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            options = options.with_image_detail(detail);
+        }
+        encode_codex_compaction_request(&self.config, plan, &options, compaction_options)
+    }
+
+    async fn send_compaction_fallback_attempt(
+        &self,
+        request: &AsyncMutex<CompactionRequest>,
+        plan: &ProviderRequestPlan,
+        compaction_options: &CodexCompactionOptions,
+        epochs: EpochSnapshot,
+    ) -> PreDeltaAttemptOutcome<CodexCompactionResult, OpenAiError> {
+        let mut request = request.lock().await;
+        loop {
+            let outcome = self
+                .send_compaction_attempt(&request.encoded, plan, epochs)
+                .await;
+            let (PreDeltaAttemptOutcome::FatalError(error)
+            | PreDeltaAttemptOutcome::RetryableError { error, .. }) = &outcome
+            else {
+                return outcome;
+            };
+            if request.omit_reasoning
+                || !request.encoded.uses_encrypted_reasoning()
+                || !error.is_rejected_reasoning()
+            {
+                return outcome;
+            }
+            if self.cancel_signal.is_cancelled() {
+                return PreDeltaAttemptOutcome::FatalError(map_retry_error(
+                    PreDeltaRetryError::Cancelled,
+                ));
+            }
+            request.include_was_rejected = request.encoded.requests_encrypted_reasoning();
+            request.omit_reasoning = true;
+            request.encoded = match self.encode_compaction(plan, compaction_options, true) {
+                Ok(encoded) => encoded,
+                Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+            };
+        }
+    }
+
     async fn send_compaction_attempt(
         &self,
         encoded: &EncodedCodexCompactionRequest,
@@ -744,34 +746,24 @@ impl CodexResponsesProvider {
         let http_req = match self.build_compaction_http_request_with_epochs(
             encoded,
             plan,
-            attestation.as_deref(),
+            attestation.as_ref(),
             epochs,
         ) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
-        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
-            Ok(resp) => resp,
-            Err(sdk_err) => return classify_pre_response_error(sdk_err),
+        let body = match send_and_classify_http(
+            self.http_broker.as_ref(),
+            http_req,
+            &ERROR_FORMAT,
+            self.clock.now_unix_ms(),
+            |headers, status| self.record_response_quota_headers(headers, status),
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(outcome) => return outcome,
         };
-
-        let status = stream_resp.status;
-        self.record_response_quota_headers(&stream_resp.headers, status);
-        if !(200..300).contains(&status) {
-            let headers = stream_resp.headers.clone();
-            let body = ResponseBody::new(stream_resp);
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                provider_code,
-                body_excerpt,
-                self.clock.now_unix_ms(),
-            );
-        }
-
-        let body = ResponseBody::new(stream_resp);
         let bytes = match body.read_to_end().await {
             Ok(bytes) => bytes,
             // HTTP 200 has already been received; do not re-send a compaction request.
@@ -796,6 +788,13 @@ struct TurnRequest {
     encoded: EncodedCodexRequest,
     omit_reasoning: bool,
     /// The server refused to return encrypted reasoning, not only a stored item.
+    include_was_rejected: bool,
+}
+
+struct CompactionRequest {
+    encoded: EncodedCodexCompactionRequest,
+    omit_reasoning: bool,
+    /// The server refused the request to return encrypted reasoning, not only an input item.
     include_was_rejected: bool,
 }
 

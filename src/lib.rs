@@ -41,15 +41,16 @@ pub mod stream_guard;
 pub use any_provider::AnyOpenAiProvider;
 pub use codex::{
     CODEX_CLIENT_VERSION, CODEX_ORIGINATOR, ChatGptAccountId, CodexAttestationProvider,
-    CodexCompactionItem, CodexCompactionOptions, CodexCompactionReplayPayload,
-    CodexCompactionResult, CodexReasoningSummary, CodexResponsesConfig, CodexResponsesProvider,
-    CodexTextVerbosity, DEFAULT_CODEX_COMPAT_CLASS, DEFAULT_CODEX_ENCODING_REV,
-    EncodedCodexCompactionRequest, EncodedCodexRequest, MAX_ATTESTATION_HEADER_BYTES,
-    MAX_CODEX_HEADER_BYTES, MAX_EXTRA_INCLUDE_ITEMS, OPENAI_CODEX_RESPONSES_API_FAMILY,
-    StaticCodexAttestationProvider, codex_headers, codex_routing_hint,
-    compute_codex_projection_digest, effective_codex_model, encode_codex_compaction_request,
-    encode_codex_responses_request, encode_codex_responses_request_with_options,
-    normalize_codex_reasoning_effort, parse_codex_compaction_response, sanitize_codex_call_id,
+    CodexAttestationValue, CodexCompactionItem, CodexCompactionOptions,
+    CodexCompactionReplayPayload, CodexCompactionResult, CodexHeaderValue, CodexModel,
+    CodexReasoningSummary, CodexResponsesConfig, CodexResponsesProvider, CodexTextVerbosity,
+    DEFAULT_CODEX_COMPAT_CLASS, DEFAULT_CODEX_ENCODING_REV, EncodedCodexCompactionRequest,
+    EncodedCodexRequest, MAX_ATTESTATION_HEADER_BYTES, MAX_CODEX_HEADER_BYTES,
+    MAX_EXTRA_INCLUDE_ITEMS, OPENAI_CODEX_RESPONSES_API_FAMILY, StaticCodexAttestationProvider,
+    codex_headers, codex_routing_hint, compute_codex_projection_digest, effective_codex_model,
+    encode_codex_compaction_request, encode_codex_responses_request,
+    encode_codex_responses_request_with_options, normalize_codex_reasoning_effort,
+    parse_codex_compaction_response, sanitize_codex_call_id,
 };
 pub use compaction::{
     EncodedResponsesCompactionRequest, ResponsesCompactionItem, ResponsesCompactionOptions,
@@ -74,8 +75,9 @@ pub use config::{
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     MAX_OPENAI_PROMPT_CACHE_KEY_LEN, OPENAI_RESPONSES_API_FAMILY, OpenAiResponsesConfig,
     PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock,
-    map_openai_cache_retention, map_openai_service_tier, model_family,
-    normalize_openai_prompt_cache_key, parse_openai_cache_retention, parse_openai_service_tier,
+    map_openai_cache_retention, map_openai_cache_retention_for_model, map_openai_service_tier,
+    model_family, normalize_openai_prompt_cache_key, parse_openai_cache_retention,
+    parse_openai_service_tier,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedResponsesRequest, FallbackReason,
@@ -103,9 +105,10 @@ pub use oms_provider_support::{
 };
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation, OpenAiReplayPayload,
-    ParseContext, build_replay_attachments, is_sse_response, parse_responses_body,
-    parse_responses_body_with_guard, parse_responses_stream, parse_responses_stream_with_guard,
+    ContinuationPolicy, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, OpenAiCallCorrelation,
+    OpenAiReplayPayload, ParseContext, build_replay_attachments, is_sse_response,
+    parse_responses_body, parse_responses_body_with_guard, parse_responses_stream,
+    parse_responses_stream_with_guard,
 };
 pub use provider::OpenAiResponsesProvider;
 pub use quota::{

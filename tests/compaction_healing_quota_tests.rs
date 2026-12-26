@@ -26,7 +26,7 @@ use oms_contracts::{
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatGptAccountId, CodexResponsesConfig, CodexResponsesProvider,
-    DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT,
+    ContinuationPolicy, DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_RESPONSES_COMPACT_ENDPOINT,
     DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, FixedClock, HarmonySurface,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_OPENAI_PROMPT_CACHE_KEY_LEN,
     MAX_QUOTA_RESPONSE_BYTES, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
@@ -512,7 +512,9 @@ fn sample_parse_ctx(config: &OpenAiResponsesConfig) -> ParseContext {
         compatibility_key: config.compatibility_key(),
         delivered_injection_ids: std::collections::BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: Some(60_000),
+        continuation_policy: ContinuationPolicy::Enabled {
+            ttl_ms: Some(60_000),
+        },
     }
 }
 

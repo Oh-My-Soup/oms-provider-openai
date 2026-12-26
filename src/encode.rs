@@ -19,9 +19,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
-    CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ExecutionOwner,
-    LogicalCallId, MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan,
-    ReplayCompatibilityKey, ToolDescriptor, ToolOutcome, ToolResultBlock,
+    CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, LogicalCallId,
+    MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
 pub use oms_provider_support::encode_tool_outcome;
 use oms_provider_support::{
@@ -32,16 +32,14 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-pub(crate) use self::input_items::resolve_image_block;
-use self::input_items::{
-    AssistantSegment, ImageSet, InputItems, emit_ordered_tool_results, encode_image_part,
-    serialize_body,
-};
+use self::input_items::{ImageSet, InputItems, serialize_body};
+pub(crate) use self::input_items::{encode_message_slice, resolve_image_block};
 use crate::{
     config::{
-        OpenAiResponsesConfig, PROVIDER_MODULE_ID, map_openai_cache_retention,
-        map_openai_service_tier, normalize_openai_prompt_cache_key,
-        resolve_effective_cache_retention, resolve_effective_service_tier,
+        OpenAiResponsesConfig, PROVIDER_MODULE_ID, is_official_openai_endpoint,
+        map_openai_cache_retention_for_model, map_openai_service_tier,
+        normalize_openai_prompt_cache_key, resolve_effective_cache_retention,
+        resolve_effective_service_tier,
     },
     error::OpenAiError,
     replay::{ReplayPayloadStore, load_native_compaction_prefix, load_reasoning_items},
@@ -213,6 +211,26 @@ pub fn normalize_responses_reasoning_effort(effort: &str) -> Option<&'static str
     }
 }
 
+fn validate_responses_sampling_options(options: &EncodeOptions<'_>) -> Result<(), OpenAiError> {
+    let Some(sampling) = options
+        .request_options
+        .and_then(|request_options| request_options.sampling.as_ref())
+    else {
+        return Ok(());
+    };
+    if sampling.top_k().is_some() {
+        return Err(OpenAiError::InvalidConfig(
+            "Responses API does not support sampling parameter `top_k`".to_owned(),
+        ));
+    }
+    if !sampling.stop_sequences().is_empty() {
+        return Err(OpenAiError::InvalidConfig(
+            "Responses API does not support sampling parameter `stop_sequences`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the effective model name for a request plan (`plan.model` falls back to `config.model`).
 pub fn effective_model<'a>(
     config: &'a OpenAiResponsesConfig,
@@ -300,6 +318,7 @@ pub fn encode_responses_request_with_options(
         request_options.validate()?;
     }
 
+    validate_responses_sampling_options(options)?;
     let compat_key = config.compatibility_key_for(effective_model(config, plan));
     let covered_entries: Vec<u64> = plan
         .messages
@@ -462,29 +481,34 @@ pub fn encode_responses_request_with_options(
     if let Some(store) = config.store_responses {
         body.insert("store".to_owned(), Value::Bool(store));
     }
-    let effective_service_tier = resolve_effective_service_tier(
-        config.service_tier,
-        options
-            .request_options
-            .map(|request_opts| request_opts.service_tier),
-    );
-    if let Some(service_tier) = map_openai_service_tier(effective_service_tier) {
-        body.insert(
-            "service_tier".to_owned(),
-            Value::String(service_tier.to_owned()),
+    if is_official_openai_endpoint(&config.endpoint_url) {
+        let effective_service_tier = resolve_effective_service_tier(
+            config.service_tier,
+            options
+                .request_options
+                .map(|request_opts| request_opts.service_tier),
         );
-    }
-    let effective_cache_retention = resolve_effective_cache_retention(
-        config.cache_retention,
-        options
-            .request_options
-            .map(|request_opts| request_opts.cache_retention),
-    );
-    if let Some(cache_retention) = map_openai_cache_retention(effective_cache_retention) {
-        body.insert(
-            "prompt_cache_retention".to_owned(),
-            Value::String(cache_retention.to_owned()),
+        if let Some(service_tier) = map_openai_service_tier(effective_service_tier) {
+            body.insert(
+                "service_tier".to_owned(),
+                Value::String(service_tier.to_owned()),
+            );
+        }
+        let effective_cache_retention = resolve_effective_cache_retention(
+            config.cache_retention,
+            options
+                .request_options
+                .map(|request_opts| request_opts.cache_retention),
         );
+        if let Some(cache_retention) = map_openai_cache_retention_for_model(
+            effective_cache_retention,
+            effective_model(config, plan),
+        ) {
+            body.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(cache_retention.to_owned()),
+            );
+        }
     }
     if let Some(sampling) = options
         .request_options
@@ -577,7 +601,9 @@ pub(crate) fn build_responses_compaction_input_and_instructions(
         input.push_user_text(text);
     }
 
-    let consumed_prefix = if let Some((consumed, compaction)) = options
+    let consumed_prefix = if options.omit_encrypted_reasoning {
+        0usize
+    } else if let Some((consumed, compaction)) = options
         .replay_store
         .and_then(|store| load_native_compaction_prefix(plan, compat_key, store))
     {
@@ -816,168 +842,4 @@ pub(crate) fn last_call_order(
         .iter()
         .rfind(|message| message.role == MessageRole::Assistant)
         .map_or_default(extract_host_call_order)
-}
-
-pub(crate) fn encode_message_slice(
-    messages: &[CanonicalMessage],
-    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
-    reasoning_items: &HashMap<String, String>,
-    options: &EncodeOptions<'_>,
-    input: &mut InputItems,
-) -> Result<(), OpenAiError> {
-    let mut idx = 0;
-    while let Some(msg) = messages.get(idx) {
-        match msg.role {
-            MessageRole::System | MessageRole::Developer | MessageRole::User => {
-                #[expect(
-                    clippy::unreachable,
-                    reason = "the enclosing arm matches only System, Developer and User"
-                )]
-                let role_str = match msg.role {
-                    MessageRole::System => "system",
-                    MessageRole::Developer => "developer",
-                    MessageRole::User => "user",
-                    _ => unreachable!(),
-                };
-                let mut content_parts: Vec<Value> = Vec::new();
-                let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
-
-                for block in &msg.content {
-                    match block {
-                        ContentBlock::Text { text } => {
-                            content_parts.push(json!({ "type": "input_text", "text": text }));
-                        }
-                        ContentBlock::Reasoning { .. } | ContentBlock::ToolCall(_) => {
-                            // Never downgrade reasoning or encrypted/signed payloads to plain text.
-                            // Non-assistant messages do not emit function_call items.
-                        }
-                        ContentBlock::ImageRef {
-                            blob_ref,
-                            media_type,
-                        } => {
-                            content_parts.push(encode_image_part(
-                                blob_ref,
-                                media_type,
-                                options,
-                                &mut input.native_images,
-                            )?);
-                        }
-                        ContentBlock::ArtifactRef {
-                            blob_ref,
-                            media_type,
-                            label,
-                        } => {
-                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            content_parts.push(json!({
-                                "type": "input_text",
-                                "text": format!("[artifact: {display_label} ({media_type})]"),
-                            }));
-                        }
-                        ContentBlock::Redacted { reason, .. } => {
-                            content_parts.push(json!({
-                                "type": "input_text",
-                                "text": format!("[redacted: {reason}]"),
-                            }));
-                        }
-                        ContentBlock::ToolResult(result) => {
-                            inline_tool_results.push(result);
-                        }
-                    }
-                }
-
-                if !content_parts.is_empty() {
-                    input.items.push(json!({
-                        "type": "message",
-                        "role": role_str,
-                        "content": content_parts,
-                    }));
-                }
-                if !inline_tool_results.is_empty() {
-                    emit_ordered_tool_results(
-                        &inline_tool_results,
-                        call_id_by_logical,
-                        expected_call_order,
-                        options,
-                        input,
-                    )?;
-                }
-                idx += 1;
-            }
-
-            MessageRole::Assistant => {
-                *expected_call_order = extract_host_call_order(msg);
-                let mut segment = AssistantSegment::default();
-
-                for block in &msg.content {
-                    match block {
-                        ContentBlock::Text { text } if !text.is_empty() => segment.push_text(text),
-                        ContentBlock::Reasoning { signature, .. } => {
-                            // RFC-0001 §4.4 Slot 1 & Scenario 12:
-                            // Never serialize encrypted/signed reasoning payloads as plain text!
-                            // Only the stored item with this signature is sent.
-                            if let Some(item_json) = signature
-                                .as_ref()
-                                .and_then(|signature| reasoning_items.get(signature))
-                            {
-                                segment.push_reasoning(item_json, input)?;
-                            }
-                        }
-                        ContentBlock::ToolCall(spec) => {
-                            if spec.execution_owner == ExecutionOwner::Host {
-                                segment.push_function_call(spec, call_id_by_logical)?;
-                            } else {
-                                segment.skip_output();
-                            }
-                        }
-                        ContentBlock::Redacted { reason, .. } => {
-                            segment.push_text(&format!("[redacted: {reason}]"));
-                        }
-                        ContentBlock::ArtifactRef {
-                            blob_ref,
-                            media_type,
-                            label,
-                        } => {
-                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            segment
-                                .push_text(&format!("[artifact: {display_label} ({media_type})]"));
-                        }
-                        ContentBlock::Text { .. }
-                        | ContentBlock::ImageRef { .. }
-                        | ContentBlock::ToolResult(_) => {}
-                    }
-                }
-                segment.write_to(input)?;
-
-                idx += 1;
-            }
-
-            MessageRole::Tool => {
-                // Group contiguous Tool messages so results arriving out-of-order across parallel
-                // executions are emitted strictly in canonical call order matched by ProviderCallId.
-                let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while let Some(tool_message) = messages
-                    .get(idx)
-                    .filter(|next| next.role == MessageRole::Tool)
-                {
-                    for block in &tool_message.content {
-                        if let ContentBlock::ToolResult(result) = block {
-                            grouped_results.push(result);
-                        }
-                    }
-                    idx += 1;
-                }
-                emit_ordered_tool_results(
-                    &grouped_results,
-                    call_id_by_logical,
-                    expected_call_order,
-                    options,
-                    input,
-                )?;
-                expected_call_order.clear();
-            }
-        }
-    }
-
-    Ok(())
 }

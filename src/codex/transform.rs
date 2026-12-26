@@ -14,11 +14,12 @@ use oms_provider_support::{
 };
 use serde_json::{Map, Value, json};
 
-use super::config::{CodexResponsesConfig, validate_codex_model, validate_codex_routing_hint};
+use super::config::{CodexModel, CodexResponsesConfig, validate_codex_routing_hint};
 use crate::{
     config::{
-        map_openai_cache_retention, map_openai_service_tier, normalize_openai_prompt_cache_key,
-        resolve_effective_cache_retention, resolve_effective_service_tier,
+        map_openai_cache_retention_for_model, map_openai_service_tier,
+        normalize_openai_prompt_cache_key, resolve_effective_cache_retention,
+        resolve_effective_service_tier,
     },
     encode::{
         EncodeOptions, encode_message_slice, encode_tool_descriptor,
@@ -46,8 +47,8 @@ pub struct EncodedCodexRequest {
     pub verbatim_input: BTreeMap<usize, String>,
     /// Whether `body["input"]` contains at least one replayed encrypted reasoning item.
     pub(crate) has_encrypted_reasoning_input: bool,
-    /// Effective model identifier requested on the wire.
-    pub effective_model: String,
+    /// Effective validated model identifier requested on the wire.
+    pub effective_model: CodexModel,
     /// Effective `service_tier` wire value (e.g. `"priority"`, `"ultrafast"`, `"flex"`), if set.
     pub service_tier: Option<&'static str>,
     /// Projection digest covering all canonical messages in `plan.messages`.
@@ -96,6 +97,34 @@ pub fn normalize_codex_reasoning_effort(effort: &str) -> Option<&'static str> {
         "high" => Some("high"),
         "xhigh" | "max" => Some("xhigh"),
         _ => None,
+    }
+}
+
+fn validate_codex_sampling_options(options: &EncodeOptions<'_>) -> Result<(), OpenAiError> {
+    let Some(sampling) = options
+        .request_options
+        .and_then(|request_options| request_options.sampling.as_ref())
+    else {
+        return Ok(());
+    };
+    let unsupported = if sampling.temperature().is_some() {
+        Some("temperature")
+    } else if sampling.top_p().is_some() {
+        Some("top_p")
+    } else if sampling.top_k().is_some() {
+        Some("top_k")
+    } else if sampling.max_output_tokens().is_some() {
+        Some("max_output_tokens")
+    } else if !sampling.stop_sequences().is_empty() {
+        Some("stop_sequences")
+    } else {
+        None
+    };
+    match unsupported {
+        Some(parameter) => Err(OpenAiError::InvalidConfig(format!(
+            "Codex Responses does not support sampling parameter `{parameter}`"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -152,15 +181,13 @@ pub fn effective_codex_model<'a>(
 pub(super) fn validated_effective_codex_model(
     config: &CodexResponsesConfig,
     plan: &ProviderRequestPlan,
-) -> Result<String, OpenAiError> {
+) -> Result<CodexModel, OpenAiError> {
     if plan.model.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(OpenAiError::InvalidConfig(
             "model must not contain ASCII control characters".to_owned(),
         ));
     }
-    let model = effective_codex_model(config, plan);
-    validate_codex_model(model)?;
-    Ok(model.to_owned())
+    CodexModel::new(effective_codex_model(config, plan))
 }
 
 /// Deterministically compute the projection digest for `covered_entries` under
@@ -207,7 +234,7 @@ pub fn encode_codex_responses_request(
 ///   `developer` item in Responses Lite mode) so `role: "system"` never appears in Codex `input`.
 /// - `include` always contains `"reasoning.encrypted_content"` (deduplicated with `extra_include`).
 /// - Unsupported Codex parameters (`max_output_tokens`, `max_completion_tokens`, `temperature`,
-///   `top_p`, `top_k`, `stop`) are strictly omitted.
+///   `top_p`, `top_k`, `stop`) are rejected before encoding.
 pub fn encode_codex_responses_request_with_options(
     config: &CodexResponsesConfig,
     plan: &ProviderRequestPlan,
@@ -226,6 +253,7 @@ pub(super) fn encode_codex_responses_request_internal(
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
     }
+    validate_codex_sampling_options(options)?;
 
     let model = validated_effective_codex_model(config, plan)?;
     let effective_service_tier = resolve_effective_service_tier(
@@ -235,8 +263,8 @@ pub(super) fn encode_codex_responses_request_internal(
             .map(|request_opts| request_opts.service_tier),
     );
     let service_tier = map_openai_service_tier(effective_service_tier);
-    validate_codex_routing_hint(&model, service_tier)?;
-    let compat_key = config.compatibility_key_for(&model);
+    validate_codex_routing_hint(model.as_str(), service_tier)?;
+    let compat_key = config.compatibility_key_for(model.as_str());
     let covered_entries: Vec<u64> = plan
         .messages
         .iter()
@@ -255,7 +283,7 @@ pub(super) fn encode_codex_responses_request_internal(
     sanitize_input_call_ids(&mut input.items);
 
     let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(model.clone()));
+    body.insert("model".to_owned(), Value::String(model.as_str().to_owned()));
     body.insert("store".to_owned(), Value::Bool(false));
     body.insert("stream".to_owned(), Value::Bool(true));
 
@@ -268,7 +296,9 @@ pub(super) fn encode_codex_responses_request_internal(
             .request_options
             .map(|request_opts| request_opts.cache_retention),
     );
-    if let Some(cache_retention) = map_openai_cache_retention(effective_cache_retention) {
+    if let Some(cache_retention) =
+        map_openai_cache_retention_for_model(effective_cache_retention, model.as_str())
+    {
         body.insert(
             "prompt_cache_retention".to_owned(),
             Value::String(cache_retention.to_owned()),
@@ -377,18 +407,26 @@ pub(super) fn build_codex_input_and_instructions(
         None,
     )?;
 
-    // Codex rejects `role: "system"` inside `input`; hoist system message text cleanly into
-    // `instructions` while preserving all non-system messages in canonical order.
+    // Codex rejects `role: "system"` inside `input`; hoist only text while handling every
+    // canonical content variant explicitly.
     let mut hoisted_system_texts: Vec<String> = contributions.system.clone();
     let mut non_system_messages: Vec<CanonicalMessage> = Vec::with_capacity(plan.messages.len());
     for message in &plan.messages {
         if message.role == MessageRole::System {
             for block in &message.content {
-                if let ContentBlock::Text { text } = block {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        hoisted_system_texts.push(trimmed.to_owned());
+                match block {
+                    ContentBlock::Text { text } => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            hoisted_system_texts.push(trimmed.to_owned());
+                        }
                     }
+                    ContentBlock::ImageRef { .. }
+                    | ContentBlock::ArtifactRef { .. }
+                    | ContentBlock::Redacted { .. }
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_) => {}
                 }
             }
         } else {

@@ -78,6 +78,10 @@ pub struct EncodedResponsesCompactionRequest {
     /// Exact `JSON` text of verbatim input items (encrypted reasoning or prior compaction items)
     /// inside `body["input"]`, keyed by array index.
     pub verbatim_input: BTreeMap<usize, String>,
+    /// Whether input contains replayed encrypted reasoning (excluding native compaction items).
+    pub(crate) has_encrypted_reasoning_input: bool,
+    /// Whether the compact request replays a prior encrypted native compaction checkpoint.
+    pub(crate) has_native_compaction_input: bool,
     /// Effective model identifier requested on the wire.
     pub effective_model: String,
     /// Optional validated logical compaction operation identifier.
@@ -95,6 +99,10 @@ impl EncodedResponsesCompactionRequest {
     pub fn body_bytes(&self) -> Result<Vec<u8>, OpenAiError> {
         serialize_body(&self.body, &self.verbatim_input)
             .map_err(|error| OpenAiError::Json(error.to_string()))
+    }
+
+    pub(crate) const fn uses_encrypted_reasoning(&self) -> bool {
+        self.has_encrypted_reasoning_input || self.has_native_compaction_input
     }
 }
 
@@ -241,6 +249,13 @@ pub fn encode_responses_compaction_request(
         (None, None) => None,
     };
 
+    let has_native_compaction_input = input.items.iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("compaction")
+            && item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| !content.is_empty())
+    });
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(model.clone()));
     body.insert("input".to_owned(), Value::Array(input.items));
@@ -264,6 +279,8 @@ pub fn encode_responses_compaction_request(
     Ok(EncodedResponsesCompactionRequest {
         body: Value::Object(body),
         verbatim_input: input.verbatim,
+        has_encrypted_reasoning_input: input.has_encrypted_reasoning,
+        has_native_compaction_input,
         effective_model: model,
         operation_id,
         base_projection_digest,

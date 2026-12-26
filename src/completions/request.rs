@@ -19,13 +19,35 @@ use serde_json::{Map, Value, json};
 
 use super::config::{ChatCompletionsCompat, OpenAiChatCompletionsConfig};
 use crate::{
-    config::{map_openai_cache_retention, map_openai_service_tier},
+    config::{
+        is_official_openai_endpoint, map_openai_cache_retention_for_model, map_openai_service_tier,
+    },
     encode::{EncodeOptions, resolve_image_block},
     error::{MalformedCorrelationKind, OpenAiError},
 };
 
 /// Maximum number of stop sequences forwarded on `OpenAI` Chat Completions (`stop`).
 const MAX_OPENAI_CHAT_STOP_SEQUENCES: usize = 4;
+
+fn validate_chat_sampling_options(options: &EncodeOptions<'_>) -> Result<(), OpenAiError> {
+    let Some(sampling) = options
+        .request_options
+        .and_then(|request_options| request_options.sampling.as_ref())
+    else {
+        return Ok(());
+    };
+    if sampling.top_k().is_some() {
+        return Err(OpenAiError::InvalidConfig(
+            "Chat Completions does not support sampling parameter `top_k`".to_owned(),
+        ));
+    }
+    if sampling.stop_sequences().len() > MAX_OPENAI_CHAT_STOP_SEQUENCES {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "Chat Completions supports at most {MAX_OPENAI_CHAT_STOP_SEQUENCES} `stop_sequences`"
+        )));
+    }
+    Ok(())
+}
 
 /// Output of [`encode_chat_completions_request`] / [`encode_chat_completions_request_with_options`].
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +127,7 @@ pub fn encode_chat_completions_request_with_options(
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
     }
+    validate_chat_sampling_options(options)?;
 
     let compat_key = config.compatibility_key_for(effective_chat_model(config, plan));
     let covered_entries: Vec<u64> = plan
@@ -221,17 +244,24 @@ pub fn encode_chat_completions_request_with_options(
     }
 
     if let Some(request_opts) = options.request_options {
-        if let Some(service_tier) = map_openai_service_tier(request_opts.service_tier) {
-            body.insert(
-                "service_tier".to_owned(),
-                Value::String(service_tier.to_owned()),
-            );
-        }
-        if let Some(cache_retention) = map_openai_cache_retention(request_opts.cache_retention) {
-            body.insert(
-                "prompt_cache_retention".to_owned(),
-                Value::String(cache_retention.to_owned()),
-            );
+        if config.compat.supports_openai_request_fields
+            || is_official_openai_endpoint(&config.endpoint_url)
+        {
+            if let Some(service_tier) = map_openai_service_tier(request_opts.service_tier) {
+                body.insert(
+                    "service_tier".to_owned(),
+                    Value::String(service_tier.to_owned()),
+                );
+            }
+            if let Some(cache_retention) = map_openai_cache_retention_for_model(
+                request_opts.cache_retention,
+                effective_chat_model(config, plan),
+            ) {
+                body.insert(
+                    "prompt_cache_retention".to_owned(),
+                    Value::String(cache_retention.to_owned()),
+                );
+            }
         }
         if let Some(sampling) = &request_opts.sampling {
             if let Some(temperature) = sampling.temperature() {
@@ -241,13 +271,7 @@ pub fn encode_chat_completions_request_with_options(
                 body.insert("top_p".to_owned(), json!(top_p));
             }
             if !sampling.stop_sequences().is_empty() {
-                let stop: Vec<&str> = sampling
-                    .stop_sequences()
-                    .iter()
-                    .take(MAX_OPENAI_CHAT_STOP_SEQUENCES)
-                    .map(String::as_str)
-                    .collect();
-                body.insert("stop".to_owned(), json!(stop));
+                body.insert("stop".to_owned(), json!(sampling.stop_sequences()));
             }
         }
     }

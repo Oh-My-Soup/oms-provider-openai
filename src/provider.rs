@@ -17,8 +17,8 @@ use oms_contracts::{
     ProviderRequestPlan, ProviderTurnResult, RedirectPolicy, ReplayMode, ServiceTier,
 };
 use oms_provider_support::{
-    ImageDetail, ImagePayloadResolver, ProjectionOutline, ResponseBody, RetryPolicy,
-    StreamHealConfig, ThinkingLoopConfig, estimate_plan_tokens,
+    ImageDetail, ImagePayloadResolver, ProjectionOutline, RetryPolicy, StreamHealConfig,
+    ThinkingLoopConfig, estimate_plan_tokens,
     retry::{PreDeltaAttemptOutcome, PreDeltaRetryError, execute_pre_delta_with_retry},
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
@@ -39,13 +39,12 @@ use crate::{
         effective_model, encode_responses_request_with_options,
     },
     error::OpenAiError,
-    parse::{ERROR_FORMAT, ParseContext, parse_response},
+    parse::{ContinuationPolicy, ERROR_FORMAT, ParseContext, parse_response},
     quota::{OpenAiQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     retry::{
         EventGate, PendingTurnCommit, RetrySleeper, TokioRetrySleeper, Turn, TurnAckTracker,
-        classify_http_error_outcome, classify_pre_response_error, classify_turn_completion,
-        map_retry_error, run_pre_delta_turn,
+        classify_turn_completion, map_retry_error, run_pre_delta_turn, send_and_classify_http,
     },
     stream_guard::StreamGuardConfig,
 };
@@ -383,26 +382,16 @@ impl OpenAiResponsesProvider {
     ) -> Result<ResponsesCompactionResult, OpenAiError> {
         let connection_epoch = self.connection_epoch();
         let epochs = self.epoch_provider.current_epochs();
-        let mut encode_opts = EncodeOptions::new(self.clock.now_unix_ms())
-            .with_connection_epoch(connection_epoch)
-            .with_replay_store(self.replay_store.as_ref())
-            .with_omit_encrypted_reasoning(self.no_encrypted_reasoning.load(Ordering::Relaxed));
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
-        }
-        if let Some(ref resolver) = self.image_resolver {
-            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
-        }
-        if let Some(detail) = self.image_detail {
-            encode_opts = encode_opts.with_image_detail(detail);
-        }
-
-        let encoded = encode_responses_compaction_request(
-            &self.config,
-            plan,
-            &encode_opts,
-            compaction_options,
-        )?;
+        let omit_reasoning = self.no_encrypted_reasoning.load(Ordering::Relaxed);
+        let request = AsyncMutex::new(CompactionRequest {
+            encoded: self.encode_compaction(
+                plan,
+                compaction_options,
+                connection_epoch,
+                omit_reasoning,
+            )?,
+            omit_reasoning,
+        });
         let policy = self.config.retry_policy;
 
         execute_pre_delta_with_retry(
@@ -410,7 +399,15 @@ impl OpenAiResponsesProvider {
             &self.cancel_signal,
             self.clock.as_ref(),
             |delay| self.retry_sleeper.sleep(delay),
-            |_attempt_num| self.send_compaction_attempt(&encoded, plan, epochs),
+            |_attempt_num| {
+                self.send_compaction_fallback_attempt(
+                    &request,
+                    plan,
+                    compaction_options,
+                    connection_epoch,
+                    epochs,
+                )
+            },
         )
         .await
         .map_err(map_retry_error)
@@ -583,29 +580,25 @@ impl OpenAiResponsesProvider {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
-        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
-            Ok(resp) => resp,
-            Err(sdk_err) => return classify_pre_response_error(sdk_err),
+        let body = match send_and_classify_http(
+            self.http_broker.as_ref(),
+            http_req,
+            &ERROR_FORMAT,
+            self.clock.now_unix_ms(),
+            |headers, status| self.record_response_quota_headers(headers, status),
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(outcome) => return outcome,
         };
-
-        let status = stream_resp.status;
-        self.record_response_quota_headers(&stream_resp.headers, status);
-        if !(200..300).contains(&status) {
-            let headers = stream_resp.headers.clone();
-            let body = ResponseBody::new(stream_resp);
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                provider_code,
-                body_excerpt,
-                self.clock.now_unix_ms(),
-            );
-        }
-
-        let body = ResponseBody::new(stream_resp);
-        let allow_continuation = self.config.store_responses != Some(false);
+        let continuation_policy = if self.config.store_responses == Some(false) {
+            ContinuationPolicy::Disabled
+        } else {
+            ContinuationPolicy::Enabled {
+                ttl_ms: self.config.continuation_ttl_ms,
+            }
+        };
         let parse_ctx = ParseContext {
             connection_epoch: turn.connection_epoch,
             turn_id: turn.plan.turn_id,
@@ -614,13 +607,12 @@ impl OpenAiResponsesProvider {
             compatibility_key: encoded.compatibility_key.clone(),
             delivered_injection_ids: encoded.delivered_injection_ids.clone(),
             now_unix_ms: self.clock.now_unix_ms(),
-            continuation_ttl_ms: self.config.continuation_ttl_ms,
+            continuation_policy,
         };
         let mut gate = EventGate::pre_delta_with_ack(turn.event_tx, ack_tracker);
         let parsed = parse_response(
             body,
             &parse_ctx,
-            allow_continuation,
             &self.logical_call_ids,
             &mut gate,
             self.replay_store.as_ref(),
@@ -637,6 +629,67 @@ impl OpenAiResponsesProvider {
         }
     }
 
+    fn encode_compaction(
+        &self,
+        plan: &ProviderRequestPlan,
+        compaction_options: &ResponsesCompactionOptions,
+        connection_epoch: ConnectionEpoch,
+        omit_reasoning: bool,
+    ) -> Result<EncodedResponsesCompactionRequest, OpenAiError> {
+        let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(connection_epoch)
+            .with_replay_store(self.replay_store.as_ref())
+            .with_omit_encrypted_reasoning(omit_reasoning);
+        if let Some(resolver) = &self.contribution_resolver {
+            options = options.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(resolver) = &self.image_resolver {
+            options = options.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(detail) = self.image_detail {
+            options = options.with_image_detail(detail);
+        }
+        encode_responses_compaction_request(&self.config, plan, &options, compaction_options)
+    }
+
+    async fn send_compaction_fallback_attempt(
+        &self,
+        request: &AsyncMutex<CompactionRequest>,
+        plan: &ProviderRequestPlan,
+        compaction_options: &ResponsesCompactionOptions,
+        connection_epoch: ConnectionEpoch,
+        epochs: EpochSnapshot,
+    ) -> PreDeltaAttemptOutcome<ResponsesCompactionResult, OpenAiError> {
+        let mut request = request.lock().await;
+        loop {
+            let outcome = self
+                .send_compaction_attempt(&request.encoded, plan, epochs)
+                .await;
+            let (PreDeltaAttemptOutcome::FatalError(error)
+            | PreDeltaAttemptOutcome::RetryableError { error, .. }) = &outcome
+            else {
+                return outcome;
+            };
+            if request.omit_reasoning
+                || !request.encoded.uses_encrypted_reasoning()
+                || !error.is_rejected_reasoning()
+            {
+                return outcome;
+            }
+            if self.cancel_signal.is_cancelled() {
+                return PreDeltaAttemptOutcome::FatalError(map_retry_error(
+                    PreDeltaRetryError::Cancelled,
+                ));
+            }
+            request.omit_reasoning = true;
+            request.encoded =
+                match self.encode_compaction(plan, compaction_options, connection_epoch, true) {
+                    Ok(encoded) => encoded,
+                    Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+                };
+        }
+    }
+
     async fn send_compaction_attempt(
         &self,
         encoded: &EncodedResponsesCompactionRequest,
@@ -647,28 +700,18 @@ impl OpenAiResponsesProvider {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
-        let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
-            Ok(resp) => resp,
-            Err(sdk_err) => return classify_pre_response_error(sdk_err),
+        let body = match send_and_classify_http(
+            self.http_broker.as_ref(),
+            http_req,
+            &ERROR_FORMAT,
+            self.clock.now_unix_ms(),
+            |headers, status| self.record_response_quota_headers(headers, status),
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(outcome) => return outcome,
         };
-
-        let status = stream_resp.status;
-        self.record_response_quota_headers(&stream_resp.headers, status);
-        if !(200..300).contains(&status) {
-            let headers = stream_resp.headers.clone();
-            let body = ResponseBody::new(stream_resp);
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return classify_http_error_outcome(
-                status,
-                &headers,
-                provider_code,
-                body_excerpt,
-                self.clock.now_unix_ms(),
-            );
-        }
-
-        let body = ResponseBody::new(stream_resp);
         let bytes = match body.read_to_end().await {
             Ok(bytes) => bytes,
             // HTTP 200 has already been received; do not re-send a compaction request.
@@ -692,6 +735,11 @@ impl OpenAiResponsesProvider {
 struct TurnRequest {
     encoded: EncodedResponsesRequest,
     refused: Refused,
+}
+
+struct CompactionRequest {
+    encoded: EncodedResponsesCompactionRequest,
+    omit_reasoning: bool,
 }
 
 /// The parts of a request that the server refused, so that the next request leaves them out.
