@@ -33,12 +33,20 @@ pub(super) async fn finalize_turn(
 ) -> Result<ProviderTurnResult, OpenAiError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
+    let response_end = classify_response_end(
+        acc.status.as_deref(),
+        acc.incomplete_reason.as_deref(),
+        acc.had_refusal,
+    );
 
     // A refused or filtered turn never proposes tool calls and returns no content,
     // replay attachments or continuation.
-    let is_content_filter = acc.is_content_filter();
+    let is_content_filter = response_end == ResponseEnd::ContentFilter;
 
-    if is_content_filter || acc.had_refusal {
+    if matches!(
+        response_end,
+        ResponseEnd::ContentFilter | ResponseEnd::Refusal
+    ) {
         if !acc.refusal_emitted {
             acc.refusal_emitted = true;
             let buffered = std::mem::take(&mut acc.refusal_buf);
@@ -90,48 +98,68 @@ pub(super) async fn finalize_turn(
         return Ok(result);
     }
 
-    // A cancelled or otherwise abnormally terminated turn never proposes tool calls,
-    // produces replay attachments, or establishes a continuation.
-    if let Some(finish_reason) =
-        aborted_responses_finish_reason(acc.status.as_deref(), acc.incomplete_reason.as_deref())
-    {
-        let mut assistant_content: Vec<ContentBlock> = Vec::new();
-        for item_state in acc.items.into_values() {
-            match item_state {
-                OutputItemState::Text { text } if !text.is_empty() => {
-                    assistant_content.push(ContentBlock::Text { text });
+    // A cancelled turn never proposes tool calls, produces replay attachments, or establishes a
+    // continuation. Unexpected and non-terminal endings fail closed instead of becoming
+    // successful turns with an Error finish reason.
+    let normal_end = match response_end {
+        ResponseEnd::Cancelled => {
+            let mut assistant_content: Vec<ContentBlock> = Vec::new();
+            for item_state in acc.items.into_values() {
+                match item_state {
+                    OutputItemState::Text { text } if !text.is_empty() => {
+                        assistant_content.push(ContentBlock::Text { text });
+                    }
+                    OutputItemState::Reasoning {
+                        text, signature, ..
+                    } if !text.is_empty() || signature.is_some() => {
+                        assistant_content.push(ContentBlock::Reasoning { text, signature });
+                    }
+                    OutputItemState::Text { .. }
+                    | OutputItemState::Reasoning { .. }
+                    | OutputItemState::FunctionCall(_)
+                    | OutputItemState::ProviderCall { .. } => {}
                 }
-                OutputItemState::Reasoning {
-                    text, signature, ..
-                } if !text.is_empty() || signature.is_some() => {
-                    assistant_content.push(ContentBlock::Reasoning { text, signature });
-                }
-                OutputItemState::Text { .. }
-                | OutputItemState::Reasoning { .. }
-                | OutputItemState::FunctionCall(_)
-                | OutputItemState::ProviderCall { .. } => {}
             }
-        }
 
-        if has_usage {
-            send_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
-        }
+            if has_usage {
+                send_event(event_gate, ProviderEvent::UsageUpdate(usage)).await?;
+            }
 
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
-            assistant_content,
-            tool_calls: Vec::new(),
-            finish_reason,
-            usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        send_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
-    }
+            let result = ProviderTurnResult {
+                response_id: acc.response_id,
+                assistant_content,
+                tool_calls: Vec::new(),
+                finish_reason: ProviderFinishReason::Cancelled,
+                usage,
+                replay_attachments: Vec::new(),
+                continuation: None,
+            };
+            send_event(event_gate, ProviderEvent::Completed(result.clone())).await?;
+            return Ok(result);
+        }
+        ResponseEnd::UnexpectedStatus(status) => {
+            return Err(OpenAiError::MalformedResponse(format!(
+                "OpenAI Responses response ended with non-terminal or unexpected status `{}`",
+                scrub_error_label(status)
+            )));
+        }
+        ResponseEnd::UnexpectedReason(reason) => {
+            return Err(OpenAiError::MalformedResponse(format!(
+                "OpenAI Responses response ended with unexpected incomplete reason `{}`",
+                scrub_error_label(reason)
+            )));
+        }
+        ResponseEnd::Complete => NormalEnd::Complete,
+        ResponseEnd::LimitReached => NormalEnd::LimitReached,
+        ResponseEnd::ContentFilter | ResponseEnd::Refusal => {
+            return Err(OpenAiError::MalformedResponse(
+                "isolated Responses ending reached normal finalization".to_owned(),
+            ));
+        }
+    };
 
     // Flush any trailing bytes held in StreamMarkupHealer and run final EOF thinking-loop scan
-    // strictly on normal (non-refused, non-aborted) completions.
+    // strictly on normal (non-refused, non-cancelled) completions.
     flush_active_text(&mut acc, event_gate).await?;
     acc.stream_guard.finish_reasoning()?;
 
@@ -146,7 +174,7 @@ pub(super) async fn finalize_turn(
     let unconfirmed_items = if acc.lacks_final_response {
         acc.items.len()
     } else {
-        usize::from(acc.status.as_deref() == Some("incomplete") || acc.incomplete_reason.is_some())
+        usize::from(normal_end == NormalEnd::LimitReached)
     };
     for item in acc.items.values().rev().take(unconfirmed_items) {
         if let OutputItemState::FunctionCall(fc) = item {
@@ -319,12 +347,7 @@ pub(super) async fn finalize_turn(
         send_event(event_gate, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
     }
 
-    let finish_reason = determine_finish_reason(
-        has_host_tool_calls,
-        acc.status.as_deref(),
-        acc.incomplete_reason.as_deref(),
-        acc.had_refusal,
-    );
+    let finish_reason = determine_finish_reason(has_host_tool_calls, normal_end);
 
     let result = ProviderTurnResult {
         response_id: acc.response_id,
@@ -498,46 +521,83 @@ pub fn build_replay_attachments(
     Ok(attachments)
 }
 
-/// Non-normal Responses termination statuses that must never propose or execute tool calls.
-pub(super) fn aborted_responses_finish_reason(
-    status: Option<&str>,
-    incomplete_reason: Option<&str>,
-) -> Option<ProviderFinishReason> {
-    match status {
-        Some("cancelled") => return Some(ProviderFinishReason::Cancelled),
-        Some("completed" | "incomplete" | "content_filter") | None => {}
-        Some(_) => return Some(ProviderFinishReason::Error),
+/// Normalized terminal disposition derived once from `response.status`,
+/// `response.incomplete_details.reason`, and refusal flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResponseEnd<'a> {
+    Complete,
+    LimitReached,
+    ContentFilter,
+    Refusal,
+    Cancelled,
+    UnexpectedStatus(&'a str),
+    UnexpectedReason(&'a str),
+}
+
+/// Normal turn endings after refusal, cancellation, and unexpected-status errors are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NormalEnd {
+    Complete,
+    LimitReached,
+}
+
+pub(super) fn classify_response_end<'a>(
+    status: Option<&'a str>,
+    incomplete_reason: Option<&'a str>,
+    had_refusal: bool,
+) -> ResponseEnd<'a> {
+    if status == Some("content_filter") || incomplete_reason == Some("content_filter") {
+        return ResponseEnd::ContentFilter;
     }
-    match incomplete_reason {
-        None | Some("max_output_tokens" | "content_filter") => None,
-        Some("cancelled") => Some(ProviderFinishReason::Cancelled),
-        Some(_) => Some(ProviderFinishReason::Error),
+    if had_refusal {
+        return ResponseEnd::Refusal;
+    }
+    if status == Some("cancelled") || incomplete_reason == Some("cancelled") {
+        return ResponseEnd::Cancelled;
+    }
+    match status {
+        Some("completed") | None => match incomplete_reason {
+            None => ResponseEnd::Complete,
+            Some("max_output_tokens" | "max_messages" | "reasoning_deadline_exceeded") => {
+                ResponseEnd::LimitReached
+            }
+            Some(reason) => ResponseEnd::UnexpectedReason(reason),
+        },
+        Some("incomplete") => match incomplete_reason {
+            None | Some("max_output_tokens" | "max_messages" | "reasoning_deadline_exceeded") => {
+                ResponseEnd::LimitReached
+            }
+            Some(reason) => ResponseEnd::UnexpectedReason(reason),
+        },
+        Some(other) => ResponseEnd::UnexpectedStatus(other),
     }
 }
 
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
+/// Whether terminal response ingestion must suppress output items and stream-guard flushing.
+pub(super) fn response_end_suppresses_ingestion(
     status: Option<&str>,
     incomplete_reason: Option<&str>,
     had_refusal: bool,
+) -> bool {
+    matches!(
+        classify_response_end(status, incomplete_reason, had_refusal),
+        ResponseEnd::ContentFilter
+            | ResponseEnd::Refusal
+            | ResponseEnd::Cancelled
+            | ResponseEnd::UnexpectedStatus(_)
+            | ResponseEnd::UnexpectedReason(_)
+    )
+}
+
+const fn determine_finish_reason(
+    has_host_tool_calls: bool,
+    normal_end: NormalEnd,
 ) -> ProviderFinishReason {
-    if incomplete_reason == Some("content_filter") || status == Some("content_filter") {
-        return ProviderFinishReason::ContentFilter;
-    }
-    if had_refusal {
-        return ProviderFinishReason::Refusal;
-    }
-    if let Some(aborted) = aborted_responses_finish_reason(status, incomplete_reason) {
-        return aborted;
-    }
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
-    if status == Some("incomplete") || incomplete_reason == Some("max_output_tokens") {
-        return ProviderFinishReason::Length;
-    }
-    match status {
-        Some("completed") | None => ProviderFinishReason::Stop,
-        Some(_) => ProviderFinishReason::Error,
+    match normal_end {
+        NormalEnd::Complete => ProviderFinishReason::Stop,
+        NormalEnd::LimitReached => ProviderFinishReason::Length,
     }
 }

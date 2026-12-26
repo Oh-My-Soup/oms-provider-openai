@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::{
     ERROR_FORMAT, ParseContext,
-    finish::aborted_responses_finish_reason,
+    finish::response_end_suppresses_ingestion,
     index_after,
     stream::{ensure_acknowledged, flush_active_text, send_event},
 };
@@ -338,19 +338,12 @@ impl StreamAccumulator {
         }
     }
 
-    pub(super) fn is_content_filter(&self) -> bool {
-        self.incomplete_reason.as_deref() == Some("content_filter")
-            || self.status.as_deref() == Some("content_filter")
-    }
-
     pub(super) fn is_isolated_or_aborted(&self) -> bool {
-        self.is_content_filter()
-            || self.had_refusal
-            || aborted_responses_finish_reason(
-                self.status.as_deref(),
-                self.incomplete_reason.as_deref(),
-            )
-            .is_some()
+        response_end_suppresses_ingestion(
+            self.status.as_deref(),
+            self.incomplete_reason.as_deref(),
+            self.had_refusal,
+        )
     }
 }
 
@@ -410,6 +403,31 @@ pub(super) fn reasoning_item(item: &Value) -> Option<&Value> {
     (item.get("type").and_then(Value::as_str) == Some("reasoning")).then_some(item)
 }
 
+/// Read terminal metadata that compatible servers may omit. Missing, null, and blank values are
+/// absent; any other type fails closed because the response may not be terminal.
+fn read_end_field<'a>(
+    response: &'a Value,
+    field_name: &str,
+) -> Result<Option<&'a str>, OpenAiError> {
+    match response.get(field_name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.trim()).filter(|value| !value.is_empty())),
+        Some(_) => Err(OpenAiError::MalformedResponse(format!(
+            "the `{field_name}` of the OpenAI Responses response is not text"
+        ))),
+    }
+}
+
+fn read_incomplete_reason(response: &Value) -> Result<Option<&str>, OpenAiError> {
+    match response.get("incomplete_details") {
+        None | Some(Value::Null) => Ok(None),
+        Some(details @ Value::Object(_)) => read_end_field(details, "reason"),
+        Some(_) => Err(OpenAiError::MalformedResponse(
+            "the `incomplete_details` of the OpenAI Responses response is not an object".to_owned(),
+        )),
+    }
+}
+
 /// Read a complete response. `json` is its text, or the text of the stream frame that has it.
 pub(super) async fn ingest_response_object(
     acc: &mut StreamAccumulator,
@@ -430,12 +448,7 @@ pub(super) async fn ingest_response_object(
     }
     ensure_acknowledged(acc, ctx, event_gate).await?;
 
-    if let Some(status) = response
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(status) = read_end_field(response, "status")? {
         acc.status = Some(status.to_owned());
         if status == "failed" {
             let (code, message) =
@@ -453,12 +466,7 @@ pub(super) async fn ingest_response_object(
         ResponseIngestMode::Body | ResponseIngestMode::StreamCompleted => {}
     }
 
-    if let Some(reason) = response
-        .pointer("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(reason) = read_incomplete_reason(response)? {
         acc.incomplete_reason = Some(reason.to_owned());
     }
 
