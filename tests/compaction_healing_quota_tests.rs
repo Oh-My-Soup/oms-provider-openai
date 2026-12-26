@@ -21,8 +21,8 @@ use oms_contracts::{
     AttemptId, AuthorizationDomain, BranchId, CacheRetention, CanonicalMessage, ContentBlock,
     ContentDigest, CredentialScope, HttpBrokerRequest, HttpBrokerResponse, MessageRole,
     ModelRequestOptions, PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SecretHandleId,
-    ServiceTier, SessionId, TurnId,
+    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, RedirectPolicy, ReplayMode,
+    RunId, SecretHandleId, ServiceTier, SessionId, TurnId,
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatGptAccountId, CodexResponsesConfig, CodexResponsesProvider,
@@ -34,14 +34,13 @@ use oms_provider_openai::{
     OpenAiResponsesProvider, PROVIDER_MODULE_ID, ParseContext, QuotaSource, QuotaStatus, QuotaUnit,
     ReplayPayloadStore, ResponsesCompactionItem, ResponsesCompactionOptions,
     ResponsesCompactionReplayPayload, RetryPolicy, RetrySleeper, StreamGuardConfig,
-    ThinkingLoopConfig, ThinkingLoopKind, codex_headers,
+    StreamHealConfig, ThinkingLoopConfig, ThinkingLoopKind, codex_headers,
     encode_codex_responses_request_with_options, encode_responses_compaction_request,
     encode_responses_request_with_options, map_openai_cache_retention, map_openai_service_tier,
     normalize_canonical_codex_usage_base_url, normalize_openai_prompt_cache_key,
-    parse_chat_completions_body_with_guard, parse_chat_completions_stream,
-    parse_chat_completions_stream_with_guard, parse_codex_reset_credits_json,
-    parse_codex_usage_json, parse_openai_cache_retention, parse_openai_duration_ms,
-    parse_openai_service_tier, parse_rate_limit_headers, parse_responses_body,
+    parse_chat_completions_body_with_guard, parse_chat_completions_stream_with_guard,
+    parse_codex_reset_credits_json, parse_codex_usage_json, parse_openai_cache_retention,
+    parse_openai_duration_ms, parse_openai_service_tier, parse_rate_limit_headers,
     parse_responses_body_with_guard, parse_responses_compaction_response, parse_responses_stream,
     parse_responses_stream_with_guard, pick_soonest_expiring_credit,
     resolve_codex_reset_credits_consume_endpoint, resolve_codex_reset_credits_endpoint,
@@ -1188,6 +1187,135 @@ fn responses_and_codex_wire_service_tier_cache_retention_and_normalized_prompt_c
 // 3. Stream Healing (`StreamMarkupHealer`) & Thinking Loop Detection
 // ============================================================================
 
+fn healing_guard() -> StreamGuardConfig {
+    StreamGuardConfig::new()
+        .with_stream_heal(Some(StreamHealConfig::new()))
+        .with_thinking_loop(Some(ThinkingLoopConfig::new()))
+        .with_heal_dsml_tool_arguments(true)
+        .with_reject_unhealed_harmony_leak(true)
+}
+
+async fn parse_healed_responses_stream(
+    sse: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, OpenAiError> {
+    parse_responses_stream_with_guard(sse, ctx, id_alloc, event_tx, healing_guard()).await
+}
+
+fn streamed_text(events: &[ProviderEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_answer_about_control_markup_arrives_unchanged_by_default() {
+    let answer = "Harmony opens with <|start|>, prompts use <thinking> tags and DeepSeek writes <|DSML|invoke> tags.\nLast line.";
+    let call_args = json!({ "path": "notes.md", "content": answer });
+    let sse_headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+    let affinity = ProviderAccountAffinity::new("acct-verbatim").unwrap();
+    let secret = SecretHandleId::new("handle-verbatim").unwrap();
+
+    let responses_sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({ "type": "response.output_text.delta", "output_index": 0, "delta": answer }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_verbatim",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": answer }]
+                    },
+                    {
+                        "type": "function_call",
+                        "id": "fc_verbatim",
+                        "call_id": "call_verbatim",
+                        "name": "write_file",
+                        "arguments": call_args.to_string()
+                    }
+                ]
+            }
+        })
+    );
+    let chat_sse = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "id": "chat_verbatim",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "delta": {
+                    "content": answer,
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_verbatim",
+                        "function": { "name": "write_file", "arguments": call_args.to_string() }
+                    }]
+                }
+            }]
+        })
+    );
+    let broker = |sse: String| {
+        Arc::new(QueuedBroker::new(vec![(
+            200,
+            sse_headers.clone(),
+            sse.into_bytes(),
+        )]))
+    };
+
+    let responses = OpenAiResponsesProvider::new(
+        OpenAiResponsesConfig::new(
+            DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+            "gpt-5.4",
+            affinity.clone(),
+            secret.clone(),
+        ),
+        broker(responses_sse.clone()),
+    )
+    .unwrap();
+    let codex = CodexResponsesProvider::new(
+        CodexResponsesConfig::new("gpt-5.4", affinity.clone(), secret.clone()),
+        broker(responses_sse),
+    )
+    .unwrap();
+    let chat = OpenAiChatCompletionsProvider::new(
+        OpenAiChatCompletionsConfig::new("https://api.openai.com/v1", "gpt-4.1", affinity, secret),
+        broker(chat_sse),
+    )
+    .unwrap();
+
+    for (api, provider) in [
+        ("responses", AnyOpenAiProvider::from(responses)),
+        ("codex", AnyOpenAiProvider::from(codex)),
+        ("chat", AnyOpenAiProvider::from(chat)),
+    ] {
+        let (tx, rx) = mpsc::channel(64);
+        let result = provider
+            .stream_turn_typed(sample_plan(vec![user_message(1, "Explain")]), tx)
+            .await
+            .unwrap();
+
+        assert_eq!(streamed_text(&drain_events(rx).await), answer, "{api}");
+        assert!(
+            result.assistant_content.contains(&ContentBlock::Text {
+                text: answer.to_owned(),
+            }),
+            "{api}"
+        );
+        assert_eq!(result.tool_calls[0].arguments_json, call_args, "{api}");
+    }
+}
+
 #[tokio::test]
 async fn responses_stream_and_body_heal_harmony_and_dsml_while_preserving_fenced_code() {
     let cfg = OpenAiResponsesConfig::new(
@@ -1247,7 +1375,7 @@ async fn responses_stream_and_body_heal_harmony_and_dsml_while_preserving_fenced
     writeln!(sse, "event: response.completed\ndata: {completed_frame}\n").unwrap();
 
     let (tx, rx) = mpsc::channel(128);
-    let result = parse_responses_stream(sse.as_bytes(), &ctx, &id_alloc, &tx)
+    let result = parse_healed_responses_stream(sse.as_bytes(), &ctx, &id_alloc, &tx)
         .await
         .unwrap();
     drop(tx);
@@ -1285,9 +1413,10 @@ async fn responses_stream_and_body_heal_harmony_and_dsml_while_preserving_fenced
     // Non-streaming JSON body applies identical healing.
     let body_json = serde_json::to_vec(&completed_frame["response"]).unwrap();
     let (body_tx, body_rx) = mpsc::channel(32);
-    let body_result = parse_responses_body(&body_json, &ctx, &id_alloc, &body_tx)
-        .await
-        .unwrap();
+    let body_result =
+        parse_responses_body_with_guard(&body_json, &ctx, &id_alloc, &body_tx, healing_guard())
+            .await
+            .unwrap();
     drop(body_tx);
     let body_events = drain_events(body_rx).await;
     assert!(body_events.iter().any(|event| matches!(
@@ -1327,7 +1456,7 @@ async fn responses_and_chat_strip_dsml_argument_leaks_and_reject_harmony_leaks()
         })
     );
     let (tx, _rx) = mpsc::channel(16);
-    let healed_call = parse_responses_stream(dsml_arg_sse.as_bytes(), &ctx, &id_alloc, &tx)
+    let healed_call = parse_healed_responses_stream(dsml_arg_sse.as_bytes(), &ctx, &id_alloc, &tx)
         .await
         .unwrap();
     assert_eq!(
@@ -1356,10 +1485,16 @@ async fn responses_and_chat_strip_dsml_argument_leaks_and_reject_harmony_leaks()
         })
     );
     let (chat_tx, _chat_rx) = mpsc::channel(16);
-    let chat_healed =
-        parse_chat_completions_stream(chat_dsml_sse.as_bytes(), &ctx, &id_alloc, &chat_tx)
-            .await
-            .unwrap();
+    let chat_healed = parse_chat_completions_stream_with_guard(
+        chat_dsml_sse.as_bytes(),
+        &ctx,
+        &id_alloc,
+        &chat_tx,
+        None,
+        healing_guard(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         chat_healed.tool_calls[0].arguments_json,
         json!({ "path": "Cargo.toml" })
@@ -1400,8 +1535,8 @@ async fn responses_and_chat_strip_dsml_argument_leaks_and_reject_harmony_leaks()
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
-    // 4. Residual unhealed Harmony marker cascade in visible prose fails closed by default,
-    // and passes when `StreamGuardConfig::disabled()` is explicitly selected.
+    // 4. Residual unhealed Harmony marker cascade in visible prose fails closed only when the
+    // caller asks for it.
     let cascade_sse = format!(
         "event: response.completed\ndata: {}\n\n",
         json!({
@@ -1421,7 +1556,7 @@ async fn responses_and_chat_strip_dsml_argument_leaks_and_reject_harmony_leaks()
         })
     );
     let (cas_tx, _cas_rx) = mpsc::channel(16);
-    let cas_err = parse_responses_stream(cascade_sse.as_bytes(), &ctx, &id_alloc, &cas_tx)
+    let cas_err = parse_healed_responses_stream(cascade_sse.as_bytes(), &ctx, &id_alloc, &cas_tx)
         .await
         .expect_err("unhealed Harmony cascade must fail closed");
     assert!(matches!(
@@ -1430,15 +1565,9 @@ async fn responses_and_chat_strip_dsml_argument_leaks_and_reject_harmony_leaks()
     ));
 
     let (opt_tx, _opt_rx) = mpsc::channel(16);
-    let opt_res = parse_responses_stream_with_guard(
-        cascade_sse.as_bytes(),
-        &ctx,
-        &id_alloc,
-        &opt_tx,
-        StreamGuardConfig::disabled(),
-    )
-    .await
-    .unwrap();
+    let opt_res = parse_responses_stream(cascade_sse.as_bytes(), &ctx, &id_alloc, &opt_tx)
+        .await
+        .unwrap();
     assert_eq!(opt_res.finish_reason, ProviderFinishReason::Stop);
 }
 
@@ -1496,8 +1625,9 @@ async fn responses_codex_and_chat_abort_on_degenerate_thinking_loop_without_retr
         ProviderAccountAffinity::new("acct-loop").unwrap(),
         SecretHandleId::new("handle-loop").unwrap(),
     );
-    let resp_provider =
-        OpenAiResponsesProvider::new(resp_cfg.clone(), resp_broker.clone()).unwrap();
+    let resp_provider = OpenAiResponsesProvider::new(resp_cfg.clone(), resp_broker.clone())
+        .unwrap()
+        .with_thinking_loop_config(Some(ThinkingLoopConfig::new()));
     let (tx_r, rx_r) = mpsc::channel(64);
     let err_r = resp_provider
         .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_r)
@@ -1519,15 +1649,13 @@ async fn responses_codex_and_chat_abort_on_degenerate_thinking_loop_without_retr
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
-    // Explicitly disabling ThinkingLoopDetector via `with_thinking_loop_config(None)` allows completion.
+    // ThinkingLoopDetector is off by default, so the same turn completes.
     let resp_broker_off = Arc::new(QueuedBroker::new(vec![(
         200,
         sse_headers.clone(),
         responses_sse.as_bytes().to_vec(),
     )]));
-    let resp_provider_off = OpenAiResponsesProvider::new(resp_cfg, resp_broker_off)
-        .unwrap()
-        .with_thinking_loop_config(None);
+    let resp_provider_off = OpenAiResponsesProvider::new(resp_cfg, resp_broker_off).unwrap();
     let (tx_off, _rx_off) = mpsc::channel(64);
     let ok_off = resp_provider_off
         .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_off)
@@ -1571,6 +1699,7 @@ async fn responses_codex_and_chat_abort_on_degenerate_thinking_loop_without_retr
     );
     let codex_provider = CodexResponsesProvider::new(codex_cfg, codex_broker)
         .unwrap()
+        .with_stream_heal_config(Some(StreamHealConfig::new()))
         .with_thinking_loop_config(Some(ThinkingLoopConfig::new()));
     let (tx_c, _rx_c) = mpsc::channel(64);
     let err_c = codex_provider
@@ -1603,7 +1732,7 @@ async fn responses_codex_and_chat_abort_on_degenerate_thinking_loop_without_retr
     );
     let any_provider =
         AnyOpenAiProvider::from(OpenAiChatCompletionsProvider::new(chat_cfg, chat_broker).unwrap())
-            .with_stream_guard(StreamGuardConfig::default());
+            .with_stream_guard(healing_guard());
     let (tx_chat, _rx_chat) = mpsc::channel(64);
     let err_chat = any_provider
         .stream_turn_typed(sample_plan(vec![user_message(1, "Think")]), tx_chat)
@@ -2909,7 +3038,7 @@ async fn responses_stream_guard_resets_healer_state_between_text_items() {
             include_done,
         );
         let (tx, rx) = mpsc::channel(64);
-        let res = parse_responses_stream(fenced_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+        let res = parse_healed_responses_stream(fenced_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
             .await
             .unwrap();
         drop(tx);
@@ -2940,7 +3069,7 @@ async fn responses_stream_guard_resets_healer_state_between_text_items() {
             include_done,
         );
         let (tx, _rx) = mpsc::channel(64);
-        let res = parse_responses_stream(inline_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+        let res = parse_healed_responses_stream(inline_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
             .await
             .unwrap();
         assert!(res.assistant_content.contains(&ContentBlock::Reasoning {
@@ -2960,7 +3089,7 @@ async fn responses_stream_guard_resets_healer_state_between_text_items() {
             include_done,
         );
         let (tx, _rx) = mpsc::channel(64);
-        let res = parse_responses_stream(indent_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+        let res = parse_healed_responses_stream(indent_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
             .await
             .unwrap();
         assert!(res.assistant_content.contains(&ContentBlock::Reasoning {
@@ -2980,7 +3109,7 @@ async fn responses_stream_guard_resets_healer_state_between_text_items() {
             include_done,
         );
         let (tx, _rx) = mpsc::channel(64);
-        let res = parse_responses_stream(harmony_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+        let res = parse_healed_responses_stream(harmony_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
             .await
             .expect("item one Harmony markup must be healed instead of false-aborting");
         assert!(res.assistant_content.contains(&ContentBlock::Reasoning {
@@ -2999,7 +3128,7 @@ async fn responses_stream_guard_resets_healer_state_between_text_items() {
             include_done,
         );
         let (tx, _rx) = mpsc::channel(64);
-        let res = parse_responses_stream(escape_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
+        let res = parse_healed_responses_stream(escape_bleed_sse.as_bytes(), &ctx, &id_alloc, &tx)
             .await
             .unwrap();
         assert!(res.assistant_content.contains(&ContentBlock::Text {
@@ -3525,7 +3654,7 @@ async fn responses_refusal_content_filter_and_cancelled_isolate_held_back_healer
             &ctx,
             &id_alloc,
             &tx,
-            StreamGuardConfig::default(),
+            healing_guard(),
         )
         .await
         .unwrap_or_else(|err| panic!("case `{label}` must isolate/cancel cleanly: {err:?}"));
@@ -3544,8 +3673,8 @@ async fn responses_refusal_content_filter_and_cancelled_isolate_held_back_healer
         );
     }
 
-    // Cancelled turn with already-streamed prefix + held-back `<thi` retains only the streamed
-    // prefix without flushing `<thi`.
+    // Cancelled turn with already-streamed prefix + held-back `<|sta` retains only the streamed
+    // prefix without flushing `<|sta`.
     let partial_cancelled_sse = format!(
         "event: response.created\ndata: {}\n\n\
 event: response.output_text.delta\ndata: {}\n\n\
@@ -3553,7 +3682,7 @@ event: response.output_text.delta\ndata: {}\n\n\
 event: response.cancelled\ndata: {}\n\n",
         json!({ "type": "response.created", "response": { "id": "resp_part_cancel", "status": "in_progress" } }),
         json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_pc", "delta": "Safe prefix " }),
-        json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_pc", "delta": "<thi" }),
+        json!({ "type": "response.output_text.delta", "output_index": 0, "item_id": "msg_pc", "delta": "<|sta" }),
         json!({
             "type": "response.cancelled",
             "response": {
@@ -3562,7 +3691,7 @@ event: response.cancelled\ndata: {}\n\n",
                     "type": "message",
                     "id": "msg_pc",
                     "role": "assistant",
-                    "content": [{ "type": "output_text", "text": "Safe prefix <thi" }]
+                    "content": [{ "type": "output_text", "text": "Safe prefix <|sta" }]
                 }]
             }
         })
@@ -3573,7 +3702,7 @@ event: response.cancelled\ndata: {}\n\n",
         &ctx,
         &id_alloc,
         &tx_pc,
-        StreamGuardConfig::default(),
+        healing_guard(),
     )
     .await
     .unwrap();
@@ -3589,8 +3718,8 @@ event: response.cancelled\ndata: {}\n\n",
     assert!(
         !ev_pc
             .iter()
-            .any(|ev| matches!(ev, ProviderEvent::TextDelta { delta } if delta.contains("<thi"))),
-        "cancelled turn must not flush held-back `<thi` prefix: {ev_pc:?}"
+            .any(|ev| matches!(ev, ProviderEvent::TextDelta { delta } if delta.contains("<|sta"))),
+        "cancelled turn must not flush held-back `<|sta` prefix: {ev_pc:?}"
     );
 
     // 2. Held-back `</thi` closing-tag prefix inside `<think>` that trips `ThinkingLoopDetector`
@@ -3603,7 +3732,7 @@ event: response.cancelled\ndata: {}\n\n",
         unit
     );
     let full_loop_text = format!("{prefix_before_holdback}</thi");
-    let guard_cfg = StreamGuardConfig::default().with_thinking_loop(Some(
+    let guard_cfg = healing_guard().with_thinking_loop(Some(
         ThinkingLoopConfig::new().with_exact_check_stride_bytes(1),
     ));
     let build_loop_stream = |terminal_event: &str, response_obj: Value| {

@@ -16,23 +16,26 @@ const MAX_JSON_HEAL_DEPTH: usize = 64;
 
 /// Configuration for streaming markup healing and degenerate thinking-loop detection on `OpenAI`
 /// Responses, Codex, and Chat Completions streams.
+///
+/// Everything that can change, cut or reject valid model output is off by default, because an
+/// answer may be about these markers. Callers enable it for model families that leak them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamGuardConfig {
-    /// Optional [`StreamHealConfig`] controlling [`StreamMarkupHealer`] on visible text deltas.
-    /// Set to `None` to disable streaming markup healing.
+    /// Optional [`StreamHealConfig`] controlling [`StreamMarkupHealer`] on visible text deltas
+    /// (`None` by default).
     pub stream_heal: Option<StreamHealConfig>,
     /// Optional [`ThinkingLoopConfig`] controlling [`ThinkingLoopDetector`] on native and healed
-    /// reasoning deltas. Set to `None` to disable thinking-loop detection.
+    /// reasoning deltas (`None` by default).
     pub thinking_loop: Option<ThinkingLoopConfig>,
-    /// Strip trailing leaked `DSML` markup from string tool-call argument values (`true` by
+    /// Strip trailing leaked `DSML` markup from string tool-call argument values (`false` by
     /// default).
     pub heal_dsml_tool_arguments: bool,
-    /// Detect and fail closed when a Harmony protocol leak trails past the parsed `JSON` end of
-    /// raw tool-call arguments (`true` by default).
+    /// Report a Harmony protocol leak after the parsed `JSON` end of raw tool-call arguments as
+    /// such (`true` by default). These arguments are not valid `JSON` and fail either way.
     pub reject_harmony_tool_arg_leak: bool,
     /// Detect and fail closed on residual unhealed Harmony protocol markers in finalized visible
-    /// assistant text (for example `commentary to=functions.<tool>` cascades outside code fences;
-    /// `true` by default).
+    /// assistant text (for example `commentary to=functions.<tool>` cascades outside code;
+    /// `false` by default).
     pub reject_unhealed_harmony_leak: bool,
 }
 
@@ -43,15 +46,14 @@ impl Default for StreamGuardConfig {
 }
 
 impl StreamGuardConfig {
-    /// Default fail-safe guard enabling [`StreamMarkupHealer`], [`ThinkingLoopDetector`], `DSML`
-    /// tool-argument healing, and Harmony leak enforcement.
+    /// Default guard, which passes all valid model output through unchanged.
     pub const fn new() -> Self {
         Self {
-            stream_heal: Some(StreamHealConfig::new()),
-            thinking_loop: Some(ThinkingLoopConfig::new()),
-            heal_dsml_tool_arguments: true,
+            stream_heal: None,
+            thinking_loop: None,
+            heal_dsml_tool_arguments: false,
             reject_harmony_tool_arg_leak: true,
-            reject_unhealed_harmony_leak: true,
+            reject_unhealed_harmony_leak: false,
         }
     }
 
