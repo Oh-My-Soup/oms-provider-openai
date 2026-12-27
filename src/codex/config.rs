@@ -108,6 +108,58 @@ impl<'de> Deserialize<'de> for ChatGptAccountId {
     }
 }
 
+/// A bounded, injection-safe value for Codex identity and routing headers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct CodexHeaderValue(String);
+
+impl CodexHeaderValue {
+    pub fn new(raw: impl Into<String>) -> Result<Self, OpenAiError> {
+        let value = raw.into();
+        validate_header_token("Codex header value", &value)?;
+        if value.trim() != value {
+            return Err(OpenAiError::InvalidConfig(
+                "Codex header value must not have leading or trailing whitespace".to_owned(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for CodexHeaderValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated model value safe for the Codex routing-hint header.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct CodexModel(String);
+
+impl CodexModel {
+    pub fn new(raw: impl Into<String>) -> Result<Self, OpenAiError> {
+        let mut value = raw.into();
+        validate_codex_model(&value)?;
+        if value.trim() != value {
+            value = value.trim().to_owned();
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Reasoning summary style requested from the Codex Responses backend (`reasoning.summary`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,13 +240,13 @@ pub struct CodexResponsesConfig {
     /// Optional enterprise workspace residency sent as `x-openai-internal-codex-residency`.
     /// Values equal to `"no_constraint"` are automatically treated as unconstrained (`None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub residency: Option<String>,
+    pub residency: Option<CodexHeaderValue>,
     /// Client originator header (`originator`, defaults to [`CODEX_ORIGINATOR`]).
     #[serde(default = "default_originator")]
-    pub originator: String,
+    pub originator: CodexHeaderValue,
     /// Pinned Codex client version header (`version`, defaults to [`CODEX_CLIENT_VERSION`]).
     #[serde(default = "default_client_version")]
-    pub client_version: String,
+    pub client_version: CodexHeaderValue,
     /// Prefix of the model compatibility class in [`ReplayCompatibilityKey`].
     #[serde(default = "default_compat_class")]
     pub compat_class: String,
@@ -242,12 +294,12 @@ pub struct CodexResponsesConfig {
     pub retry_policy: RetryPolicy,
 }
 
-fn default_originator() -> String {
-    CODEX_ORIGINATOR.to_owned()
+fn default_originator() -> CodexHeaderValue {
+    CodexHeaderValue(CODEX_ORIGINATOR.to_owned())
 }
 
-fn default_client_version() -> String {
-    CODEX_CLIENT_VERSION.to_owned()
+fn default_client_version() -> CodexHeaderValue {
+    CodexHeaderValue(CODEX_CLIENT_VERSION.to_owned())
 }
 
 fn default_compat_class() -> String {
@@ -304,8 +356,8 @@ impl CodexResponsesConfig {
             secret_handle,
             chatgpt_account_id: None,
             residency: None,
-            originator: CODEX_ORIGINATOR.to_owned(),
-            client_version: CODEX_CLIENT_VERSION.to_owned(),
+            originator: default_originator(),
+            client_version: default_client_version(),
             compat_class: DEFAULT_CODEX_COMPAT_CLASS.to_owned(),
             encoding_rev: DEFAULT_CODEX_ENCODING_REV.to_owned(),
             instructions_override: None,
@@ -337,27 +389,36 @@ impl CodexResponsesConfig {
     /// Set the optional enterprise data residency header (`x-openai-internal-codex-residency`).
     ///
     /// A `"no_constraint"` sentinel or blank string clears residency so the header is omitted.
-    pub fn with_residency(mut self, residency: impl Into<String>) -> Self {
+    pub fn with_residency(mut self, residency: impl Into<String>) -> Result<Self, OpenAiError> {
         let raw = residency.into();
+        if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return Err(OpenAiError::InvalidConfig(
+                "residency must not contain ASCII control characters".to_owned(),
+            ));
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CODEX_UNCONSTRAINED_RESIDENCY) {
             self.residency = None;
         } else {
-            self.residency = Some(trimmed.to_owned());
+            self.residency = Some(CodexHeaderValue::new(trimmed)?);
         }
-        self
+        Ok(self)
     }
 
     /// Override the `originator` header value.
-    pub fn with_originator(mut self, originator: impl Into<String>) -> Self {
-        self.originator = originator.into();
-        self
+    pub fn with_originator(mut self, originator: impl Into<String>) -> Result<Self, OpenAiError> {
+        let originator = originator.into();
+        validate_header_token("originator", &originator)?;
+        self.originator = CodexHeaderValue::new(originator.trim())?;
+        Ok(self)
     }
 
     /// Override the `version` header value.
-    pub fn with_client_version(mut self, version: impl Into<String>) -> Self {
-        self.client_version = version.into();
-        self
+    pub fn with_client_version(mut self, version: impl Into<String>) -> Result<Self, OpenAiError> {
+        let version = version.into();
+        validate_header_token("client_version", &version)?;
+        self.client_version = CodexHeaderValue::new(version.trim())?;
+        Ok(self)
     }
 
     /// Override the model compatibility class prefix in [`ReplayCompatibilityKey`].
@@ -456,9 +517,8 @@ impl CodexResponsesConfig {
     /// Return the validated workspace residency header value, omitting `"no_constraint"`.
     pub(crate) fn effective_residency(&self) -> Option<&str> {
         self.residency
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .as_ref()
+            .map(CodexHeaderValue::as_str)
             .filter(|value| !value.eq_ignore_ascii_case(CODEX_UNCONSTRAINED_RESIDENCY))
     }
 
@@ -470,10 +530,17 @@ impl CodexResponsesConfig {
         }
         validate_codex_model(&self.model)?;
         validate_codex_routing_hint(&self.model, map_openai_service_tier(self.service_tier))?;
-        validate_header_token("originator", &self.originator)?;
-        validate_header_token("client_version", &self.client_version)?;
-        if let Some(residency) = self.residency.as_deref() {
-            validate_header_token("residency", residency)?;
+        if let Some(raw_effort) = self.reasoning_effort.as_deref() {
+            match raw_effort.trim().to_ascii_lowercase().as_str() {
+                "" | "off" | "disabled" | "none" | "minimal" | "low" | "medium" | "high"
+                | "xhigh" | "max" => {}
+                _ => {
+                    return Err(OpenAiError::InvalidConfig(
+                        "unsupported Codex reasoning_effort (expected none, minimal, low, medium, high, or xhigh)"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
         if self.compat_class.trim().is_empty() {
             return Err(OpenAiError::InvalidConfig(

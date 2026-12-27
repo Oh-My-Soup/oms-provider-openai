@@ -15,8 +15,8 @@ use oms_provider_support::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ChatStreamAccumulator, PendingChatToolCall, ReplyEnd, emit_healed_chat_text,
-    emit_thinking_delta, record_checked_thinking_delta, send_chat_event,
+    ChatStreamAccumulator, PendingChatToolCall, emit_healed_chat_text, emit_thinking_delta,
+    record_checked_thinking_delta, send_chat_event,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -169,16 +169,11 @@ pub(super) async fn finalize_chat_turn(
     // Enforce RFC-0001 B4 correlation invariants across the ENTIRE tool call batch
     // BEFORE emitting ANY `ToolCallProposed` or `Completed` events!
     validate_chat_tool_call_batch(&acc.tool_calls)?;
-    // The token limit can only cut off the last call. Without a finish reason, any call can lack
-    // its arguments.
-    let unconfirmed_calls = if acc.reply_end == ReplyEnd::OnlyDoneMarker {
-        acc.tool_calls.len()
-    } else {
-        usize::from(matches!(
-            acc.finish_reason_raw.as_deref(),
-            Some("length" | "max_tokens")
-        ))
-    };
+    // A token limit can cut off only the last call.
+    let unconfirmed_calls = usize::from(matches!(
+        acc.finish_reason_raw.as_deref(),
+        Some("length" | "max_tokens")
+    ));
     for pending in acc.tool_calls.values().rev().take(unconfirmed_calls) {
         reject_cut_off_call(&pending.tool_name, &pending.arguments_buf)?;
     }

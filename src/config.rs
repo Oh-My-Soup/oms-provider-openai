@@ -84,6 +84,81 @@ pub const fn map_openai_cache_retention(cache_retention: CacheRetention) -> Opti
         CacheRetention::Persistent => Some("24h"),
     }
 }
+/// Map cache retention to the wire value accepted by `model`.
+///
+/// GPT-5.5 and newer models reject the legacy `"in_memory"` value and only accept `"24h"`;
+/// ephemeral retention is therefore omitted for those models rather than sending an invalid
+/// request.
+pub fn map_openai_cache_retention_for_model(
+    cache_retention: CacheRetention,
+    model: &str,
+) -> Option<&'static str> {
+    match cache_retention {
+        CacheRetention::Ephemeral if !model_supports_in_memory_cache(model) => None,
+        other => map_openai_cache_retention(other),
+    }
+}
+
+fn model_supports_in_memory_cache(model: &str) -> bool {
+    let model = model.trim();
+    let Some(prefix) = model.get(..4) else {
+        return true;
+    };
+    if !prefix.eq_ignore_ascii_case("gpt-") {
+        return true;
+    }
+    let version = model.get(4..).unwrap_or_default();
+    let (Some(major), rest) = parse_decimal_prefix(version) else {
+        return false;
+    };
+    if major != 5 {
+        return major < 5;
+    }
+    let Some(rest) = rest.strip_prefix('.') else {
+        return true;
+    };
+    let (Some(minor), _) = parse_decimal_prefix(rest) else {
+        return false;
+    };
+    minor < 5
+}
+
+fn parse_decimal_prefix(raw: &str) -> (Option<u32>, &str) {
+    let digit_len = raw.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = raw.split_at_checked(digit_len).unwrap_or_default();
+    let parsed = if digits.is_empty() {
+        Some(0)
+    } else {
+        digits.parse().ok()
+    };
+    (parsed, rest)
+}
+
+/// Whether `endpoint_url` targets the first-party `OpenAI` API over HTTPS.
+pub(crate) fn is_official_openai_endpoint(endpoint_url: &str) -> bool {
+    if endpoint_url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, remainder)) = endpoint_url.split_at_checked("https://".len()) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) if !port.is_empty() && !port.contains(':') => (host, Some(port)),
+        Some(_) => return false,
+        None => (authority, None),
+    };
+    host.eq_ignore_ascii_case("api.openai.com") && port.is_none_or(|port| port == "443")
+}
 
 /// Parse a user-facing or wire cache retention label (`default`/`none`, `ephemeral`/`in_memory`,
 /// `persistent`/`24h`) into a canonical [`CacheRetention`], failing closed on unknown values.
@@ -461,6 +536,52 @@ impl OpenAiResponsesConfig {
             account_scope: self.account_affinity.clone(),
             model_compat_class: format!("{}/{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::CacheRetention;
+
+    use super::{is_official_openai_endpoint, map_openai_cache_retention_for_model};
+
+    #[test]
+    fn official_endpoint_requires_exact_https_origin() {
+        for endpoint in [
+            "https://api.openai.com",
+            "HTTPS://API.OPENAI.COM/v1/responses",
+            "https://api.openai.com:443/v1/chat/completions?trace=1",
+        ] {
+            assert!(is_official_openai_endpoint(endpoint), "{endpoint:?}");
+        }
+
+        for endpoint in [
+            "http://api.openai.com/v1/responses",
+            "https://api.openai.com:80/v1/responses",
+            "https://api.openai.com:444/v1/responses",
+            "https://api.openai.com.evil.example/v1/responses",
+            "https://api.openai.com@evil.example/v1/responses",
+            "https://user@api.openai.com/v1/responses",
+            " https://api.openai.com/v1/responses",
+            "https://api.openai.com/v1/responses ",
+            "https://api.openai.com\\@evil.example/v1/responses",
+            "https://api.openai.com/v1/responses\r\nX-Evil: 1",
+        ] {
+            assert!(!is_official_openai_endpoint(endpoint), "{endpoint:?}");
+        }
+    }
+
+    #[test]
+    fn overflowing_model_versions_disable_legacy_cache_retention() {
+        for model in [
+            "gpt-999999999999999999999999999999999999",
+            "gpt-5.999999999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                map_openai_cache_retention_for_model(CacheRetention::Ephemeral, model),
+                None
+            );
         }
     }
 }

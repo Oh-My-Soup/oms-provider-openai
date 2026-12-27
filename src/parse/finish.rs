@@ -27,7 +27,6 @@ use crate::{
 pub(super) async fn finalize_turn(
     mut acc: StreamAccumulator,
     ctx: &ParseContext,
-    allow_continuation: bool,
     event_gate: &mut EventGate<'_>,
     replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<ProviderTurnResult, OpenAiError> {
@@ -326,12 +325,12 @@ pub(super) async fn finalize_turn(
         .await?;
     }
 
-    // Build ephemeral Continuation handle when continuations are permitted and the server stored
-    // the response.
+    // Build an ephemeral Continuation handle when the policy permits it and the server stored the
+    // response.
     let stored_response_id = acc
         .response_id
         .as_ref()
-        .filter(|_| allow_continuation && !acc.is_unstored);
+        .filter(|_| ctx.continuation_policy.is_enabled() && !acc.is_unstored);
     let continuation = stored_response_id.map(|resp_id| Continuation {
         connection_epoch: ctx.connection_epoch,
         remote_conversation_id: None,
@@ -339,9 +338,7 @@ pub(super) async fn finalize_turn(
         acknowledged_input: ctx.covered_entries.clone(),
         projection_digest: ctx.base_projection_digest.clone(),
         delivered_injection_ids: Some(ctx.delivered_injection_ids.clone()),
-        expires_at_unix_ms: ctx
-            .continuation_ttl_ms
-            .map(|ttl| ctx.now_unix_ms.saturating_add(ttl)),
+        expires_at_unix_ms: ctx.continuation_policy.expiry(ctx.now_unix_ms),
     });
     if let Some(ref cont) = continuation {
         send_event(event_gate, ProviderEvent::ContinuationUpdated(cont.clone())).await?;

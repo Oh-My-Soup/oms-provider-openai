@@ -60,6 +60,11 @@ pub enum OpenAiError {
     #[error("malformed OpenAI Responses payload: {0}")]
     MalformedResponse(String),
 
+    /// A successful HTTP stream ended before the provider's terminal event, so its outcome is
+    /// unknown and the runtime should switch to a fallback model.
+    #[error("incomplete OpenAI response stream: {0}")]
+    IncompleteStream(String),
+
     /// Streaming reasoning output triggered [`oms_provider_support::ThinkingLoopDetector`].
     #[error("degenerate thinking loop detected ({kind:?}): {detection}")]
     ThinkingLoopDetected {
@@ -262,6 +267,7 @@ impl From<OpenAiError> for SdkError {
             OpenAiError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
+            OpenAiError::IncompleteStream(message) => Self::connection_lost(message),
             OpenAiError::MalformedNativeCorrelation { .. }
             | OpenAiError::IdOverflow(_)
             | OpenAiError::MalformedResponse(_)

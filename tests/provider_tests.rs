@@ -22,12 +22,13 @@ use oms_contracts::{
     TrustClass, TurnId,
 };
 use oms_provider_openai::{
-    AtomicEpochProvider, DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions, EpochSnapshot,
-    FallbackReason, FixedClock, InMemoryContributionResolver, LogicalCallIdAllocator,
-    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, OPENAI_RESPONSES_API_FAMILY,
-    OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID, ParseContext,
-    RequestReplayStrategy, RetryPolicy, compute_projection_digest, encode_responses_request,
-    encode_responses_request_with_options, parse_responses_body, parse_responses_stream,
+    AtomicEpochProvider, ContinuationPolicy, DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions,
+    EpochSnapshot, FallbackReason, FixedClock, InMemoryContributionResolver,
+    LogicalCallIdAllocator, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind,
+    OPENAI_RESPONSES_API_FAMILY, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    PROVIDER_MODULE_ID, ParseContext, RequestReplayStrategy, RetryPolicy,
+    compute_projection_digest, encode_responses_request, encode_responses_request_with_options,
+    parse_responses_body, parse_responses_stream,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::{Value, json};
@@ -566,7 +567,9 @@ async fn test_3_scenario_2_b4_duplicate_and_missing_native_call_ids_rejected_bef
         compatibility_key: config.compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_300_000,
-        continuation_ttl_ms: Some(60_000),
+        continuation_policy: ContinuationPolicy::Enabled {
+            ttl_ms: Some(60_000),
+        },
     };
 
     // 3A: Duplicate native `call_id`s in SSE batch -> distinct LogicalCallIds assigned,
@@ -1590,7 +1593,9 @@ async fn test_9_responses_output_item_added_none_id_merges_with_completed_id() {
         compatibility_key: default_config().compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: Some(60_000),
+        continuation_policy: ContinuationPolicy::Enabled {
+            ttl_ms: Some(60_000),
+        },
     };
 
     // 9A: `output_item.added` omits `id`, then `response.completed` supplies `id: "fc_1"`
@@ -1686,7 +1691,9 @@ async fn test_9b_hosted_tool_streamed_without_id_is_stored_once() {
         compatibility_key: default_config().compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: Some(60_000),
+        continuation_policy: ContinuationPolicy::Enabled {
+            ttl_ms: Some(60_000),
+        },
     };
     let added = json!({
         "type": "response.output_item.added", "output_index": 0,
@@ -1784,7 +1791,7 @@ async fn test_10_responses_sse_bounds_and_lazy_line_parsing() {
         compatibility_key: default_config().compatibility_key(),
         delivered_injection_ids: BTreeSet::new(),
         now_unix_ms: 1_700_000_000_000,
-        continuation_ttl_ms: None,
+        continuation_policy: ContinuationPolicy::Disabled,
     };
     let alloc = LogicalCallIdAllocator::default();
 

@@ -6,12 +6,13 @@ use std::{
 };
 
 use oms_contracts::{
-    BlobRef, ContentBlock, LogicalCallId, ProviderCallId, ToolCallSpec, ToolOutcome, ToolOutput,
-    ToolResultBlock,
+    BlobRef, BlobVerificationError, CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId,
+    MessageRole, ProviderCallId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
 };
 use oms_provider_support::{
-    EncodedImageBlock, ImageEncodeError, MissingNativeCallId, encode_tool_outcome,
-    order_tool_results, resolve_and_encode_image_ref, scrub_error_label,
+    AllowedImageMime, EncodedImageBlock, ImageEncodeError, ImagePayloadLookup,
+    MAX_INLINE_IMAGE_BYTES, MissingNativeCallId, encode_tool_outcome, extract_host_call_order,
+    order_tool_results, resolve_and_encode_image_ref, scrub_error_label, validate_image_media_type,
 };
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -218,11 +219,12 @@ pub(crate) fn serialize_body(
 
 /// Resolve and encode a canonical [`ContentBlock::ImageRef`].
 ///
-/// Returns `Ok(None)` when no [`oms_provider_support::ImagePayloadResolver`] is configured or
-/// when the image cannot be sent (`MissingPayload`, `UnsupportedMediaType`, `EmptyPayload`,
-/// `PayloadTooLarge`, or `NotContentAddressed`), allowing callers to preserve an explicit text
-/// placeholder instead of wedging a session on historical or imported images. Content-addressed
-/// SHA-256 digest mismatches (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
+/// Returns `Ok(None)` when no [`oms_provider_support::ImagePayloadResolver`] is configured,
+/// when a GIF contains multiple frames, or when the image cannot be sent (`MissingPayload`,
+/// `UnsupportedMediaType`, `EmptyPayload`, `PayloadTooLarge`, or `NotContentAddressed`), allowing
+/// callers to preserve an explicit text placeholder instead of wedging a session on historical or
+/// imported images. Content-addressed SHA-256 digest mismatches
+/// (`ImageEncodeError::DigestMismatch`) still fail closed (`CS-34`).
 pub(crate) fn resolve_image_block(
     blob_ref: &BlobRef,
     media_type: &str,
@@ -231,11 +233,56 @@ pub(crate) fn resolve_image_block(
     let Some(resolver) = options.image_resolver else {
         return Ok(None);
     };
-    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, options.image_detail) {
+    let parsed_mime = match validate_image_media_type(media_type) {
+        Ok(parsed) => parsed,
+        Err(error) => return degradable_image_result(Err(error)),
+    };
+    if parsed_mime == AllowedImageMime::Gif {
+        let bytes = match resolver.resolve_image_bytes(
+            blob_ref,
+            parsed_mime.as_mime_str(),
+            MAX_INLINE_IMAGE_BYTES,
+        ) {
+            ImagePayloadLookup::Found(bytes) => bytes,
+            ImagePayloadLookup::Missing | ImagePayloadLookup::TooLarge { .. } => {
+                return Ok(None);
+            }
+        };
+        if bytes.len() > MAX_INLINE_IMAGE_BYTES || bytes.is_empty() {
+            return Ok(None);
+        }
+        match blob_ref.verify_sha256_bytes(&bytes) {
+            Ok(()) => {}
+            Err(BlobVerificationError::NotContentAddressed { .. }) => return Ok(None),
+            Err(error @ BlobVerificationError::Mismatch(_)) => {
+                return Err(OpenAiError::ImageEncode(ImageEncodeError::DigestMismatch(
+                    error,
+                )));
+            }
+        }
+        if gif_has_multiple_frames(&bytes) {
+            return Ok(None);
+        }
+        return degradable_image_result(EncodedImageBlock::from_bytes(
+            parsed_mime.as_mime_str(),
+            &bytes,
+            options.image_detail,
+        ));
+    }
+    degradable_image_result(resolve_and_encode_image_ref(
+        blob_ref,
+        parsed_mime.as_mime_str(),
+        resolver,
+        options.image_detail,
+    ))
+}
+
+fn degradable_image_result(
+    result: Result<EncodedImageBlock, ImageEncodeError>,
+) -> Result<Option<EncodedImageBlock>, OpenAiError> {
+    match result {
         Ok(encoded) => Ok(Some(encoded)),
-        Err(ImageEncodeError::DigestMismatch(mismatch)) => Err(OpenAiError::ImageEncode(
-            ImageEncodeError::DigestMismatch(mismatch),
-        )),
+        Err(error @ ImageEncodeError::DigestMismatch(_)) => Err(OpenAiError::ImageEncode(error)),
         Err(
             ImageEncodeError::MissingPayload { .. }
             | ImageEncodeError::EmptyPayload { .. }
@@ -243,6 +290,68 @@ pub(crate) fn resolve_image_block(
             | ImageEncodeError::UnsupportedMediaType { .. }
             | ImageEncodeError::NotContentAddressed { .. },
         ) => Ok(None),
+    }
+}
+
+fn gif_has_multiple_frames(bytes: &[u8]) -> bool {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) || bytes.len() < 13 {
+        return false;
+    }
+    let packed = bytes.get(10).copied().unwrap_or_default();
+    let global_table_len = if packed & 0x80 == 0 {
+        0
+    } else {
+        6usize << usize::from(packed & 0x07)
+    };
+    let Some(mut offset) = 13usize.checked_add(global_table_len) else {
+        return false;
+    };
+    let mut frame_count = 0usize;
+    while let Some(marker) = bytes.get(offset).copied() {
+        match marker {
+            0x2C => {
+                frame_count = frame_count.saturating_add(1);
+                if frame_count > 1 {
+                    return true;
+                }
+                let Some(packed) = bytes.get(offset.saturating_add(9)).copied() else {
+                    return false;
+                };
+                offset = offset.saturating_add(10);
+                if packed & 0x80 != 0 {
+                    offset = offset.saturating_add(6usize << usize::from(packed & 0x07));
+                }
+                // LZW minimum code size precedes the image-data sub-block sequence.
+                offset = offset.saturating_add(1);
+                let Some(next) = skip_gif_sub_blocks(bytes, offset) else {
+                    return false;
+                };
+                offset = next;
+            }
+            0x21 => {
+                // Extension introducer and label precede a sub-block sequence.
+                let Some(next) = skip_gif_sub_blocks(bytes, offset.saturating_add(2)) else {
+                    return false;
+                };
+                offset = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*bytes.get(offset)?);
+        offset = offset.checked_add(1)?;
+        if len == 0 {
+            return Some(offset);
+        }
+        offset = offset.checked_add(len)?;
+        if offset > bytes.len() {
+            return None;
+        }
     }
 }
 
@@ -354,4 +463,168 @@ fn tool_output_has_images(output: &ToolOutput) -> bool {
         .content_blocks
         .iter()
         .any(|block| matches!(block, ContentBlock::ImageRef { .. }))
+}
+
+pub(crate) fn encode_message_slice(
+    messages: &[CanonicalMessage],
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
+    reasoning_items: &HashMap<String, String>,
+    options: &EncodeOptions<'_>,
+    input: &mut InputItems,
+) -> Result<(), OpenAiError> {
+    let mut idx = 0;
+    while let Some(msg) = messages.get(idx) {
+        match msg.role {
+            MessageRole::System | MessageRole::Developer | MessageRole::User => {
+                #[expect(
+                    clippy::unreachable,
+                    reason = "the enclosing arm matches only System, Developer and User"
+                )]
+                let role_str = match msg.role {
+                    MessageRole::System => "system",
+                    MessageRole::Developer => "developer",
+                    MessageRole::User => "user",
+                    _ => unreachable!(),
+                };
+                let mut content_parts: Vec<Value> = Vec::new();
+                let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
+
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } => {
+                            content_parts.push(json!({ "type": "input_text", "text": text }));
+                        }
+                        ContentBlock::Reasoning { .. } | ContentBlock::ToolCall(_) => {
+                            // Never downgrade reasoning or encrypted/signed payloads to plain text.
+                            // Non-assistant messages do not emit function_call items.
+                        }
+                        ContentBlock::ImageRef {
+                            blob_ref,
+                            media_type,
+                        } => {
+                            content_parts.push(encode_image_part(
+                                blob_ref,
+                                media_type,
+                                options,
+                                &mut input.native_images,
+                            )?);
+                        }
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
+                            content_parts.push(json!({
+                                "type": "input_text",
+                                "text": format!("[artifact: {display_label} ({media_type})]"),
+                            }));
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            content_parts.push(json!({
+                                "type": "input_text",
+                                "text": format!("[redacted: {reason}]"),
+                            }));
+                        }
+                        ContentBlock::ToolResult(result) => {
+                            inline_tool_results.push(result);
+                        }
+                    }
+                }
+
+                if !content_parts.is_empty() {
+                    input.items.push(json!({
+                        "type": "message",
+                        "role": role_str,
+                        "content": content_parts,
+                    }));
+                }
+                if !inline_tool_results.is_empty() {
+                    emit_ordered_tool_results(
+                        &inline_tool_results,
+                        call_id_by_logical,
+                        expected_call_order,
+                        options,
+                        input,
+                    )?;
+                }
+                idx += 1;
+            }
+
+            MessageRole::Assistant => {
+                *expected_call_order = extract_host_call_order(msg);
+                let mut segment = AssistantSegment::default();
+
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => segment.push_text(text),
+                        ContentBlock::Reasoning { signature, .. } => {
+                            // RFC-0001 §4.4 Slot 1 & Scenario 12:
+                            // Never serialize encrypted/signed reasoning payloads as plain text!
+                            // Only the stored item with this signature is sent.
+                            if let Some(item_json) = signature
+                                .as_ref()
+                                .and_then(|signature| reasoning_items.get(signature))
+                            {
+                                segment.push_reasoning(item_json, input)?;
+                            }
+                        }
+                        ContentBlock::ToolCall(spec) => {
+                            if spec.execution_owner == ExecutionOwner::Host {
+                                segment.push_function_call(spec, call_id_by_logical)?;
+                            } else {
+                                segment.skip_output();
+                            }
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            segment.push_text(&format!("[redacted: {reason}]"));
+                        }
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
+                            segment
+                                .push_text(&format!("[artifact: {display_label} ({media_type})]"));
+                        }
+                        ContentBlock::Text { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
+                    }
+                }
+                segment.write_to(input)?;
+
+                idx += 1;
+            }
+
+            MessageRole::Tool => {
+                // Group contiguous Tool messages so results arriving out-of-order across parallel
+                // executions are emitted strictly in canonical call order matched by ProviderCallId.
+                let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
+                while let Some(tool_message) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_message.content {
+                        if let ContentBlock::ToolResult(result) = block {
+                            grouped_results.push(result);
+                        }
+                    }
+                    idx += 1;
+                }
+                emit_ordered_tool_results(
+                    &grouped_results,
+                    call_id_by_logical,
+                    expected_call_order,
+                    options,
+                    input,
+                )?;
+                expected_call_order.clear();
+            }
+        }
+    }
+
+    Ok(())
 }
